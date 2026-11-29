@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use crypto_analyzer::catalog::{Catalog, import};
 use crypto_analyzer::config::RunFile;
 use crypto_analyzer::domain::{Interval, TimeRange, Timestamp};
+use crypto_analyzer::engine::grid::run_grid;
 use crypto_analyzer::engine::run_backtest;
 use crypto_analyzer::market_data::CandleSource;
 use crypto_analyzer::market_data::bitbank::BitbankPublic;
@@ -72,7 +73,16 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    /// 実行結果の要約を表示する
+    /// パラメータを総当たりで実行する（探索用・確認用の期間を分けて実行）
+    Grid {
+        /// [grid] と [split] を含む実行設定ファイル（TOML）
+        #[arg(long)]
+        config: PathBuf,
+        /// 結果を CSV でも出力する
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 実行結果の要約を表示する（総当たりの親の実行なら組み合わせの一覧）
     Report {
         #[arg(long)]
         run: i64,
@@ -176,6 +186,9 @@ fn main() -> Result<()> {
             let text = std::fs::read_to_string(&config)
                 .with_context(|| format!("{} を読めません", config.display()))?;
             let file = RunFile::parse(&text)?;
+            if file.grid.is_some() || file.split.is_some() {
+                bail!("[grid] / [split] を含む設定ファイルは grid コマンドで実行してください");
+            }
             let cfg =
                 file.to_run_config(option_env!("CRYPTO_ANALYZER_GIT_HASH").map(str::to_string))?;
             let mut strategy = file.build_strategy()?;
@@ -184,8 +197,45 @@ fn main() -> Result<()> {
             println!("実行 {} を記録しました（判断 {} 回）\n", r.run_id, r.ticks);
             print!("{}", report::summary(db.conn(), r.run_id)?);
         }
+        Command::Grid { config, out } => {
+            let db = Db::open(&cli.db)?;
+            let text = std::fs::read_to_string(&config)
+                .with_context(|| format!("{} を読めません", config.display()))?;
+            let file = RunFile::parse(&text)?;
+            let spec = file.grid_spec()?;
+            let cfg =
+                file.to_run_config(option_env!("CRYPTO_ANALYZER_GIT_HASH").map(str::to_string))?;
+            let catalog = Catalog::load(db.conn())?;
+            eprintln!(
+                "{} 通りの組み合わせを実行します（確認用の期間{}）",
+                spec.combos.len(),
+                if spec.test.is_some() {
+                    "あり"
+                } else {
+                    "なし"
+                }
+            );
+            let r = run_grid(&db, &catalog, &cfg, &spec)?;
+            print!("{}", report::grid_table(db.conn(), r.parent_run_id)?);
+            if let Some(path) = out {
+                let f = File::create(&path)
+                    .with_context(|| format!("{} を作成できません", path.display()))?;
+                let n = report::grid_csv(db.conn(), r.parent_run_id, f)?;
+                eprintln!("{n} 行を {} に出力しました", path.display());
+            }
+        }
         Command::Report { run, total_average } => {
             let db = Db::open(&cli.db)?;
+            let strategy: String = db
+                .conn()
+                .query_row("SELECT strategy FROM runs WHERE run_id = ?1", [run], |r| {
+                    r.get(0)
+                })
+                .with_context(|| format!("実行 {run} が見つかりません"))?;
+            if strategy.starts_with("grid:") {
+                print!("{}", report::grid_table(db.conn(), run)?);
+                return Ok(());
+            }
             print!("{}", report::summary(db.conn(), run)?);
             if total_average {
                 println!("総平均法による年別の実現損益（参考）:");

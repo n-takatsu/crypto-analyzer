@@ -687,8 +687,8 @@ source_url = "https://..."
 | `fetch --exchange --pair --interval --from --to` | 公開 API からローソク足を取得・保存 | #3 |
 | `import-csv --exchange --pair --interval <file>` | CSV からローソク足を取り込み | #3 |
 | `backtest --strategy --params --watchlist --exchange [--fee-exchange] [--scenario]` | 1 回のバックテスト | #3 / #4 |
-| `sweep --grid <file> --train <期間> --test <期間>` | パラメータ総当たり（探索用・確認用を分けて実行） | #4 |
-| `report --run <id>` | 実行要約と比較基準との差、イベント期間の切り分けを表示 | #3 |
+| `grid --config <file> [--out <csv>]` | パラメータ総当たり（`[grid]` の候補値の全組み合わせを、`[split]` の探索用・確認用の期間で実行。親の実行に紐づける） | #4 |
+| `report --run <id>` | 実行要約と比較基準との差、イベント期間の切り分けを表示。総当たりの親の実行なら組み合わせの一覧 | #3 / #4 |
 | `export --run <id> --table <名前>` | CSV 出力 | #3 |
 | `paper` | デモ運用 | 後続 |
 

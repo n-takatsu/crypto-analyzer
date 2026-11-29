@@ -6,11 +6,14 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+use rust_decimal::Decimal;
+
 use crate::domain::{Interval, TimeRange, Timestamp, parse_dec};
 use crate::engine::{ExecModel, FeeMode, RunConfig, SweepConfig};
 use crate::execution::PriceModel;
 use crate::strategy::Strategy;
 use crate::strategy::hold::HoldStrategy;
+use crate::strategy::momentum::{MomentumParams, MomentumRotation};
 use crate::{Error, Result};
 
 #[derive(Debug, Deserialize)]
@@ -21,6 +24,9 @@ pub struct RunFile {
     pub fees: FeeSection,
     pub exec_model: ExecModelSection,
     pub sweep: Option<SweepSection>,
+    /// `grid` コマンドでのみ使う
+    pub grid: Option<GridSection>,
+    pub split: Option<SplitSection>,
     /// 以下は未実装。指定するとエラーになる。
     #[serde(rename = "yield")]
     pub yield_: Option<toml::Value>,
@@ -48,7 +54,37 @@ pub struct RunSection {
 #[serde(deny_unknown_fields)]
 pub struct StrategySection {
     pub name: String,
+    /// `hold` の対象銘柄
     pub asset: Option<String>,
+    /// `momentum_rotation` のパラメータ
+    pub lookback: Option<usize>,
+    pub switch_threshold: Option<String>,
+    pub min_return: Option<String>,
+    pub cost_aware: Option<bool>,
+}
+
+/// パラメータ総当たり（`grid` コマンド）の候補値。省略した項目は `[strategy]` の値を使う。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GridSection {
+    #[serde(default)]
+    pub lookback: Vec<usize>,
+    #[serde(default)]
+    pub switch_threshold: Vec<String>,
+    #[serde(default)]
+    pub min_return: Vec<String>,
+    #[serde(default)]
+    pub cost_aware: Vec<bool>,
+}
+
+/// 探索用（train）と確認用（test）の期間。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitSection {
+    pub train_from: String,
+    pub train_to: String,
+    pub test_from: Option<String>,
+    pub test_to: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,6 +206,7 @@ impl RunFile {
             note: r.note.clone(),
             code_version,
             unsupported,
+            parent_run_id: None,
         })
     }
 
@@ -181,9 +218,134 @@ impl RunFile {
                 })?;
                 Ok(Box::new(HoldStrategy::new(asset)))
             }
+            "momentum_rotation" => Ok(Box::new(MomentumRotation::new(self.momentum_params()?)?)),
             other => Err(Error::Unsupported(format!("戦略 {other}"))),
         }
     }
+
+    /// `[strategy]` のモメンタム・ローテーションのパラメータ（省略時の既定: min_return = 0、cost_aware = true）。
+    pub fn momentum_params(&self) -> Result<MomentumParams> {
+        let s = &self.strategy;
+        let p = MomentumParams {
+            lookback: s.lookback.ok_or_else(|| {
+                Error::Invalid(
+                    "strategy.name = \"momentum_rotation\" には lookback が必要です".into(),
+                )
+            })?,
+            switch_threshold: parse_dec(s.switch_threshold.as_deref().ok_or_else(|| {
+                Error::Invalid(
+                    "strategy.name = \"momentum_rotation\" には switch_threshold が必要です".into(),
+                )
+            })?)?,
+            min_return: parse_dec(s.min_return.as_deref().unwrap_or("0"))?,
+            cost_aware: s.cost_aware.unwrap_or(true),
+        };
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// `grid` コマンド用: 候補値の全組み合わせと、探索用・確認用の期間。
+    pub fn grid_spec(&self) -> Result<GridSpec> {
+        if self.strategy.name != "momentum_rotation" {
+            return Err(Error::Unsupported(format!(
+                "パラメータ総当たりは現在 momentum_rotation のみ対応です（{}）",
+                self.strategy.name
+            )));
+        }
+        let g = self
+            .grid
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("[grid] がありません".into()))?;
+        let sp = self
+            .split
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("[split] がありません".into()))?;
+        let s = &self.strategy;
+        let or_base = |v: &[String], base: Option<&str>, name: &str| -> Result<Vec<Decimal>> {
+            if v.is_empty() {
+                let b = base.ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "grid.{name} か strategy.{name} のどちらかが必要です"
+                    ))
+                })?;
+                Ok(vec![parse_dec(b)?])
+            } else {
+                v.iter().map(|x| parse_dec(x)).collect()
+            }
+        };
+        let lookbacks = if g.lookback.is_empty() {
+            vec![s.lookback.ok_or_else(|| {
+                Error::Invalid("grid.lookback か strategy.lookback のどちらかが必要です".into())
+            })?]
+        } else {
+            g.lookback.clone()
+        };
+        let thresholds = or_base(
+            &g.switch_threshold,
+            s.switch_threshold.as_deref(),
+            "switch_threshold",
+        )?;
+        let min_returns = or_base(
+            &g.min_return,
+            Some(s.min_return.as_deref().unwrap_or("0")),
+            "min_return",
+        )?;
+        let cost_aware = if g.cost_aware.is_empty() {
+            vec![s.cost_aware.unwrap_or(true)]
+        } else {
+            g.cost_aware.clone()
+        };
+        let mut combos = Vec::new();
+        for &lookback in &lookbacks {
+            for &switch_threshold in &thresholds {
+                for &min_return in &min_returns {
+                    for &ca in &cost_aware {
+                        let p = MomentumParams {
+                            lookback,
+                            switch_threshold,
+                            min_return,
+                            cost_aware: ca,
+                        };
+                        p.validate()?;
+                        combos.push(p);
+                    }
+                }
+            }
+        }
+        let train = TimeRange::new(
+            Timestamp::parse(&sp.train_from)?,
+            Timestamp::parse(&sp.train_to)?,
+        )?;
+        let test = match (&sp.test_from, &sp.test_to) {
+            (Some(f), Some(t)) => Some(TimeRange::new(Timestamp::parse(f)?, Timestamp::parse(t)?)?),
+            (None, None) => None,
+            _ => {
+                return Err(Error::Invalid(
+                    "split.test_from と split.test_to は両方指定してください".into(),
+                ));
+            }
+        };
+        if let Some(te) = test
+            && te.from < train.to
+        {
+            return Err(Error::Invalid(
+                "確認用の期間（test）は探索用の期間（train）の後にしてください".into(),
+            ));
+        }
+        Ok(GridSpec {
+            combos,
+            train,
+            test,
+        })
+    }
+}
+
+/// パラメータ総当たりの内容。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GridSpec {
+    pub combos: Vec<MomentumParams>,
+    pub train: TimeRange,
+    pub test: Option<TimeRange>,
 }
 
 /// 約定コストの設定を検証する。コストは負にできず、売りの約定価格が 0 以下になる合計も認めない。

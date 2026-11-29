@@ -1,0 +1,29 @@
+# モメンタム・ローテーション戦略の実行設定の例。
+#
+#   crypto-analyzer backtest --config examples/run.momentum.example.toml
+#
+# パラメータの値は動作確認用の例であり、推奨値ではない（本ツールは投資助言を行わない）。
+
+[run]
+exchange = "bitbank"
+interval = "1day"
+from = "2024-01-01"
+to = "2025-01-01"
+watchlist = "main"
+initial_jpy = "50000"
+benchmarks = ["hold:ETH", "equal_weight:main", "cash"]   # hold:BTC は常に含まれる
+
+[strategy]
+name = "momentum_rotation"
+lookback = 14              # 何本前の終値と比べるか（日足なら 14 日）
+switch_threshold = "0.10"  # 保有銘柄を 10 ポイント以上上回ったら乗り換える
+min_return = "0"           # 最上位の騰落率がこの値以下なら JPY で待機
+cost_aware = true          # 乗り換えの往復コスト（手数料・スプレッド・滑り）を必要な差に上乗せする
+
+[fees]
+mode = "historical"
+
+[exec_model]
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"

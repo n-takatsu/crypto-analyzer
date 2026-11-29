@@ -34,6 +34,9 @@ target/release/crypto-analyzer import-csv --exchange bitbank --pair btc_jpy --in
 # 4. バックテストを実行（設定例: examples/run.hold_btc.example.toml）
 target/release/crypto-analyzer backtest --config run.local.toml
 
+# 4'. モメンタム・ローテーションのパラメータ総当たり（設定例: examples/grid.momentum.example.toml）
+target/release/crypto-analyzer grid --config grid.local.toml --out grid.csv
+
 # 5. 結果を見る・CSV で出す
 target/release/crypto-analyzer report --run 1 --total-average
 target/release/crypto-analyzer export --run 1 --table equity_snapshots --out equity.csv
@@ -44,4 +47,5 @@ target/release/crypto-analyzer export --run 1 --table equity_snapshots --out equ
 ## 状態
 
 - 実装済み（#3）: DB 初期化、条件ファイルの取り込みと時点ごとの参照、bitbank 公開 API からのローソク足取得、CSV 取り込み、バックテスト（未来データの遮断、手数料の履歴、廃止の扱い、移動平均法、利確分の BTC 移送、複数の比較基準）、要約・CSV 出力・総平均法の年別集計
-- 予定: モメンタム・ローテーション戦略（#4）、利回りサービス（#5）、他取引所（#6）、板を使ったデモ執行
+- 実装済み（#4）: モメンタム・ローテーション戦略、パラメータ総当たり（探索用・確認用の期間を分けて実行し、試した組み合わせの数を表示）、結果の一覧と CSV 出力
+- 予定: 利回りサービス（#5）、他取引所（#6）、板を使ったデモ執行
