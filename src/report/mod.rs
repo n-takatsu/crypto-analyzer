@@ -64,13 +64,58 @@ pub fn export_csv<W: Write>(conn: &Connection, run_id: i64, table: &str, out: W)
     Ok(n)
 }
 
-/// 実行要約を文字列で返す。
-///
-/// 金額は保存した 10 進文字列を `Decimal` で読み、集計から表示まで f64 を使わない。
-/// （`v_run_summary` などのビューは閲覧ツール向けの表示用で、REAL に変換している。）
-pub fn summary(conn: &Connection, run_id: i64) -> Result<String> {
+/// 1 回の実行の成績（金額はすべて `Decimal`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunMetrics {
+    pub run_id: i64,
+    pub mode: String,
+    pub exchange: String,
+    pub strategy: String,
+    pub params_json: String,
+    pub fee_mode: String,
+    pub fee_exchange: String,
+    pub split_role: Option<String>,
+    pub initial_jpy: Decimal,
+    pub final_total_jpy: Option<Decimal>,
+    pub total_return: Option<Decimal>,
+    /// 元手を起点にした最大ドローダウン（比率）。
+    pub max_drawdown: Decimal,
+    pub avg_max_weight: Option<Decimal>,
+    pub fills: u64,
+    pub fee_jpy: Decimal,
+    pub slippage_jpy: Decimal,
+    /// 比較基準ごとの最終評価額（記録がなければ None）。
+    pub benchmarks: Vec<(String, Option<Decimal>)>,
+}
+
+impl RunMetrics {
+    pub fn benchmark(&self, name: &str) -> Option<Decimal> {
+        self.benchmarks
+            .iter()
+            .find(|(b, _)| b == name)
+            .and_then(|(_, v)| *v)
+    }
+
+    /// 最終評価額 − 比較基準の最終評価額。
+    pub fn diff_vs(&self, name: &str) -> Option<Decimal> {
+        Some(self.final_total_jpy? - self.benchmark(name)?)
+    }
+}
+
+/// 実行の成績を求める。保存した 10 進文字列を `Decimal` で読み、f64 を使わない。
+/// すべての照会を 1 つの読み取りスナップショット（SAVEPOINT）の中で行い、実行中の書き込みと混ざらないようにする。
+/// SAVEPOINT は呼び出し側がトランザクションを開いていても入れ子にできる。
+pub fn metrics(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
+    conn.execute_batch("SAVEPOINT report_metrics")?;
+    let result = metrics_inner(conn, run_id);
+    // 読み取りのみなので、成功・失敗のどちらでも RELEASE で閉じる
+    conn.execute_batch("RELEASE report_metrics")?;
+    result
+}
+
+fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
     let row = conn.query_row(
-        "SELECT mode, exchange, strategy, params_json, fee_mode, COALESCE(fee_exchange, exchange), initial_jpy
+        "SELECT mode, exchange, strategy, params_json, fee_mode, COALESCE(fee_exchange, exchange), initial_jpy, split_role
          FROM runs WHERE run_id = ?1",
         [run_id],
         |r| {
@@ -82,26 +127,28 @@ pub fn summary(conn: &Connection, run_id: i64) -> Result<String> {
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         },
     );
-    let (mode, ex, strat, params, fee_mode, fee_ex, init) = match row {
-        Ok(r) => r,
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            return Err(Error::NotFound(format!("実行 {run_id}")));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let init = parse_dec(&init)?;
+    let (mode, exchange, strategy, params_json, fee_mode, fee_exchange, init, split_role) =
+        match row {
+            Ok(r) => r,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err(Error::NotFound(format!("実行 {run_id}")));
+            }
+            Err(e) => return Err(e.into()),
+        };
+    let initial_jpy = parse_dec(&init)?;
 
-    // 評価額の推移から最終評価額・最大ドローダウン・平均集中度を求める
+    // 評価額の推移。ドローダウンの起点は元手（初回の売買コストによる下落も含める）
     let mut stmt = conn.prepare(
         "SELECT total_jpy, max_weight FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts",
     )?;
     let rows = stmt.query_map([run_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
-    let (mut last, mut peak, mut max_dd) = (None::<Decimal>, Decimal::ZERO, Decimal::ZERO);
+    let (mut last, mut peak, mut max_dd) = (None::<Decimal>, initial_jpy, Decimal::ZERO);
     let (mut weight_sum, mut n) = (Decimal::ZERO, 0u32);
     for row in rows {
         let (total, w) = row?;
@@ -115,55 +162,18 @@ pub fn summary(conn: &Connection, run_id: i64) -> Result<String> {
         last = Some(total);
     }
 
-    // 約定・手数料・滑り
     let mut stmt = conn.prepare("SELECT fee_jpy, slippage_jpy FROM fills WHERE run_id = ?1")?;
     let rows = stmt.query_map([run_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
-    let (mut fills, mut fee, mut slip) = (0u64, Decimal::ZERO, Decimal::ZERO);
+    let (mut fills, mut fee_jpy, mut slippage_jpy) = (0u64, Decimal::ZERO, Decimal::ZERO);
     for row in rows {
         let (f, s) = row?;
-        fee += parse_dec(&f)?;
-        slip += parse_dec(&s)?;
+        fee_jpy += parse_dec(&f)?;
+        slippage_jpy += parse_dec(&s)?;
         fills += 1;
     }
 
-    let pct = |v: Decimal| format!("{}%", (v * Decimal::ONE_HUNDRED).round_dp(2));
-    let yen = |v: Decimal| format!("{} 円", v.round_dp(0));
-    let mut s = String::new();
-    s.push_str(&format!(
-        "実行 {run_id}（{mode}） 取引所 {ex} 戦略 {strat} {params}\n"
-    ));
-    s.push_str(&format!("手数料: {fee_mode}（参照先 {fee_ex}）\n"));
-    match last {
-        Some(fin) => s.push_str(&format!(
-            "元手 {} → 最終評価額 {}（{}）\n",
-            yen(init),
-            yen(fin),
-            if init > Decimal::ZERO {
-                pct(fin / init - Decimal::ONE)
-            } else {
-                "-".into()
-            }
-        )),
-        None => s.push_str(&format!("元手 {} → 評価額の記録なし\n", yen(init))),
-    }
-    let avg_w = if n > 0 {
-        pct(weight_sum / Decimal::from(n))
-    } else {
-        "-".into()
-    };
-    s.push_str(&format!(
-        "最大ドローダウン {}  平均集中度 {avg_w}\n",
-        pct(max_dd)
-    ));
-    s.push_str(&format!(
-        "約定 {fills} 件  手数料 {}  滑り {}\n",
-        yen(fee),
-        yen(slip)
-    ));
-
-    s.push_str("比較基準との差（最終評価額 − 比較基準）:\n");
     let mut stmt = conn.prepare(
         "SELECT b.benchmark,
                 (SELECT value_jpy FROM benchmark_snapshots x
@@ -173,18 +183,258 @@ pub fn summary(conn: &Connection, run_id: i64) -> Result<String> {
     let rows = stmt.query_map([run_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
     })?;
+    let mut benchmarks = Vec::new();
     for row in rows {
         let (b, v) = row?;
-        match (v, last) {
-            (Some(v), Some(fin)) => {
-                let v = parse_dec(&v)?;
-                let diff = (fin - v).round_dp(0);
-                let sign = if diff >= Decimal::ZERO { "+" } else { "" };
-                s.push_str(&format!("  {b}: {}（差 {sign}{diff} 円）\n", yen(v)));
-            }
+        benchmarks.push((b, v.as_deref().map(parse_dec).transpose()?));
+    }
+
+    Ok(RunMetrics {
+        run_id,
+        mode,
+        exchange,
+        strategy,
+        params_json,
+        fee_mode,
+        fee_exchange,
+        split_role,
+        initial_jpy,
+        final_total_jpy: last,
+        total_return: last
+            .filter(|_| initial_jpy > Decimal::ZERO)
+            .map(|f| f / initial_jpy - Decimal::ONE),
+        max_drawdown: max_dd,
+        avg_max_weight: (n > 0).then(|| weight_sum / Decimal::from(n)),
+        fills,
+        fee_jpy,
+        slippage_jpy,
+        benchmarks,
+    })
+}
+
+pub fn pct(v: Decimal) -> String {
+    format!("{}%", (v * Decimal::ONE_HUNDRED).round_dp(2))
+}
+
+fn yen(v: Decimal) -> String {
+    format!("{} 円", v.round_dp(0))
+}
+
+fn signed_yen(v: Decimal) -> String {
+    let v = v.round_dp(0);
+    if v >= Decimal::ZERO {
+        format!("+{v} 円")
+    } else {
+        format!("{v} 円")
+    }
+}
+
+/// 実行要約を文字列で返す。
+pub fn summary(conn: &Connection, run_id: i64) -> Result<String> {
+    let m = metrics(conn, run_id)?;
+    let mut s = String::new();
+    s.push_str(&format!(
+        "実行 {}（{}） 取引所 {} 戦略 {} {}\n",
+        m.run_id, m.mode, m.exchange, m.strategy, m.params_json
+    ));
+    s.push_str(&format!(
+        "手数料: {}（参照先 {}）\n",
+        m.fee_mode, m.fee_exchange
+    ));
+    match (m.final_total_jpy, m.total_return) {
+        (Some(fin), Some(r)) => s.push_str(&format!(
+            "元手 {} → 最終評価額 {}（{}）\n",
+            yen(m.initial_jpy),
+            yen(fin),
+            pct(r)
+        )),
+        _ => s.push_str(&format!("元手 {} → 評価額の記録なし\n", yen(m.initial_jpy))),
+    }
+    s.push_str(&format!(
+        "最大ドローダウン {}  平均集中度 {}\n",
+        pct(m.max_drawdown),
+        m.avg_max_weight.map(pct).unwrap_or_else(|| "-".into())
+    ));
+    s.push_str(&format!(
+        "約定 {} 件  手数料 {}  滑り {}\n",
+        m.fills,
+        yen(m.fee_jpy),
+        yen(m.slippage_jpy)
+    ));
+    s.push_str("比較基準との差（最終評価額 − 比較基準）:\n");
+    for (b, v) in &m.benchmarks {
+        match (v, m.final_total_jpy) {
+            (Some(v), Some(fin)) => s.push_str(&format!(
+                "  {b}: {}（差 {}）\n",
+                yen(*v),
+                signed_yen(fin - v)
+            )),
             _ => s.push_str(&format!("  {b}: 記録なし\n")),
         }
     }
     s.push_str("※ 本ツールは投資助言を行いません。結果は検証用の参考値です。\n");
     Ok(s)
+}
+
+/// パラメータ総当たりの 1 行（探索用・確認用の成績）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GridReportRow {
+    pub params_json: String,
+    pub train: RunMetrics,
+    pub test: Option<RunMetrics>,
+}
+
+/// 親の実行に紐づく組み合わせの成績を、探索用の最終評価額の高い順に返す。
+pub fn grid_rows(conn: &Connection, parent_run_id: i64) -> Result<Vec<GridReportRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT run_id, params_json, split_role FROM runs WHERE parent_run_id = ?1 ORDER BY run_id",
+    )?;
+    let rows = stmt.query_map([parent_run_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut by_params: Vec<(String, Option<RunMetrics>, Option<RunMetrics>)> = Vec::new();
+    for row in rows {
+        let (id, params, role) = row?;
+        let m = metrics(conn, id)?;
+        let idx = match by_params.iter().position(|(p, _, _)| *p == params) {
+            Some(i) => i,
+            None => {
+                by_params.push((params.clone(), None, None));
+                by_params.len() - 1
+            }
+        };
+        match role.as_deref() {
+            Some("test") => by_params[idx].2 = Some(m),
+            _ => by_params[idx].1 = Some(m),
+        }
+    }
+    let mut out: Vec<GridReportRow> = by_params
+        .into_iter()
+        .filter_map(|(params_json, train, test)| {
+            train.map(|train| GridReportRow {
+                params_json,
+                train,
+                test,
+            })
+        })
+        .collect();
+    out.sort_by_key(|r| std::cmp::Reverse(r.train.final_total_jpy));
+    Ok(out)
+}
+
+/// パラメータ総当たりの結果を表にする。
+pub fn grid_table(conn: &Connection, parent_run_id: i64) -> Result<String> {
+    let rows = grid_rows(conn, parent_run_id)?;
+    let mut s = format!(
+        "パラメータ総当たり（親の実行 {parent_run_id}）: 試した組み合わせ {} 件\n",
+        rows.len()
+    );
+    s.push_str(
+        "※ 組み合わせを多く試すほど、探索用の期間で偶然よく見える組み合わせが現れます。確認用の期間の成績と並べて判断してください。\n",
+    );
+    s.push_str("順位 | パラメータ | 探索用: 損益率 / BTC保有との差 / 最大DD / 約定 | 確認用: 損益率 / BTC保有との差 / 最大DD / 約定\n");
+    let fmt = |m: &RunMetrics| {
+        format!(
+            "{} / {} / {} / {}",
+            m.total_return.map(pct).unwrap_or_else(|| "-".into()),
+            m.diff_vs("hold:BTC")
+                .map(signed_yen)
+                .unwrap_or_else(|| "-".into()),
+            pct(m.max_drawdown),
+            m.fills
+        )
+    };
+    for (i, r) in rows.iter().enumerate() {
+        s.push_str(&format!(
+            "{:>3} | {} | {} | {}\n",
+            i + 1,
+            r.params_json,
+            fmt(&r.train),
+            r.test.as_ref().map(fmt).unwrap_or_else(|| "-".into())
+        ));
+    }
+    s.push_str("※ 本ツールは投資助言を行いません。結果は検証用の参考値です。\n");
+    Ok(s)
+}
+
+/// パラメータ総当たりの結果を CSV で書き出す。
+pub fn grid_csv<W: Write>(conn: &Connection, parent_run_id: i64, out: W) -> Result<usize> {
+    let rows = grid_rows(conn, parent_run_id)?;
+    let mut w = csv::Writer::from_writer(out);
+    w.write_record([
+        "rank",
+        "params_json",
+        "train_run_id",
+        "train_return",
+        "train_final_jpy",
+        "train_diff_vs_hold_btc_jpy",
+        "train_max_drawdown",
+        "train_fills",
+        "train_fee_jpy",
+        "test_run_id",
+        "test_return",
+        "test_final_jpy",
+        "test_diff_vs_hold_btc_jpy",
+        "test_max_drawdown",
+        "test_fills",
+        "test_fee_jpy",
+    ])?;
+    let d = |v: Option<Decimal>| v.map(|x| x.normalize().to_string()).unwrap_or_default();
+    let cols = |m: Option<&RunMetrics>| -> Vec<String> {
+        match m {
+            Some(m) => vec![
+                m.run_id.to_string(),
+                d(m.total_return),
+                d(m.final_total_jpy),
+                d(m.diff_vs("hold:BTC")),
+                d(Some(m.max_drawdown)),
+                m.fills.to_string(),
+                d(Some(m.fee_jpy)),
+            ],
+            None => vec![String::new(); 7],
+        }
+    };
+    for (i, r) in rows.iter().enumerate() {
+        let mut rec = vec![(i + 1).to_string(), r.params_json.clone()];
+        rec.extend(cols(Some(&r.train)));
+        rec.extend(cols(r.test.as_ref()));
+        w.write_record(&rec)?;
+    }
+    w.flush()?;
+    Ok(rows.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Db;
+
+    #[test]
+    fn drawdown_starts_from_initial_capital_and_reads_in_a_savepoint() {
+        let db = Db::open_in_memory().unwrap();
+        let c = db.conn();
+        c.execute_batch(
+            "INSERT INTO exchanges VALUES ('ex', 'ex', NULL);
+             INSERT INTO runs (run_id, mode, exchange, strategy, params_json, exec_model_json, initial_jpy, started_at)
+             VALUES (1, 'backtest', 'ex', 's', '{}', '{}', '50000', 0);
+             INSERT INTO equity_snapshots (run_id, ts, jpy_balance, holdings_json, hot_jpy, cold_btc, total_jpy, max_weight)
+             VALUES (1, 1, '0', '{}', '49900', '0', '49900', '1'),
+                    (1, 2, '0', '{}', '49900', '0', '49900', '1');",
+        )
+        .unwrap();
+        let m = metrics(c, 1).unwrap();
+        // 初回の売買コストで 50,000 → 49,900 に下がった分（0.2%）をドローダウンに含める
+        assert_eq!(m.max_drawdown, crate::domain::dec("0.002"));
+        // 呼び出し側がトランザクションを開いていても入れ子で動く
+        c.execute_batch("BEGIN").unwrap();
+        assert!(metrics(c, 1).is_ok());
+        c.execute_batch("COMMIT").unwrap();
+        assert!(c.is_autocommit());
+        assert!(matches!(metrics(c, 999), Err(Error::NotFound(_))));
+        assert!(c.is_autocommit(), "失敗しても SAVEPOINT を閉じる");
+    }
 }

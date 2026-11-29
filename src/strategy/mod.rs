@@ -3,6 +3,7 @@
 //! 戦略は「何を持ちたいか」とその根拠だけを返す。数量・注文・手数料の計算は執行側が行う。
 
 pub mod hold;
+pub mod momentum;
 
 use std::collections::HashMap;
 

@@ -5,6 +5,7 @@
 
 pub mod clock;
 pub mod config;
+pub mod grid;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -265,7 +266,7 @@ impl<'a> Runner<'a> {
                 data_from: self.cfg.range.from,
                 data_to: self.cfg.range.to,
                 split_role: self.cfg.split_role.as_deref(),
-                parent_run_id: None,
+                parent_run_id: self.cfg.parent_run_id,
                 note: self.cfg.note.as_deref(),
             },
         )?;
@@ -941,5 +942,166 @@ impl<'a> Runner<'a> {
         })();
         self.benches = benches;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::catalog::import;
+    use crate::domain::{Interval, dec};
+    use crate::execution::PriceModel;
+    use crate::portfolio::Position;
+    use crate::storage::candles::upsert_candles;
+    use crate::strategy::hold::HoldStrategy;
+
+    const CATALOG: &str = r#"
+[[exchanges]]
+exchange = "ex"
+name = "Test exchange"
+
+[[assets]]
+asset = "BTC"
+
+[[instruments]]
+exchange = "ex"
+pair = "btc_jpy"
+base = "BTC"
+min_order_qty = "0.0001"
+qty_step = "0.0001"
+
+[[fee_schedules]]
+exchange = "ex"
+effective_from = "2023-01-01"
+maker_rate = "0"
+taker_rate = "0.001"
+
+[[withdrawal_fees]]
+exchange = "ex"
+asset = "BTC"
+effective_from = "2023-01-01"
+fee_qty = "0.0006"
+
+[[watchlists]]
+name = "main"
+members = [{ asset = "BTC", added_at = "2023-01-01" }]
+"#;
+
+    /// 端数の BTC を持った JPY 待機中の状態から移送しても、評価額は元手を下回らない。
+    #[test]
+    fn sweep_with_dust_keeps_base_capital() {
+        let db = Db::open_in_memory().unwrap();
+        import::import_str(db.conn(), CATALOG).unwrap();
+        let t0 = Timestamp::parse("2024-01-01T00:00:00Z").unwrap();
+        let candles: Vec<Candle> = (0..10)
+            .map(|i| Candle {
+                open_time: t0.plus_ms(i * Interval::Day1.duration_ms()),
+                open: dec("10000000"),
+                high: dec("10000000"),
+                low: dec("10000000"),
+                close: dec("10000000"),
+                volume: dec("1"),
+            })
+            .collect();
+        upsert_candles(
+            db.conn(),
+            "ex",
+            "btc_jpy",
+            Interval::Day1,
+            &candles,
+            "test",
+            Timestamp(0),
+        )
+        .unwrap();
+        let catalog = Catalog::load(db.conn()).unwrap();
+        let cfg = RunConfig {
+            exchange: "ex".into(),
+            interval: Interval::Day1,
+            range: TimeRange::new(
+                t0.plus_ms(Interval::Day1.duration_ms()),
+                t0.plus_ms(9 * Interval::Day1.duration_ms()),
+            )
+            .unwrap(),
+            watchlist: "main".into(),
+            initial_jpy: dec("20000"),
+            fee: FeeMode::Historical { fee_exchange: None },
+            exec_model: ExecModel {
+                default: PriceModel {
+                    half_spread_rate: dec("0.0005"),
+                    slippage_rate: dec("0.0005"),
+                },
+                per_pair: HashMap::new(),
+                delist_slippage_rate: dec("0.02"),
+            },
+            sweep: Some(SweepConfig {
+                base_capital_jpy: dec("10000"),
+                threshold_jpy: dec("1000"),
+                min_transfer_btc: dec("0.0001"),
+                destination: "external_wallet".into(),
+                destination_label: "cold".into(),
+            }),
+            benchmarks: vec![],
+            split_role: None,
+            note: None,
+            code_version: None,
+            unsupported: vec![],
+            parent_run_id: None,
+        };
+        let mut strategy = HoldStrategy::new("NONE");
+        let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg).unwrap();
+        runner.run_id = recorder::insert_run(
+            db.conn(),
+            &RunRecord {
+                mode: "backtest",
+                exchange: "ex",
+                watchlist_id: None,
+                strategy: "test",
+                params_json: "{}".into(),
+                fee_mode: "historical",
+                fee_exchange: None,
+                fee_override_json: None,
+                exec_model_json: "{}".into(),
+                sweep_json: None,
+                initial_jpy: dec("20000"),
+                code_version: None,
+                data_from: cfg.range.from,
+                data_to: cfg.range.to,
+                split_role: None,
+                parent_run_id: None,
+                note: None,
+            },
+        )
+        .unwrap();
+        // JPY 20,000 と、最小注文数量未満の端数 0.00005 BTC（500 円相当）
+        runner.portfolio.jpy = dec("20000");
+        runner.portfolio.positions.insert(
+            BTC.to_string(),
+            Position {
+                qty: dec("0.00005"),
+                cold_qty: dec("0"),
+                avg_cost: dec("10000000"),
+            },
+        );
+        let t = t0.plus_ms(2 * Interval::Day1.duration_ms());
+        let prices = runner.prices(t);
+        assert!(
+            runner
+                .portfolio
+                .sellable(&prices, |a| runner.min_qty(a))
+                .is_empty(),
+            "端数は売却対象外"
+        );
+
+        runner.sweep(t).unwrap();
+
+        let transfers: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM transfers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(transfers, 1, "移送が行われる");
+        let hot = runner.portfolio.hot_value(&runner.prices(t));
+        assert!(hot >= dec("10000"), "移送後の評価額 {hot} が元手を下回った");
     }
 }

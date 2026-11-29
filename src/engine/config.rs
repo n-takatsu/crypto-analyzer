@@ -101,4 +101,6 @@ pub struct RunConfig {
     pub code_version: Option<String>,
     /// 設定されているが未実装の機能（指定されていればエラーにする）。
     pub unsupported: Vec<String>,
+    /// パラメータ総当たりの親の実行（`runs.parent_run_id`）。
+    pub parent_run_id: Option<i64>,
 }

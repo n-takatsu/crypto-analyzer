@@ -1,0 +1,41 @@
+# モメンタム・ローテーションのパラメータ総当たりの例。
+#
+#   crypto-analyzer grid --config examples/grid.momentum.example.toml --out grid.csv
+#
+# 探索用（train）の期間で全組み合わせを実行し、同じ組み合わせを確認用（test）の期間でも実行する。
+# 組み合わせを増やすほど、探索用の期間で偶然よく見える組み合わせが現れやすくなる（過剰適合）。
+# 確認用の期間の成績と並べて判断すること。値は例であり、推奨値ではない。
+
+[run]
+exchange = "bitbank"
+interval = "1day"
+from = "2022-01-01"        # grid では [split] の期間を使う（ここは backtest 用）
+to = "2025-01-01"
+watchlist = "main"
+initial_jpy = "50000"
+benchmarks = ["hold:ETH", "cash"]
+
+[strategy]
+name = "momentum_rotation"
+min_return = "0"
+cost_aware = true
+
+[grid]
+lookback = [7, 14, 30]
+switch_threshold = ["0.05", "0.10", "0.20"]
+# min_return = ["0", "0.02"]
+# cost_aware = [true, false]
+
+[split]
+train_from = "2022-01-01"
+train_to = "2024-01-01"
+test_from = "2024-01-01"
+test_to = "2025-01-01"
+
+[fees]
+mode = "historical"
+
+[exec_model]
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"
