@@ -710,3 +710,51 @@ effective_at = "2024-03-31"
         vec![(day(8).ms(), dec("0.9905"))]
     );
 }
+
+#[test]
+fn delist_announcement_during_lock_without_early_exit_is_blocked() {
+    let (db, _) = setup();
+    import::import_str(
+        db.conn(),
+        r#"
+[[instrument_events]]
+exchange = "ex"
+pair = "eth_jpy"
+ts = "2024-01-03T12:00:00Z"
+kind = "delist_announced"
+effective_at = "2024-03-31"
+"#,
+    )
+    .unwrap();
+    let catalog = Catalog::load(db.conn()).unwrap();
+    let mut cfg = config("400000", 10);
+    // 7 日満期・途中解約不可の貸出
+    cfg.yield_cfg = holding_yield(YieldKind::Lending, OnExit::EarlyExit);
+    let (mut s, _) = script(100);
+    let r = run_backtest(&db, &catalog, &mut s, &cfg).unwrap();
+
+    // 発表（2 日目）から満期の前日（6 日目）までは手続きも売却もできないので blocked、
+    // 満期で返還された 7 日目に forced_exit として売却する
+    let actions: Vec<(i64, String)> = {
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT ts, action FROM decisions WHERE run_id = ?1
+                   AND action IN ('blocked', 'forced_exit') ORDER BY decision_id",
+            )
+            .unwrap();
+        stmt.query_map([r.run_id], |x| Ok((x.get(0)?, x.get(1)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    let expected: Vec<(i64, String)> = (2..7)
+        .map(|d| (day(d).ms(), "blocked".to_string()))
+        .chain([(day(7).ms(), "forced_exit".to_string())])
+        .collect();
+    assert_eq!(actions, expected);
+    assert_eq!(
+        sells(&db, r.run_id, "eth_jpy"),
+        vec![(day(7).ms(), dec("1.0007"))]
+    );
+}

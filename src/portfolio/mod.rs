@@ -67,15 +67,16 @@ impl YieldLot {
     }
 
     /// いま解除を申請した場合に売却可能になる時刻（申請済みならその時刻）。
+    /// 満期のある貸出で未申請なら、満期で自動的に返還される時刻。
     pub fn earliest_available(&self, now: Timestamp) -> Timestamp {
-        self.available_at.unwrap_or_else(|| {
-            let start = if now < self.lock_until {
-                self.lock_until
-            } else {
-                now
-            };
-            start.plus_ms(i64::from(self.program.unbonding_days) * crate::domain::time::DAY_MS)
-        })
+        if let Some(a) = self.available_at {
+            return a;
+        }
+        if self.matures() {
+            return self.lock_until.max(now);
+        }
+        let start = self.lock_until.max(now);
+        start.plus_ms(i64::from(self.program.unbonding_days) * crate::domain::time::DAY_MS)
     }
 }
 
@@ -145,7 +146,7 @@ impl Portfolio {
         let day = crate::domain::time::DAY_MS;
         let lot_id = self.next_lot_id;
         self.next_lot_id += 1;
-        self.lots.push(YieldLot {
+        let mut lot = YieldLot {
             lot_id,
             asset,
             program: program.clone(),
@@ -156,7 +157,12 @@ impl Portfolio {
             lock_until: t.plus_ms(i64::from(program.lock_days) * day),
             next_payout: Some(t.plus_ms(i64::from(program.payout_interval_days) * day)),
             available_at: None,
-        });
+        };
+        // 満期のある貸出は、初回の付与も満期を超えない（満期が付与間隔より短い場合）
+        if lot.matures() {
+            lot.next_payout = lot.next_payout.map(|n| n.min(lot.lock_until));
+        }
+        self.lots.push(lot);
         Ok(lot_id)
     }
 
@@ -212,11 +218,16 @@ impl Portfolio {
             .iter()
             .position(|l| l.lot_id == lot_id)
             .ok_or_else(|| Error::Invalid(format!("利回りサービスの口 {lot_id} がありません")))?;
-        let lot = self.lots.remove(i);
+        // 途中解約手数料で数量が 0 になった口は、保有の記録がなくても閉じる
+        if self.lots[i].qty.is_zero() {
+            return Ok(self.lots.remove(i));
+        }
+        let asset = self.lots[i].asset.clone();
         let p = self
             .positions
-            .get_mut(&lot.asset)
-            .ok_or_else(|| Error::Invalid(format!("{} を保有していません", lot.asset)))?;
+            .get_mut(&asset)
+            .ok_or_else(|| Error::Invalid(format!("{asset} を保有していません")))?;
+        let lot = self.lots.remove(i);
         p.locked_qty -= lot.qty;
         p.qty += lot.qty;
         Ok(lot)
@@ -626,6 +637,49 @@ mod tests {
         assert_eq!(lot.qty, dec("1.485"));
         assert_eq!(p.qty("ETH"), dec("2.085"));
         assert_eq!(p.locked_qty("ETH"), Decimal::ZERO);
+        assert!(p.lots.is_empty());
+    }
+
+    #[test]
+    fn maturing_lending_pays_and_returns_at_maturity() {
+        let mut p = Portfolio::new(dec("1000"));
+        p.apply_buy("ETH", dec("1"), dec("100"), dec("0")).unwrap();
+        let day = crate::domain::time::DAY_MS;
+        let prog = YieldProgram {
+            kind: YieldKind::Lending,
+            lock_days: 7,
+            unbonding_days: 2,
+            payout_interval_days: 30,
+            early_exit: crate::catalog::EarlyExit::None,
+            ..program(false)
+        };
+        let id = p
+            .start_lot(&prog, dec("1"), LotPurpose::Holding, Timestamp(0))
+            .unwrap();
+        let lot = p.lot(id).unwrap();
+        // 付与間隔が満期より長くても、初回の付与は満期
+        assert_eq!(lot.next_payout, Some(Timestamp(7 * day)));
+        // 未申請の満期つき貸出は、解除待ちを足さず満期で売却可能になる
+        assert_eq!(lot.earliest_available(Timestamp(day)), Timestamp(7 * day));
+    }
+
+    #[test]
+    fn zero_quantity_lot_closes_without_position() {
+        let mut p = Portfolio::new(dec("0"));
+        p.apply_buy("ETH", dec("1"), dec("0"), dec("0")).unwrap();
+        let prog = YieldProgram {
+            early_exit: crate::catalog::EarlyExit::WithFee(dec("1")),
+            ..program(true)
+        };
+        let id = p
+            .start_lot(&prog, dec("1"), LotPurpose::Holding, Timestamp(0))
+            .unwrap();
+        p.request_exit(id, Timestamp(1), dec("1")).unwrap();
+        // 同じ銘柄の売却などで保有の記録が消えた状態（全数量 0 の保有は apply_sell が削除する）
+        assert!(p.positions["ETH"].total_qty().is_zero());
+        p.positions.remove("ETH");
+        let lot = p.release_lot(id).unwrap();
+        assert!(lot.qty.is_zero());
         assert!(p.lots.is_empty());
     }
 }

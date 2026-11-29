@@ -527,8 +527,13 @@ impl<'a> Runner<'a> {
         if !announced.is_empty() {
             for a in &announced {
                 // 解除待ちの口しかなく売れる分もなければ、手続きを待つだけなので blocked として記録する
-                let pending = self.lot_ids(|l| l.asset == *a && !l.exit_requested());
-                if pending.is_empty() && !sellable.contains(a) {
+                // 手続きできる口（ロック期間後、または途中解約できる）があるか
+                let actionable = self.lot_ids(|l| {
+                    l.asset == *a
+                        && !l.exit_requested()
+                        && (t >= l.lock_until || l.program.early_exit != EarlyExit::None)
+                });
+                if actionable.is_empty() && !sellable.contains(a) {
                     self.decision(
                         t,
                         primary.as_deref(),
@@ -536,7 +541,7 @@ impl<'a> Runner<'a> {
                         &json!({}),
                         "blocked",
                         Some(a),
-                        "取扱廃止の発表済みだが利回りサービスの解除待ちのため売却できない",
+                        "取扱廃止の発表済みだが利回りサービスのロック期間中・解除待ちのため売却できない",
                     )?;
                     continue;
                 }
@@ -630,28 +635,31 @@ impl<'a> Runner<'a> {
     }
 
     /// 戦略に見せる保有銘柄と、売れるようになる時刻。
-    /// 売却可能な保有があればその最大の銘柄、なければ保有目的で利回りサービス中の最大の銘柄。
+    /// 銘柄ごとに、売却可能な保有（端数を除く）と保有目的で利回りサービス中の口の評価額を合算し、
+    /// 最大の銘柄を選ぶ。利確分の移し先として貸し出している口は含めない。
     fn holding_primary(
         &self,
         t: Timestamp,
         sellable: &[Asset],
     ) -> (Option<Asset>, Option<Timestamp>) {
-        let primary = sellable.first().cloned().or_else(|| {
-            let prices = self.prices(t);
-            let mut by: HashMap<&str, Decimal> = HashMap::new();
-            for l in self
-                .portfolio
-                .lots
-                .iter()
-                .filter(|l| l.purpose == LotPurpose::Holding)
-            {
-                *by.entry(l.asset.as_str()).or_default() +=
-                    l.qty * prices.get(&l.asset).copied().unwrap_or_default();
-            }
-            by.into_iter()
-                .max_by(|x, y| x.1.cmp(&y.1).then_with(|| y.0.cmp(x.0)))
-                .map(|(a, _)| a.to_string())
-        });
+        let prices = self.prices(t);
+        let price = |a: &str| prices.get(a).copied().unwrap_or_default();
+        let mut by: HashMap<&str, Decimal> = HashMap::new();
+        for a in sellable {
+            *by.entry(a.as_str()).or_default() += self.portfolio.qty(a) * price(a);
+        }
+        for l in self
+            .portfolio
+            .lots
+            .iter()
+            .filter(|l| l.purpose == LotPurpose::Holding)
+        {
+            *by.entry(l.asset.as_str()).or_default() += l.qty * price(&l.asset);
+        }
+        let primary = by
+            .into_iter()
+            .max_by(|x, y| x.1.cmp(&y.1).then_with(|| y.0.cmp(x.0)))
+            .map(|(a, _)| a.to_string());
         let until = primary.as_deref().and_then(|a| {
             self.portfolio
                 .lots
@@ -1112,9 +1120,13 @@ impl<'a> Runner<'a> {
         }
         // 解除で売却可能に戻った分を含めて計画する
         let sellable = self.portfolio.sellable(prices, |a| self.min_qty(a));
-        let target_locked = target_name
-            .as_ref()
-            .is_some_and(|a| self.portfolio.locked_qty(a) > Decimal::ZERO);
+        // 保有目的の口だけを保有済みとみなす（利確分の貸出は取引資金の保有ではない）
+        let target_locked = target_name.as_ref().is_some_and(|a| {
+            self.portfolio
+                .lots
+                .iter()
+                .any(|l| l.purpose == LotPurpose::Holding && l.asset == *a)
+        });
         let can_buy_more = match &target {
             Target::Hold { asset, .. } => self.can_buy_more(asset, prices),
             Target::Cash => false,
@@ -1228,9 +1240,13 @@ impl<'a> Runner<'a> {
             let (q, id) = self.catalog.withdrawal_fee_at(&self.cfg.exchange, BTC, t)?;
             (q, Some(id), None)
         };
-        let min_transfer = cfg
-            .min_transfer_btc
-            .max(program.as_ref().and_then(|p| p.min_qty).unwrap_or_default());
+        // 貸出の場合は、条件の最小数量（なければ最小注文数量）にも届く必要がある
+        let min_transfer = match &program {
+            Some(p) => cfg
+                .min_transfer_btc
+                .max(p.min_qty.or(self.min_qty(BTC)).unwrap_or_default()),
+            None => cfg.min_transfer_btc,
+        };
         // 超過分の上限（送金手数料込み）
         let cap_by_excess = excess / btc_price - fee_qty;
         let (reason_buy, reason_hold) = if lending {
