@@ -1,0 +1,282 @@
+//! 実行中の記録（docs/architecture.md §10）。
+//!
+//! 価格・数量・金額は 10 進文字列で保存する。秘密情報は扱わない。
+
+use rusqlite::{Connection, params};
+use rust_decimal::Decimal;
+
+use crate::Result;
+use crate::domain::{ExecOutcome, OrderRequest, OrderSize, Timestamp, fmt_dec};
+use crate::portfolio::CostBasisChange;
+
+fn d(v: Decimal) -> String {
+    fmt_dec(v)
+}
+
+pub struct RunRecord<'a> {
+    pub mode: &'a str,
+    pub exchange: &'a str,
+    pub watchlist_id: Option<i64>,
+    pub strategy: &'a str,
+    pub params_json: String,
+    pub fee_mode: &'a str,
+    pub fee_exchange: Option<&'a str>,
+    pub fee_override_json: Option<String>,
+    pub exec_model_json: String,
+    pub sweep_json: Option<String>,
+    pub initial_jpy: Decimal,
+    pub code_version: Option<&'a str>,
+    pub data_from: Timestamp,
+    pub data_to: Timestamp,
+    pub split_role: Option<&'a str>,
+    pub parent_run_id: Option<i64>,
+    pub note: Option<&'a str>,
+}
+
+pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO runs (mode, exchange, watchlist_id, strategy, params_json, fee_mode, fee_exchange,
+                           fee_override_json, exec_model_json, sweep_json, initial_jpy, code_version,
+                           data_from, data_to, split_role, parent_run_id, started_at, status, note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18)",
+        params![
+            r.mode,
+            r.exchange,
+            r.watchlist_id,
+            r.strategy,
+            r.params_json,
+            r.fee_mode,
+            r.fee_exchange,
+            r.fee_override_json,
+            r.exec_model_json,
+            r.sweep_json,
+            d(r.initial_jpy),
+            r.code_version,
+            r.data_from.ms(),
+            r.data_to.ms(),
+            r.split_role,
+            r.parent_run_id,
+            chrono::Utc::now().timestamp_millis(),
+            r.note,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn finish_run(conn: &Connection, run_id: i64, status: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE runs SET status = ?2, finished_at = ?3 WHERE run_id = ?1",
+        params![run_id, status, chrono::Utc::now().timestamp_millis()],
+    )?;
+    Ok(())
+}
+
+pub fn insert_benchmark(
+    conn: &Connection,
+    run_id: i64,
+    name: &str,
+    definition: &serde_json::Value,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO benchmarks (run_id, benchmark, definition_json) VALUES (?1, ?2, ?3)",
+        params![run_id, name, definition.to_string()],
+    )?;
+    Ok(())
+}
+
+pub struct DecisionRecord<'a> {
+    pub ts: Timestamp,
+    pub held_asset: Option<&'a str>,
+    pub universe: &'a [String],
+    pub scores: &'a serde_json::Value,
+    pub action: &'a str,
+    pub target_asset: Option<&'a str>,
+    pub reason: &'a str,
+}
+
+pub fn insert_decision(conn: &Connection, run_id: i64, r: &DecisionRecord) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO decisions (run_id, ts, held_asset, universe_json, scores_json, action, target_asset, reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            run_id,
+            r.ts.ms(),
+            r.held_asset,
+            serde_json::to_string(r.universe)?,
+            r.scores.to_string(),
+            r.action,
+            r.target_asset,
+            r.reason,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// 注文と、約定していれば約定を記録する。約定 ID を返す。
+pub fn insert_order_and_fill(
+    conn: &Connection,
+    run_id: i64,
+    exchange: &str,
+    decision_id: Option<i64>,
+    ts: Timestamp,
+    order: &OrderRequest,
+    outcome: &ExecOutcome,
+) -> Result<Option<i64>> {
+    let (req_qty, req_jpy) = match order.size {
+        OrderSize::BaseQty(q) => (Some(d(q)), None),
+        OrderSize::QuoteBudget(b) => (None, Some(d(b))),
+    };
+    let (status, reject) = match outcome {
+        ExecOutcome::Filled(_) => ("filled", None),
+        ExecOutcome::Rejected(r) => ("rejected", Some(r.as_str())),
+    };
+    conn.execute(
+        "INSERT INTO orders (run_id, decision_id, ts, exchange, pair, side, order_type, requested_qty,
+                             requested_jpy, status, reject_reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'market', ?7, ?8, ?9, ?10)",
+        params![
+            run_id,
+            decision_id,
+            ts.ms(),
+            exchange,
+            order.pair,
+            order.side.as_str(),
+            req_qty,
+            req_jpy,
+            status,
+            reject
+        ],
+    )?;
+    let order_id = conn.last_insert_rowid();
+    let ExecOutcome::Filled(f) = outcome else {
+        return Ok(None);
+    };
+    conn.execute(
+        "INSERT INTO fills (order_id, run_id, ts, exchange, pair, side, price, qty, fee_jpy, fee_rate,
+                            fee_schedule_id, liquidity, ref_price, slippage_jpy)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            order_id,
+            run_id,
+            f.ts.ms(),
+            exchange,
+            order.pair,
+            order.side.as_str(),
+            d(f.price),
+            d(f.qty),
+            d(f.fee_jpy),
+            d(f.fee_rate),
+            f.fee_schedule_id,
+            f.liquidity.as_str(),
+            f.ref_price.map(d),
+            d(f.slippage_jpy),
+        ],
+    )?;
+    Ok(Some(conn.last_insert_rowid()))
+}
+
+pub fn insert_cost_basis(
+    conn: &Connection,
+    run_id: i64,
+    exchange: &str,
+    ts: Timestamp,
+    c: &CostBasisChange,
+    fill_id: Option<i64>,
+    transfer_id: Option<i64>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO cost_basis_events (run_id, ts, exchange, asset, kind, fill_id, transfer_id, qty_change,
+                                        jpy_amount, qty_after, avg_cost_after, realized_pnl_jpy)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            run_id,
+            ts.ms(),
+            exchange,
+            c.asset,
+            c.kind,
+            fill_id,
+            transfer_id,
+            d(c.qty_change),
+            d(c.jpy_amount),
+            d(c.qty_after),
+            d(c.avg_cost_after),
+            d(c.realized_pnl_jpy),
+        ],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn insert_transfer(
+    conn: &Connection,
+    run_id: i64,
+    exchange: &str,
+    decision_id: Option<i64>,
+    ts: Timestamp,
+    asset: &str,
+    qty: Decimal,
+    fee_qty: Decimal,
+    withdrawal_fee_id: Option<i64>,
+    destination_label: &str,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO transfers (run_id, decision_id, ts, exchange, asset, qty, fee_qty, withdrawal_fee_id,
+                                destination_label, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'simulated')",
+        params![
+            run_id,
+            decision_id,
+            ts.ms(),
+            exchange,
+            asset,
+            d(qty),
+            d(fee_qty),
+            withdrawal_fee_id,
+            destination_label
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub struct EquityRecord {
+    pub ts: Timestamp,
+    pub jpy_balance: Decimal,
+    pub holdings_json: serde_json::Value,
+    pub hot_jpy: Decimal,
+    pub cold_btc: Decimal,
+    pub total_jpy: Decimal,
+    pub max_weight: Decimal,
+}
+
+pub fn insert_equity(conn: &Connection, run_id: i64, e: &EquityRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO equity_snapshots (run_id, ts, jpy_balance, holdings_json, locked_json, hot_jpy,
+                                       unprotected_jpy, cold_btc, total_jpy, max_weight)
+         VALUES (?1, ?2, ?3, ?4, '{}', ?5, '0', ?6, ?7, ?8)",
+        params![
+            run_id,
+            e.ts.ms(),
+            d(e.jpy_balance),
+            e.holdings_json.to_string(),
+            d(e.hot_jpy),
+            d(e.cold_btc),
+            d(e.total_jpy),
+            d(e.max_weight.round_dp(6)),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn insert_benchmark_snapshot(
+    conn: &Connection,
+    run_id: i64,
+    name: &str,
+    ts: Timestamp,
+    value: Decimal,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO benchmark_snapshots (run_id, benchmark, ts, value_jpy) VALUES (?1, ?2, ?3, ?4)",
+        params![run_id, name, ts.ms(), d(value)],
+    )?;
+    Ok(())
+}

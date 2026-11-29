@@ -237,7 +237,7 @@ pub struct MarketView<'a> {
 impl MarketView<'_> {
     pub fn now(&self) -> Timestamp;
     pub fn universe(&self) -> &[Asset];
-    /// 確定済みの足を新しい順に最大 n 本
+    /// 確定済みの足のうち最新の最大 n 本（古い順）
     pub fn recent(&self, asset: &Asset, n: usize) -> &[Candle];
     pub fn last_close(&self, asset: &Asset) -> Option<Decimal>;
 }
@@ -631,7 +631,8 @@ pub struct Position {
 | CLI | `clap`（`derive`） | サブコマンドの定義 |
 | 日時 | `chrono` | JST 換算と日付の表示 |
 | エラー | `thiserror`（lib）、`anyhow`（main） | ライブラリは型付きエラー、CLI は簡潔に |
-| ログ | `tracing`、`tracing-subscriber` | 秘密情報を出さないよう、出力項目を明示的に選ぶ |
+| ログ | `tracing`、`tracing-subscriber` | 秘密情報を出さないよう、出力項目を明示的に選ぶ（デモ執行で常駐させる段階で導入。#3 時点では未使用） |
+| CSV | `csv` | ローソク足の取り込みと結果の出力 |
 
 **同期処理にする理由**: 判断は日足〜時間足で、1 回の tick で行う通信は数回。並行処理の利点が小さく、非同期ランタイムは依存とデバッグの負担を増やす。
 将来 WebSocket で板を常時購読する必要が出た場合に再検討する。
