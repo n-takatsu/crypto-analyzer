@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 暗号資産の売買戦略をバックテスト・デモ運用で検証するツール（Rust、bitbank 対応）。
-目的・決定事項・設計は `docs/design.md`、データベース構造は `schema.sql` を参照すること。
+目的・決定事項は `docs/design.md`、構成・trait・実行ループは `docs/architecture.md`、データベース構造は `schema.sql` を参照すること。
 
 ## ブランチと PR
 
