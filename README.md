@@ -14,6 +14,34 @@
 - `docs/architecture.md` — アーキテクチャ設計書（モジュール構成・trait・実行ループ）
 - `src/` — 本体（実装中）
 
+## 使い方
+
+```bash
+cargo build --release
+```
+
+```bash
+# 1. データベースを作成
+target/release/crypto-analyzer db init
+
+# 2. 条件ファイルを取り込む（examples/catalog.bitbank.template.toml の「要確認」を公式情報で埋めてから）
+target/release/crypto-analyzer catalog import catalog/bitbank.toml
+
+# 3. ローソク足を取得（公開 API、キー不要）または CSV から取り込む
+target/release/crypto-analyzer fetch --pair btc_jpy --interval 1day --from 2023-01-01 --to 2025-01-01
+target/release/crypto-analyzer import-csv --exchange bitbank --pair btc_jpy --interval 1day btc_jpy.csv
+
+# 4. バックテストを実行（設定例: examples/run.hold_btc.example.toml）
+target/release/crypto-analyzer backtest --config run.local.toml
+
+# 5. 結果を見る・CSV で出す
+target/release/crypto-analyzer report --run 1 --total-average
+target/release/crypto-analyzer export --run 1 --table equity_snapshots --out equity.csv
+```
+
+データベースの既定の場所は `data/crypto-analyzer.db`（`--db` で変更可）。閲覧ツール（Datasette など）では読み取り専用で開くこと。
+
 ## 状態
 
-開発初期。バックテスト部分から実装を進めています。
+- 実装済み（#3）: DB 初期化、条件ファイルの取り込みと時点ごとの参照、bitbank 公開 API からのローソク足取得、CSV 取り込み、バックテスト（未来データの遮断、手数料の履歴、廃止の扱い、移動平均法、利確分の BTC 移送、複数の比較基準）、要約・CSV 出力・総平均法の年別集計
+- 予定: モメンタム・ローテーション戦略（#4）、利回りサービス（#5）、他取引所（#6）、板を使ったデモ執行

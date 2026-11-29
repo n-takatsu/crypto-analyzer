@@ -1,0 +1,213 @@
+//! SQLite の接続、PRAGMA、スキーマの適用。
+
+pub mod candles;
+
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::{Error, Result};
+
+/// 新規作成用のスキーマ（`schema.sql`）。
+pub const SCHEMA_SQL: &str = include_str!("../../schema.sql");
+/// このコードが想定するスキーマのバージョン。
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// このバージョンのコードが必要とするテーブル。初期化後に存在を確認する。
+const REQUIRED_TABLES: &[&str] = &[
+    "schema_version",
+    "exchanges",
+    "assets",
+    "instruments",
+    "instrument_events",
+    "fee_schedules",
+    "withdrawal_fees",
+    "yield_programs",
+    "market_events",
+    "watchlists",
+    "watchlist_members",
+    "candles",
+    "book_snapshots",
+    "runs",
+    "benchmarks",
+    "decisions",
+    "orders",
+    "fills",
+    "yield_events",
+    "income_events",
+    "transfers",
+    "scenario_events",
+    "cost_basis_events",
+    "equity_snapshots",
+    "benchmark_snapshots",
+];
+
+/// データベース接続。
+pub struct Db {
+    conn: Connection,
+}
+
+impl Db {
+    /// ファイルを開き（なければ作成し）、スキーマを確認・適用する。
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        let mut db = Db { conn };
+        db.init()?;
+        Ok(db)
+    }
+
+    /// テスト用のメモリ上のデータベース。
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let mut db = Db { conn };
+        db.init()?;
+        Ok(db)
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    /// 現在のスキーマのバージョン。未作成なら `None`。
+    pub fn schema_version(&self) -> Result<Option<i64>> {
+        schema_version(&self.conn)
+    }
+
+    fn init(&mut self) -> Result<()> {
+        self.conn.pragma_update(None, "foreign_keys", "ON")?;
+        match schema_version(&self.conn)? {
+            None => apply_schema(&self.conn)?,
+            Some(v) if v == SCHEMA_VERSION => {}
+            Some(v) if v > SCHEMA_VERSION => {
+                return Err(Error::Invalid(format!(
+                    "データベースのスキーマ（v{v}）がこのプログラム（v{SCHEMA_VERSION}）より新しいため開けません"
+                )));
+            }
+            Some(v) => {
+                return Err(Error::Unsupported(format!(
+                    "スキーマ v{v} から v{SCHEMA_VERSION} への移行（migrations/）"
+                )));
+            }
+        }
+        verify_tables(&self.conn)
+    }
+}
+
+fn schema_version(conn: &Connection) -> Result<Option<i64>> {
+    let exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    let v: Option<i64> = conn
+        .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+        .optional()?
+        .flatten();
+    Ok(v)
+}
+
+/// `schema.sql` を適用する。最初のエラーで中断し、開いたトランザクションはロールバックする
+/// （docs/architecture.md §10.1）。
+fn apply_schema(conn: &Connection) -> Result<()> {
+    if let Err(e) = conn.execute_batch(SCHEMA_SQL) {
+        if !conn.is_autocommit() {
+            // 失敗した場合は COMMIT せず、途中までの変更を残さない。
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(Error::Db(e));
+    }
+    if !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(Error::Invalid(
+            "スキーマの適用後にトランザクションが閉じていません".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_tables(conn: &Connection) -> Result<()> {
+    let mut missing = Vec::new();
+    for t in REQUIRED_TABLES {
+        let exists: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [t],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            missing.push(*t);
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "スキーマが不完全です。欠けているテーブル: {}",
+            missing.join(", ")
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_in_memory() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.schema_version().unwrap(), Some(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn reopen_file_and_wal() {
+        let dir = std::env::temp_dir().join(format!("ca-test-{}", std::process::id()));
+        let path = dir.join("t.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let db = Db::open(&path).unwrap();
+            let mode: String = db
+                .conn()
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal");
+        }
+        let db = Db::open(&path).unwrap();
+        let n: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_schema_leaves_nothing() {
+        let conn = Connection::open_in_memory().unwrap();
+        let broken = SCHEMA_SQL.replace(
+            "CREATE VIEW IF NOT EXISTS v_run_summary AS",
+            "CREATE TABLE broken (;\nCREATE VIEW IF NOT EXISTS v_run_summary AS",
+        );
+        assert!(conn.execute_batch(&broken).is_err());
+        if !conn.is_autocommit() {
+            conn.execute_batch("ROLLBACK").unwrap();
+        }
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(schema_version(&conn).unwrap(), None);
+    }
+}

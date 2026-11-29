@@ -1,0 +1,67 @@
+# bitbank 用の条件ファイルのひな形。
+#
+# 値は必ず bitbank の公式情報（手数料ページ・お知らせ・API ドキュメント）で確認して記入すること。
+# 「要確認」のまま取り込むとエラーになる。本ツールは手数料などの既定値を持たない。
+#
+# 取り込み:
+#   crypto-analyzer catalog import examples/catalog.bitbank.template.toml
+# （記入したものは catalog/bitbank.toml などとしてリポジトリで管理し、変更履歴を残すとよい）
+
+[[exchanges]]
+exchange = "bitbank"
+name = "bitbank"
+
+[[assets]]
+asset = "BTC"
+name = "Bitcoin"
+
+[[assets]]
+asset = "ETH"
+name = "Ethereum"
+
+# 売買ペア。ペアの表記・最小注文数量・数量の刻みは公式の API ドキュメントで確認する。
+# min_order_qty / qty_step は省略できるが、記入すると端数の扱いと注文の拒否が実際に近くなる。
+[[instruments]]
+exchange = "bitbank"
+pair = "btc_jpy"
+base = "BTC"
+# min_order_qty = "要確認"
+# qty_step = "要確認"
+
+[[instruments]]
+exchange = "bitbank"
+pair = "eth_jpy"
+base = "ETH"
+
+# 売買手数料。改定があれば effective_to で区切り、新しい行を足す（適用期間は [from, to)）。
+[[fee_schedules]]
+exchange = "bitbank"
+effective_from = "要確認"   # 例: "2024-01-01"
+maker_rate = "要確認"       # 例: "-0.0002"（リベートは負）
+taker_rate = "要確認"
+source_url = "要確認"
+
+# BTC の送金手数料（利確分の移送を使う場合に必要）
+[[withdrawal_fees]]
+exchange = "bitbank"
+asset = "BTC"
+effective_from = "要確認"
+fee_qty = "要確認"
+source_url = "要確認"
+
+# 検証対象の銘柄リスト。どの銘柄を入れるかは利用者が判断する（本ツールは推奨しない）。
+[[watchlists]]
+name = "main"
+members = [
+  { asset = "BTC", added_at = "2020-01-01" },
+  { asset = "ETH", added_at = "2020-01-01" },
+]
+
+# 取扱廃止などの事象（あれば公式のお知らせから記入）
+# [[instrument_events]]
+# exchange = "bitbank"
+# pair = "xxx_jpy"
+# ts = "2024-03-01T12:00:00+09:00"
+# kind = "delist_announced"
+# effective_at = "2024-03-31T12:00:00+09:00"
+# source_url = "https://..."
