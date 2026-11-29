@@ -286,6 +286,46 @@ delist_slippage_rate = "0.02"
         4
     );
     assert_eq!(String::from_utf8(csv).unwrap().lines().count(), 5);
+    assert_eq!(
+        report::grid_unfinished_count(db.conn(), g.parent_run_id).unwrap(),
+        0
+    );
+    assert!(
+        table.contains("最終評価額") && table.contains("手数料"),
+        "{table}"
+    );
+    assert!(!table.contains("正常に終わらなかった"), "{table}");
+
+    // 探索用の実行が 1 件失敗した場合: その組み合わせは順位から除き、件数を別に示す
+    let failed_train = rows[0].train.run_id;
+    db.conn()
+        .execute(
+            "UPDATE runs SET status = 'failed' WHERE run_id = ?1",
+            [failed_train],
+        )
+        .unwrap();
+    let rows = report::grid_rows(db.conn(), g.parent_run_id).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r.train.run_id != failed_train));
+    assert_eq!(
+        report::grid_unfinished_count(db.conn(), g.parent_run_id).unwrap(),
+        1
+    );
+    let table = report::grid_table(db.conn(), g.parent_run_id).unwrap();
+    assert!(table.contains("試した組み合わせ 3 件"), "{table}");
+    assert!(table.contains("正常に終わらなかった実行が 1 件"), "{table}");
+
+    // 確認用の実行が失敗した場合: 探索用の成績は残し、確認用は空欄にする
+    let failed_test = rows[0].test.as_ref().unwrap().run_id;
+    db.conn()
+        .execute(
+            "UPDATE runs SET status = 'failed' WHERE run_id = ?1",
+            [failed_test],
+        )
+        .unwrap();
+    let rows = report::grid_rows(db.conn(), g.parent_run_id).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.iter().filter(|r| r.test.is_none()).count(), 1);
 }
 
 #[test]

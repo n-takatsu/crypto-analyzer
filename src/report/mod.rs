@@ -285,9 +285,12 @@ pub struct GridReportRow {
 }
 
 /// 親の実行に紐づく組み合わせの成績を、探索用の最終評価額の高い順に返す。
+/// 正常に終わった（`status = 'finished'`）実行だけを使う。途中で失敗・中断した実行は
+/// 評価額が途中の値になるため順位に含めず、件数は [`grid_unfinished_count`] で別に示す。
 pub fn grid_rows(conn: &Connection, parent_run_id: i64) -> Result<Vec<GridReportRow>> {
     let mut stmt = conn.prepare(
-        "SELECT run_id, params_json, split_role FROM runs WHERE parent_run_id = ?1 ORDER BY run_id",
+        "SELECT run_id, params_json, split_role FROM runs
+         WHERE parent_run_id = ?1 AND status = 'finished' ORDER BY run_id",
     )?;
     let rows = stmt.query_map([parent_run_id], |r| {
         Ok((
@@ -326,26 +329,44 @@ pub fn grid_rows(conn: &Connection, parent_run_id: i64) -> Result<Vec<GridReport
     Ok(out)
 }
 
+/// 親の実行に紐づく実行のうち、正常に終わっていない（実行中・失敗・中断）ものの件数。
+pub fn grid_unfinished_count(conn: &Connection, parent_run_id: i64) -> Result<u64> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM runs WHERE parent_run_id = ?1 AND status <> 'finished'",
+        [parent_run_id],
+        |r| r.get(0),
+    )?;
+    Ok(n as u64)
+}
+
 /// パラメータ総当たりの結果を表にする。
 pub fn grid_table(conn: &Connection, parent_run_id: i64) -> Result<String> {
     let rows = grid_rows(conn, parent_run_id)?;
+    let unfinished = grid_unfinished_count(conn, parent_run_id)?;
     let mut s = format!(
         "パラメータ総当たり（親の実行 {parent_run_id}）: 試した組み合わせ {} 件\n",
         rows.len()
     );
+    if unfinished > 0 {
+        s.push_str(&format!(
+            "※ 正常に終わらなかった実行が {unfinished} 件あります（失敗・中断・実行中）。これらは順位に含めていません。\n"
+        ));
+    }
     s.push_str(
         "※ 組み合わせを多く試すほど、探索用の期間で偶然よく見える組み合わせが現れます。確認用の期間の成績と並べて判断してください。\n",
     );
-    s.push_str("順位 | パラメータ | 探索用: 損益率 / BTC保有との差 / 最大DD / 約定 | 確認用: 損益率 / BTC保有との差 / 最大DD / 約定\n");
+    s.push_str("順位 | パラメータ | 探索用: 損益率 / 最終評価額 / BTC保有との差 / 最大DD / 約定 / 手数料 | 確認用: 損益率 / 最終評価額 / BTC保有との差 / 最大DD / 約定 / 手数料\n");
     let fmt = |m: &RunMetrics| {
         format!(
-            "{} / {} / {} / {}",
+            "{} / {} / {} / {} / {} / {}",
             m.total_return.map(pct).unwrap_or_else(|| "-".into()),
+            m.final_total_jpy.map(yen).unwrap_or_else(|| "-".into()),
             m.diff_vs("hold:BTC")
                 .map(signed_yen)
                 .unwrap_or_else(|| "-".into()),
             pct(m.max_drawdown),
-            m.fills
+            m.fills,
+            yen(m.fee_jpy)
         )
     };
     for (i, r) in rows.iter().enumerate() {
