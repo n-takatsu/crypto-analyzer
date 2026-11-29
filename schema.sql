@@ -14,18 +14,21 @@
 --   * このファイルは新規作成用。CREATE TABLE IF NOT EXISTS は既存テーブルの定義を変えないので、
 --     v1 以降の変更は schema_version を見て migrations/ の移行 SQL で適用する（docs/architecture.md §10.1）。
 --   * 全体を 1 つのトランザクションで適用し、schema_version への記録は最後に行う。
---     途中で失敗・中断した場合は何も残らず、「v1 適用済み」と記録された不完全なデータベースはできない。
+--   * 適用する側は、文が 1 つでも失敗したらその時点で実行を止め、COMMIT を実行せずにロールバックすること。
+--     エラー後も後続の文を実行し続けると、末尾の COMMIT が不完全なスキーマを確定させ、schema_version に
+--     v1 が記録されてしまう。sqlite3 コマンドで手動適用する場合は -bail を付ける（docs/architecture.md §10.1）。
+--     この条件を守れば、途中で失敗・中断しても何も残らない。
 --
 -- 実行（run）と取引所
 --   * 1 つの実行は 1 つの取引所で動く（runs.exchange）。実行に属する記録（注文・約定・取得単価・
---     ステーキング・移送・シナリオ）は (run_id, exchange) の外部キーで、実行の取引所と一致することを強制する。
+--     利回りサービス・移送・シナリオ）は (run_id, exchange) の外部キーで、実行の取引所と一致することを強制する。
 --
 -- v0 からの主な変更
 --   * 取引所の次元を追加（exchanges、各テーブルの exchange 列）
---   * 手数料・送金手数料・ステーキング条件を適用期間つきの履歴データ化
+--   * 手数料・送金手数料・利回りサービス（ステーキング・貸出）の条件を適用期間つきの履歴データ化
 --   * 銘柄の上場・廃止などの履歴（instrument_events）と、銘柄リスト（watchlists）
 --   * 比較基準を複数化（benchmarks / benchmark_snapshots）
---   * ステーキング（staking_events / income_events）とストレスシナリオ（scenario_events）
+--   * 利回りサービス（yield_events / income_events）とストレスシナリオ（scenario_events）
 --   * 市場イベント（market_events）と、イベント期間の切り分け・売買見送りルール
 
 -- PRAGMA はトランザクションの中では変更できないため、BEGIN より前に置く。
@@ -93,7 +96,7 @@ CREATE TABLE IF NOT EXISTS instrument_events (
 CREATE INDEX IF NOT EXISTS idx_instrument_events ON instrument_events (exchange, pair, ts);
 
 ---------------------------------------------------------------------------
--- 条件の履歴（手数料・送金手数料・ステーキング）
+-- 条件の履歴（手数料・送金手数料・利回りサービス）
 ---------------------------------------------------------------------------
 
 -- 売買手数料。pair が NULL ならその取引所の全ペアに適用（個別指定が優先）。
@@ -126,23 +129,32 @@ CREATE TABLE IF NOT EXISTS withdrawal_fees (
 );
 CREATE INDEX IF NOT EXISTS idx_withdrawal_fees ON withdrawal_fees (exchange, asset, effective_from);
 
--- ステーキング条件（過去の利回りは手入力を前提とする）
-CREATE TABLE IF NOT EXISTS staking_terms (
-    staking_term_id         INTEGER PRIMARY KEY,
+-- 利回りサービス（ステーキング・貸出）の条件。過去の条件は手入力を前提とする。
+--   * 貸出（lending）は取引所への貸付であり、取引所の破綻時に分別管理で保全されない可能性がある。
+--     protected_on_default でその区別を持ち、ストレスシナリオ（取引所内資産の毀損）に使う。
+CREATE TABLE IF NOT EXISTS yield_programs (
+    yield_program_id        INTEGER PRIMARY KEY,
     exchange                TEXT NOT NULL REFERENCES exchanges(exchange),
     asset                   TEXT NOT NULL REFERENCES assets(asset),
+    kind                    TEXT NOT NULL CHECK (kind IN ('staking', 'lending')),
+    name                    TEXT,                       -- 取引所でのサービス名・プラン名
     effective_from          INTEGER NOT NULL,
     effective_to            INTEGER,
-    annual_rate             TEXT NOT NULL,      -- 年率（取引所の手数料控除後の受取ベース）
-    lockup_days             INTEGER NOT NULL DEFAULT 0,  -- ステーキング後に売れない期間
-    unbonding_days          INTEGER NOT NULL DEFAULT 0,  -- 解除申請から売れるまでの期間
-    payout_interval_days    INTEGER NOT NULL DEFAULT 1,
+    annual_rate             TEXT NOT NULL,              -- 年率（取引所の手数料控除後の受取ベース）
+    lock_days               INTEGER NOT NULL DEFAULT 0, -- 開始後に売れない期間（ステーキングのロックアップ・貸出期間）
+    unbonding_days          INTEGER NOT NULL DEFAULT 0, -- 解除申請から売れるまでの期間
+    early_exit              TEXT NOT NULL DEFAULT 'none'
+                            CHECK (early_exit IN ('none', 'allowed', 'with_fee')), -- 期間中の途中解約
+    early_exit_fee_rate     TEXT,                       -- 途中解約の手数料率（数量に対する比率）
+    payout_interval_days    INTEGER NOT NULL DEFAULT 1, -- 報酬・貸借料の付与間隔（満期一括なら lock_days と同じ）
     min_qty                 TEXT,
+    protected_on_default    INTEGER NOT NULL CHECK (protected_on_default IN (0, 1)), -- 取引所破綻時に分別管理で保全されるか
     source_url              TEXT,
     note                    TEXT,
-    CHECK (effective_to IS NULL OR effective_to > effective_from)
+    CHECK (effective_to IS NULL OR effective_to > effective_from),
+    CHECK (early_exit <> 'with_fee' OR early_exit_fee_rate IS NOT NULL)
 );
-CREATE INDEX IF NOT EXISTS idx_staking_terms ON staking_terms (exchange, asset, effective_from);
+CREATE INDEX IF NOT EXISTS idx_yield_programs ON yield_programs (exchange, asset, kind, effective_from);
 
 ---------------------------------------------------------------------------
 -- 市場イベント
@@ -243,7 +255,7 @@ CREATE TABLE IF NOT EXISTS runs (
     fee_override_json   TEXT,
     exec_model_json     TEXT NOT NULL,          -- 半スプレッド率・滑り率などの約定モデル
     sweep_json          TEXT,                   -- 利確分の BTC 移送の設定。NULL なら移送しない
-    staking_json        TEXT,                   -- ステーキングの利用設定。NULL なら使わない
+    yield_json          TEXT,                   -- 利回りサービス（ステーキング・貸出）の利用設定。NULL なら使わない
     scenario_json       TEXT,                   -- ストレスシナリオ（廃止時の換金割引率など）。NULL なら通常
     event_rule_json     TEXT,                   -- 予定イベント前後の売買見送り・指標除外ルール。NULL なら使わない
     anomaly_rule_json   TEXT,                   -- 異常な値動きの検出ルール。NULL なら使わない
@@ -285,7 +297,9 @@ CREATE TABLE IF NOT EXISTS decisions (
                         'hold', 'enter', 'switch', 'to_cash',
                         'forced_exit',          -- 廃止発表などによる退出
                         'blocked',              -- 乗り換えたいがロックアップ中などで動けない
-                        'sweep', 'stake', 'unstake',
+                        'sweep',
+                        'yield_start',          -- ステーキング・貸出の開始
+                        'yield_exit',           -- 解除申請・途中解約
                         'skipped_event',        -- 予定イベント前後のため見送り
                         'skipped_anomaly'       -- 異常な値動きを検出したため見送り
                     )),
@@ -342,24 +356,30 @@ CREATE TABLE IF NOT EXISTS fills (
 CREATE INDEX IF NOT EXISTS idx_fills_run_ts ON fills (run_id, ts);
 
 ---------------------------------------------------------------------------
--- ステーキング・移送・シナリオ
+-- 利回りサービス・移送・シナリオ
 ---------------------------------------------------------------------------
 
--- ステーキングの開始・解除
-CREATE TABLE IF NOT EXISTS staking_events (
-    staking_event_id    INTEGER PRIMARY KEY,
+-- 利回りサービス（ステーキング・貸出）の開始・解除・満期
+CREATE TABLE IF NOT EXISTS yield_events (
+    yield_event_id      INTEGER PRIMARY KEY,
     run_id              INTEGER NOT NULL REFERENCES runs(run_id),
     decision_id         INTEGER REFERENCES decisions(decision_id),
     ts                  INTEGER NOT NULL,
     exchange            TEXT NOT NULL REFERENCES exchanges(exchange),
     asset               TEXT NOT NULL REFERENCES assets(asset),
-    kind                TEXT NOT NULL CHECK (kind IN ('stake', 'unstake_request', 'unstake_complete')),
+    yield_program_id    INTEGER NOT NULL REFERENCES yield_programs(yield_program_id),
+    kind                TEXT NOT NULL CHECK (kind IN (
+                            'start',            -- 開始（ステーキング開始・貸出開始）
+                            'exit_request',     -- 解除申請
+                            'exit_complete',    -- 解除完了・満期返還（売却可能に戻る）
+                            'early_exit'        -- 途中解約（手数料は fee_qty）
+                        )),
     qty                 TEXT NOT NULL,
-    staking_term_id     INTEGER REFERENCES staking_terms(staking_term_id),
-    available_at        INTEGER,                -- 売却可能になる時刻（ロックアップ・解除待ちの終了）
+    fee_qty             TEXT NOT NULL DEFAULT '0', -- 途中解約手数料など
+    available_at        INTEGER,                -- 売却可能になる時刻（ロック期間・解除待ちの終了）
     FOREIGN KEY (run_id, exchange) REFERENCES runs(run_id, exchange) -- 実行の取引所と一致させる
 );
-CREATE INDEX IF NOT EXISTS idx_staking_events ON staking_events (run_id, ts);
+CREATE INDEX IF NOT EXISTS idx_yield_events ON yield_events (run_id, ts);
 
 -- 報酬などの所得（受取時の時価が所得額、かつ取得単価になる）
 CREATE TABLE IF NOT EXISTS income_events (
@@ -368,11 +388,11 @@ CREATE TABLE IF NOT EXISTS income_events (
     ts                  INTEGER NOT NULL,
     exchange            TEXT NOT NULL REFERENCES exchanges(exchange),
     asset               TEXT NOT NULL REFERENCES assets(asset),
-    kind                TEXT NOT NULL CHECK (kind IN ('staking_reward')),
+    kind                TEXT NOT NULL CHECK (kind IN ('staking_reward', 'lending_fee')), -- 報酬・貸借料
     qty                 TEXT NOT NULL,
     unit_price_jpy      TEXT NOT NULL,          -- 受取時の時価
     jpy_value           TEXT NOT NULL,
-    staking_term_id     INTEGER REFERENCES staking_terms(staking_term_id),
+    yield_program_id    INTEGER REFERENCES yield_programs(yield_program_id),
     FOREIGN KEY (run_id, exchange) REFERENCES runs(run_id, exchange) -- 実行の取引所と一致させる
 );
 CREATE INDEX IF NOT EXISTS idx_income_events ON income_events (run_id, ts);
@@ -421,6 +441,8 @@ CREATE TABLE IF NOT EXISTS cost_basis_events (
     kind                TEXT NOT NULL CHECK (kind IN (
                             'buy', 'sell',
                             'staking_reward',       -- 時価で取得
+                            'lending_fee',          -- 貸借料。時価で取得（税務上の扱いは要確認）
+                            'yield_exit_fee',       -- 途中解約手数料としての減少（税務上の扱いは要確認）
                             'transfer_fee',         -- 送金手数料としての減少（税務上の扱いは要確認）
                             'forced_conversion',    -- 廃止に伴う強制換金（売却として扱う）
                             'loss_writeoff'         -- シナリオ上の毀損（税務上の扱いは要確認）
@@ -428,6 +450,7 @@ CREATE TABLE IF NOT EXISTS cost_basis_events (
     fill_id             INTEGER REFERENCES fills(fill_id),
     transfer_id         INTEGER REFERENCES transfers(transfer_id),
     income_event_id     INTEGER REFERENCES income_events(income_event_id),
+    yield_event_id      INTEGER REFERENCES yield_events(yield_event_id),
     scenario_event_id   INTEGER REFERENCES scenario_events(scenario_event_id),
     qty_change          TEXT NOT NULL,          -- 取得は正、処分は負
     jpy_amount          TEXT NOT NULL,          -- 取得額または処分額（手数料込み）
@@ -443,9 +466,10 @@ CREATE TABLE IF NOT EXISTS equity_snapshots (
     run_id          INTEGER NOT NULL REFERENCES runs(run_id),
     ts              INTEGER NOT NULL,
     jpy_balance     TEXT NOT NULL,
-    holdings_json   TEXT NOT NULL,              -- 売却可能な保有 {"BTC": "0.01", ...}
-    staked_json     TEXT NOT NULL DEFAULT '{}', -- ステーキング中・解除待ちの保有
-    hot_jpy         TEXT NOT NULL,              -- 取引所内の評価額（ステーキング分を含む）
+    holdings_json   TEXT NOT NULL,              -- 売却可能な保有 {"BTC": "0.01", ...}（端数を含む）
+    locked_json     TEXT NOT NULL DEFAULT '{}', -- ステーキング・貸出中、解除待ちの保有 {"BTC": {"staking": "...", "lending": "..."}}
+    hot_jpy         TEXT NOT NULL,              -- 取引所内の評価額（利回りサービス中の分を含む）
+    unprotected_jpy TEXT NOT NULL DEFAULT '0',  -- hot_jpy のうち取引所破綻時に保全されない分（貸出中など）
     cold_btc        TEXT NOT NULL,              -- 移送済み BTC の累計
     total_jpy       TEXT NOT NULL,              -- hot + cold の評価額
     max_weight      TEXT NOT NULL,              -- 取引所内で最大の1銘柄が占める比率（集中度）
@@ -516,7 +540,7 @@ SELECT run_id,
 FROM fills
 GROUP BY run_id;
 
--- 実行ごとの要約（最終評価額、最大ドローダウン、最大集中度、ステーキング報酬、シナリオ損失）
+-- 実行ごとの要約（最終評価額、最大ドローダウン、最大集中度、利回りサービスの所得、シナリオ損失）
 CREATE VIEW IF NOT EXISTS v_run_summary AS
 WITH eq AS (
     SELECT run_id, ts,
@@ -538,7 +562,9 @@ agg AS (
     FROM eq GROUP BY run_id
 ),
 inc AS (
-    SELECT run_id, SUM(CAST(jpy_value AS REAL)) AS staking_income_jpy
+    SELECT run_id,
+           SUM(CASE WHEN kind = 'staking_reward' THEN CAST(jpy_value AS REAL) ELSE 0 END) AS staking_income_jpy,
+           SUM(CASE WHEN kind = 'lending_fee'    THEN CAST(jpy_value AS REAL) ELSE 0 END) AS lending_income_jpy
     FROM income_events GROUP BY run_id
 ),
 scn AS (
@@ -552,7 +578,7 @@ SELECT r.run_id, r.mode, r.exchange, r.fee_mode, COALESCE(r.fee_exchange, r.exch
        l.total_jpy / CAST(r.initial_jpy AS REAL) - 1 AS total_return,
        a.max_drawdown, a.avg_max_weight,
        f.fill_count, f.fee_total_jpy, f.slippage_total_jpy,
-       i.staking_income_jpy, s.scenario_loss_jpy
+       i.staking_income_jpy, i.lending_income_jpy, s.scenario_loss_jpy
 FROM runs r
 LEFT JOIN last l ON l.run_id = r.run_id AND l.rn = 1
 LEFT JOIN agg  a ON a.run_id = r.run_id
@@ -572,13 +598,14 @@ SELECT s.run_id, l.benchmark, s.final_total_jpy, l.value_jpy AS final_benchmark_
 FROM v_run_summary s
 JOIN last l ON l.run_id = s.run_id AND l.rn = 1;
 
--- 年別の実現損益（移動平均法）と所得（ステーキング報酬）。JST の暦年で集計する。
+-- 年別の実現損益（移動平均法）と所得（ステーキング報酬・貸借料）。JST の暦年で集計する。
 -- 総平均法は年単位の取得総額／取得数量が必要なため、Rust 側の集計関数で別途算出する。
 CREATE VIEW IF NOT EXISTS v_tax_yearly_moving_avg AS
 SELECT c.run_id, c.exchange, c.asset,
        strftime('%Y', (c.ts / 1000) + 9 * 3600, 'unixepoch') AS jst_year,
        SUM(CAST(c.realized_pnl_jpy AS REAL)) AS realized_pnl_jpy,
-       SUM(CASE WHEN c.kind = 'staking_reward' THEN CAST(c.jpy_amount AS REAL) ELSE 0 END) AS staking_income_jpy
+       SUM(CASE WHEN c.kind = 'staking_reward' THEN CAST(c.jpy_amount AS REAL) ELSE 0 END) AS staking_income_jpy,
+       SUM(CASE WHEN c.kind = 'lending_fee'    THEN CAST(c.jpy_amount AS REAL) ELSE 0 END) AS lending_income_jpy
 FROM cost_basis_events c
 GROUP BY c.run_id, c.exchange, c.asset, jst_year;
 
