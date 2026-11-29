@@ -574,6 +574,15 @@ pub struct Position {
 - `schema.sql` v0 は、どの環境のデータベースにも適用していない（実装前に v1 へ置き換えた）。**v1 を最初に適用するバージョン**とし、v0 からの移行手順は用意しない。万一 v0 で作ったデータベースがあれば、削除して v1 で作り直す。
 - v1 以降の変更は、`schema_version` で現在のバージョンを確認し、`migrations/` 以下の移行 SQL（例: `0002_xxx.sql`）を順に適用する方式とする。`CREATE TABLE IF NOT EXISTS` は既存テーブルの定義を変えないため、列やキーの変更は必ず移行 SQL で行う。
 - 移行 SQL には、テーブルの再構築・既存行の値の補完・影響するビューの作り直しを含める。
+- 新規作成（`schema.sql`）も移行 SQL も、**全体を 1 つのトランザクションで適用し、`schema_version` への記録は最後に行う**。途中で失敗・中断しても中途半端な状態が残らず、バージョンの記録と実際の構造が食い違わない。
+- 初期化処理（`storage::Db`）は、起動時に `schema_version` を確認し、未作成なら `schema.sql` を、古ければ移行 SQL を適用する。記録されたバージョンより新しいコードが想定するテーブルが欠けていれば、起動を止めてエラーにする。
+
+### 10.2 実行と取引所の整合性
+
+- 1 つの実行は 1 つの取引所で動く（§4.1）。実行に属する記録（`orders`・`fills`・`cost_basis_events`・`staking_events`・`income_events`・`transfers`・`scenario_events`）は、`(run_id, exchange)` の外部キーで `runs(run_id, exchange)` を参照し、実行の取引所と異なる取引所の記録をデータベースが拒否する。
+- `fills` は `(order_id, run_id)` で `orders` を参照し、注文と約定が同じ実行に属することを強制する。
+- 別の取引所の手数料体系を当てる比較（`runs.fee_exchange`）では、手数料の参照先（`fills.fee_schedule_id`）だけが別の取引所になり、約定そのものは実行の取引所で記録する。
+- 年別の税務集計（`v_tax_yearly_moving_avg`）は、実行・取引所・銘柄・年で集計する。
 
 ---
 

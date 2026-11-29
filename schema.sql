@@ -13,6 +13,12 @@
 --     v0 で作ったデータベースがあれば削除して作り直す。
 --   * このファイルは新規作成用。CREATE TABLE IF NOT EXISTS は既存テーブルの定義を変えないので、
 --     v1 以降の変更は schema_version を見て migrations/ の移行 SQL で適用する（docs/architecture.md §10.1）。
+--   * 全体を 1 つのトランザクションで適用し、schema_version への記録は最後に行う。
+--     途中で失敗・中断した場合は何も残らず、「v1 適用済み」と記録された不完全なデータベースはできない。
+--
+-- 実行（run）と取引所
+--   * 1 つの実行は 1 つの取引所で動く（runs.exchange）。実行に属する記録（注文・約定・取得単価・
+--     ステーキング・移送・シナリオ）は (run_id, exchange) の外部キーで、実行の取引所と一致することを強制する。
 --
 -- v0 からの主な変更
 --   * 取引所の次元を追加（exchanges、各テーブルの exchange 列）
@@ -22,15 +28,16 @@
 --   * ステーキング（staking_events / income_events）とストレスシナリオ（scenario_events）
 --   * 市場イベント（market_events）と、イベント期間の切り分け・売買見送りルール
 
+-- PRAGMA はトランザクションの中では変更できないため、BEGIN より前に置く。
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+
+BEGIN;
 
 CREATE TABLE IF NOT EXISTS schema_version (
     version     INTEGER PRIMARY KEY,
     applied_at  INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO schema_version (version, applied_at)
-VALUES (1, CAST(strftime('%s', 'now') AS INTEGER) * 1000);
 
 ---------------------------------------------------------------------------
 -- マスタ
@@ -250,7 +257,8 @@ CREATE TABLE IF NOT EXISTS runs (
     finished_at         INTEGER,
     status              TEXT NOT NULL DEFAULT 'running'
                         CHECK (status IN ('running', 'finished', 'failed', 'aborted')),
-    note                TEXT
+    note                TEXT,
+    UNIQUE (run_id, exchange)                   -- 子テーブルの (run_id, exchange) 外部キーの参照先
 );
 
 -- 実行ごとの比較基準の定義（例: 'hold:BTC', 'hold:ETH', 'equal_weight:<watchlist>'）
@@ -303,7 +311,9 @@ CREATE TABLE IF NOT EXISTS orders (
     exchange_order_id   TEXT,                   -- 本番のみ
     status              TEXT NOT NULL CHECK (status IN ('new', 'partially_filled', 'filled', 'canceled', 'rejected')),
     reject_reason       TEXT,                   -- 最小数量未満・取引停止中など
-    FOREIGN KEY (exchange, pair) REFERENCES instruments(exchange, pair)
+    UNIQUE (order_id, run_id),                  -- fills の (order_id, run_id) 外部キーの参照先
+    FOREIGN KEY (exchange, pair) REFERENCES instruments(exchange, pair),
+    FOREIGN KEY (run_id, exchange) REFERENCES runs(run_id, exchange) -- 実行の取引所と一致させる
 );
 CREATE INDEX IF NOT EXISTS idx_orders_run_ts ON orders (run_id, ts);
 
@@ -325,7 +335,9 @@ CREATE TABLE IF NOT EXISTS fills (
     ref_price           TEXT,                   -- 判断時の最良気配または次の足の始値（滑りの基準）
     slippage_jpy        TEXT NOT NULL DEFAULT '0',
     book_snapshot_id    INTEGER REFERENCES book_snapshots(snapshot_id),
-    FOREIGN KEY (exchange, pair) REFERENCES instruments(exchange, pair)
+    FOREIGN KEY (exchange, pair) REFERENCES instruments(exchange, pair),
+    FOREIGN KEY (order_id, run_id) REFERENCES orders(order_id, run_id), -- 注文と同じ実行に属する
+    FOREIGN KEY (run_id, exchange) REFERENCES runs(run_id, exchange) -- 実行の取引所と一致させる
 );
 CREATE INDEX IF NOT EXISTS idx_fills_run_ts ON fills (run_id, ts);
 
@@ -344,7 +356,8 @@ CREATE TABLE IF NOT EXISTS staking_events (
     kind                TEXT NOT NULL CHECK (kind IN ('stake', 'unstake_request', 'unstake_complete')),
     qty                 TEXT NOT NULL,
     staking_term_id     INTEGER REFERENCES staking_terms(staking_term_id),
-    available_at        INTEGER                 -- 売却可能になる時刻（ロックアップ・解除待ちの終了）
+    available_at        INTEGER,                -- 売却可能になる時刻（ロックアップ・解除待ちの終了）
+    FOREIGN KEY (run_id, exchange) REFERENCES runs(run_id, exchange) -- 実行の取引所と一致させる
 );
 CREATE INDEX IF NOT EXISTS idx_staking_events ON staking_events (run_id, ts);
 
@@ -359,7 +372,8 @@ CREATE TABLE IF NOT EXISTS income_events (
     qty                 TEXT NOT NULL,
     unit_price_jpy      TEXT NOT NULL,          -- 受取時の時価
     jpy_value           TEXT NOT NULL,
-    staking_term_id     INTEGER REFERENCES staking_terms(staking_term_id)
+    staking_term_id     INTEGER REFERENCES staking_terms(staking_term_id),
+    FOREIGN KEY (run_id, exchange) REFERENCES runs(run_id, exchange) -- 実行の取引所と一致させる
 );
 CREATE INDEX IF NOT EXISTS idx_income_events ON income_events (run_id, ts);
 
@@ -375,7 +389,8 @@ CREATE TABLE IF NOT EXISTS transfers (
     fee_qty             TEXT NOT NULL,          -- 送金手数料
     withdrawal_fee_id   INTEGER REFERENCES withdrawal_fees(withdrawal_fee_id),
     destination_label   TEXT NOT NULL,          -- アドレスそのものは保存しない
-    status              TEXT NOT NULL CHECK (status IN ('simulated', 'notified', 'done', 'canceled'))
+    status              TEXT NOT NULL CHECK (status IN ('simulated', 'notified', 'done', 'canceled')),
+    FOREIGN KEY (run_id, exchange) REFERENCES runs(run_id, exchange) -- 実行の取引所と一致させる
 );
 
 -- ストレスシナリオで発生させた損失（廃止時の換金割引、取引所内資産の毀損など）
@@ -388,7 +403,8 @@ CREATE TABLE IF NOT EXISTS scenario_events (
     asset               TEXT REFERENCES assets(asset), -- NULL は取引所内の全資産
     qty_lost            TEXT,
     jpy_value_lost      TEXT NOT NULL,
-    note                TEXT
+    note                TEXT,
+    FOREIGN KEY (run_id, exchange) REFERENCES runs(run_id, exchange) -- 実行の取引所と一致させる
 );
 
 ---------------------------------------------------------------------------
@@ -417,7 +433,8 @@ CREATE TABLE IF NOT EXISTS cost_basis_events (
     jpy_amount          TEXT NOT NULL,          -- 取得額または処分額（手数料込み）
     qty_after           TEXT NOT NULL,
     avg_cost_after      TEXT NOT NULL,          -- 移動平均の1単位あたり取得単価
-    realized_pnl_jpy    TEXT NOT NULL DEFAULT '0'
+    realized_pnl_jpy    TEXT NOT NULL DEFAULT '0',
+    FOREIGN KEY (run_id, exchange) REFERENCES runs(run_id, exchange) -- 実行の取引所と一致させる
 );
 CREATE INDEX IF NOT EXISTS idx_cbe_run_asset_ts ON cost_basis_events (run_id, asset, ts);
 
@@ -558,12 +575,12 @@ JOIN last l ON l.run_id = s.run_id AND l.rn = 1;
 -- 年別の実現損益（移動平均法）と所得（ステーキング報酬）。JST の暦年で集計する。
 -- 総平均法は年単位の取得総額／取得数量が必要なため、Rust 側の集計関数で別途算出する。
 CREATE VIEW IF NOT EXISTS v_tax_yearly_moving_avg AS
-SELECT c.run_id, c.asset,
+SELECT c.run_id, c.exchange, c.asset,
        strftime('%Y', (c.ts / 1000) + 9 * 3600, 'unixepoch') AS jst_year,
        SUM(CAST(c.realized_pnl_jpy AS REAL)) AS realized_pnl_jpy,
        SUM(CASE WHEN c.kind = 'staking_reward' THEN CAST(c.jpy_amount AS REAL) ELSE 0 END) AS staking_income_jpy
 FROM cost_basis_events c
-GROUP BY c.run_id, c.asset, jst_year;
+GROUP BY c.run_id, c.exchange, c.asset, jst_year;
 
 -- 日ごとにイベント期間と重なるかを付けた損益（JST 日付）。
 -- 予定・予定外のどちらも対象にする（分析用。売買判断には使わない）。
@@ -592,3 +609,9 @@ SELECT run_id,
 FROM v_daily_pnl_events
 WHERE total_pnl_jpy IS NOT NULL
 GROUP BY run_id, bucket;
+
+-- すべてのオブジェクトを作成した後に、適用済みのバージョンを記録する。
+INSERT OR IGNORE INTO schema_version (version, applied_at)
+VALUES (1, CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+
+COMMIT;
