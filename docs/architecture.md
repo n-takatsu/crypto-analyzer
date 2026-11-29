@@ -306,9 +306,24 @@ pub trait Executor {
 - 目標が `stake: true` で、ステーキング条件があれば、買った後にステーキングを開始する。
 - **売れない場合**: A がロックアップ・解除待ち中なら売らず、`decisions.action = 'blocked'` を記録する。必要なら解除申請（`unstake_request`）を出す。
 - **買えない場合**: B が取引停止・廃止発表済みなら買わない（`MarketView` の対象銘柄に入らないので通常は起きない）。
-- 数量は銘柄ごとの刻み（`instruments.qty_step`）に切り捨て、最小注文数量未満なら注文せず、`orders.reject_reason` に理由を記録する。
-- 買いの数量は「手数料込みで JPY 残高を超えない」ように計算する。
 - ② の金額は ① の約定結果が確定してから計算する（順次実行）。
+
+**注文の指定方法**: 判断時点では約定価格（次の足の始値や板）が分からないため、買いは数量ではなく **JPY の予算** で指定する。
+
+```rust
+pub enum OrderSize {
+    /// 買い: この JPY 予算（手数料込み）を超えない範囲で買う。数量は執行側が約定価格から決める
+    QuoteBudget(Decimal),
+    /// 売り: この数量を売る
+    BaseQty(Decimal),
+}
+```
+
+- 執行側（`Executor`）は約定価格が決まった時点で、`数量 = 予算 ÷ (約定価格 × (1 + 手数料率))` を計算し、銘柄ごとの刻み（`instruments.qty_step`）に切り捨てる。これで約定価格が判断時より上がっても、代金と手数料が JPY 残高を超えない。
+- 板で約定させるデモでは、板を順に消化しながら、累計の代金と手数料が予算に収まる範囲で止める。
+- 切り捨て後の数量が最小注文数量未満なら約定させず、`orders.status = 'rejected'`、`orders.reject_reason` に理由を記録する。
+- 売りの数量も刻みに切り捨てる。端数は保有として残る。
+- `orders.requested_jpy` に予算、`orders.requested_qty` に売り数量を記録する。
 
 ### 5.6 データ取得 `CandleSource`
 
@@ -346,13 +361,19 @@ sequenceDiagram
         R->>K: t 時点の上場状態・手数料・ステーキング条件・銘柄リスト
         R->>R: 廃止の強制換金・シナリオ損失・ステーキング報酬・解除完了を反映
         R->>R: 対象銘柄と t 以前に確定した足で MarketView を作る
-        R->>R: 予定イベント・異常な値動きのルールを評価（§13）
-        R->>S: decide(view, holding, costs)
-        S-->>R: Decision
-        R->>R: 見送り条件に当たれば Decision を hold に置き換え（skipped_*）
-        R->>D: decisions に記録（hold・blocked も記録）
-        R->>P: Decision → 注文・ステーキング操作の列
-        loop 各注文
+        alt 廃止発表・廃止による強制売却が必要（§7.2）
+            R->>D: decisions に forced_exit を記録
+            R->>P: 対象銘柄の売却だけを計画
+        else 予定イベント・異常な値動きのルールに該当（§13）
+            R->>D: decisions に skipped_event / skipped_anomaly を記録
+            Note over R,P: OrderPlanner を呼ばず、注文を出さない
+        else 通常
+            R->>S: decide(view, holding, costs)
+            S-->>R: Decision
+            R->>D: decisions に記録（hold・blocked も記録）
+            R->>P: Decision → 注文・ステーキング操作の列
+        end
+        loop 各注文（計画がある場合のみ）
             R->>E: submit(order)
             E-->>R: Fill
             R->>PF: 約定を反映（移動平均法で損益計算）
@@ -367,6 +388,9 @@ sequenceDiagram
 ```
 
 - tick の最初に「時間の経過で起きること」（廃止・報酬・解除完了・シナリオ）を処理してから戦略を呼ぶ。
+- 1 つの tick で取る経路は 1 つで、優先順位は **強制売却 → 見送りルール → 通常の判断** とする。
+  見送りのときは `Decision` を作り替えず、`OrderPlanner` 自体を呼ばない（`Target::Hold` は「全額をその銘柄で持つ」目標なので、見送りの代わりに使うと残っている JPY で買い注文が出てしまうため）。
+  見送り中も、移送ポリシーの評価と残高・比較基準の記録は通常どおり行う。
 - 1 tick 分の書き込みは 1 トランザクションにまとめる。途中で失敗したら run を `failed` にして終了する。
 - デモは長時間動くため、tick ごとにコミットし、再起動時は同じ run を再開するか新しい run にするかを設定で選べるようにする（デモ執行の Issue で詳細化）。
 
@@ -545,6 +569,14 @@ pub struct Position {
 
 ---
 
+### 10.1 スキーマのバージョンと移行
+
+- `schema.sql` v0 は、どの環境のデータベースにも適用していない（実装前に v1 へ置き換えた）。**v1 を最初に適用するバージョン**とし、v0 からの移行手順は用意しない。万一 v0 で作ったデータベースがあれば、削除して v1 で作り直す。
+- v1 以降の変更は、`schema_version` で現在のバージョンを確認し、`migrations/` 以下の移行 SQL（例: `0002_xxx.sql`）を順に適用する方式とする。`CREATE TABLE IF NOT EXISTS` は既存テーブルの定義を変えないため、列やキーの変更は必ず移行 SQL で行う。
+- 移行 SQL には、テーブルの再構築・既存行の値の補完・影響するビューの作り直しを含める。
+
+---
+
 ## 11. 採用候補クレート
 
 | 用途 | クレート | 理由 |
@@ -674,7 +706,7 @@ source_url = "https://..."
 
 | `mode` | 動作 |
 |---|---|
-| `no_trade` | 判断時刻がイベントの前後 `pre_hours`〜`post_hours` に入っていれば、売買を見送る（`decisions.action = 'skipped_event'`） |
+| `no_trade` | 判断時刻がイベントの前後 `pre_hours`〜`post_hours` に入っていれば、売買を見送る（`decisions.action = 'skipped_event'`。戦略の `decide` も `OrderPlanner` も呼ばない、§6） |
 | `exclude_from_signal` | 売買は行うが、イベント前後に重なる足を指標の計算から外す |
 
 - 使えるのは `schedule_type = 'scheduled'` かつ `known_at <= 判断時刻` のイベントだけ（`Catalog::scheduled_events_known_at`）。
@@ -696,7 +728,7 @@ source_url = "https://..."
 
 - 判断時刻の直前に確定した足の変化率の絶対値が、その前 `lookback` 本の変化率の絶対値の平均の `multiplier` 倍を超えたら「異常」とする。
 - 判定には判断時刻までに確定した足だけを使う。
-- `skip_once` では、その tick の売買を見送る（`decisions.action = 'skipped_anomaly'`）。検出した値は `decisions.scores_json` に記録する。
+- `skip_once` では、その tick の売買を見送る（`decisions.action = 'skipped_anomaly'`）。戦略の `decide` も `OrderPlanner` も呼ばない（§6）。検出した値は `decisions.scores_json` に記録する。
 - 廃止に伴う強制売却（§7.2）は、このルールより優先する。
 - B と同様に、ルールの有無で run を並べて比較する。
 

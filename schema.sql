@@ -8,6 +8,12 @@
 --   * 接続時に PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; を設定する。
 --     閲覧ツール（Datasette 等）は読み取り専用で開く。
 --
+-- バージョンと移行
+--   * v0 はどの環境にも適用していないため、v1 を最初に適用するバージョンとする（v0 からの移行手順はない）。
+--     v0 で作ったデータベースがあれば削除して作り直す。
+--   * このファイルは新規作成用。CREATE TABLE IF NOT EXISTS は既存テーブルの定義を変えないので、
+--     v1 以降の変更は schema_version を見て migrations/ の移行 SQL で適用する（docs/architecture.md §10.1）。
+--
 -- v0 からの主な変更
 --   * 取引所の次元を追加（exchanges、各テーブルの exchange 列）
 --   * 手数料・送金手数料・ステーキング条件を適用期間つきの履歴データ化
@@ -465,10 +471,13 @@ WITH daily AS (
                               ORDER BY ts DESC) AS rn
     FROM equity_snapshots
 )
-SELECT run_id, jst_date, hot_jpy, total_jpy,
-       total_jpy - LAG(total_jpy) OVER (PARTITION BY run_id ORDER BY jst_date) AS total_pnl_jpy
-FROM daily
-WHERE rn = 1;
+-- 初日は元手（runs.initial_jpy）との差、翌日以降は前日との差を損益とする。
+SELECT d.run_id, d.jst_date, d.hot_jpy, d.total_jpy,
+       d.total_jpy - COALESCE(LAG(d.total_jpy) OVER (PARTITION BY d.run_id ORDER BY d.jst_date),
+                              CAST(r.initial_jpy AS REAL)) AS total_pnl_jpy
+FROM daily d
+JOIN runs r ON r.run_id = d.run_id
+WHERE d.rn = 1;
 
 -- 各比較基準との差の推移
 CREATE VIEW IF NOT EXISTS v_vs_benchmark AS
