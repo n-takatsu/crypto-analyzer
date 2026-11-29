@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use rust_decimal::Decimal;
 
-use crate::catalog::FeeRate;
+use crate::catalog::{FeeRate, YieldProgram};
 use crate::domain::{Asset, Candle, Timestamp};
 
 /// 判断時刻 `now` までに確定した足と、購入対象にできる銘柄だけを見せる。
@@ -57,7 +57,8 @@ impl<'a> MarketView<'a> {
 pub struct HoldingView {
     /// 主な保有銘柄（端数を除き評価額が最大の 1 銘柄）。なければ JPY 待機。
     pub asset: Option<Asset>,
-    /// 利回りサービスのロック期間・解除待ちで売れない期限（現段階では常に None）。
+    /// 保有銘柄が利回りサービス中の場合、いま解除を申請したときに売却可能になる見込みの時刻
+    /// （申請済みならその時刻）。利回りサービス中でなければ `None`。
     pub locked_until: Option<Timestamp>,
 }
 
@@ -68,6 +69,8 @@ pub struct CostView {
     pub fees: HashMap<Asset, FeeRate>,
     /// 銘柄ごとの想定コスト率（半スプレッド＋滑り）。
     pub spread_rates: HashMap<Asset, Decimal>,
+    /// 保有中に使う設定の利回りサービスがあれば、銘柄ごとのその時点の条件。
+    pub yields: HashMap<Asset, YieldProgram>,
 }
 
 /// 目標の保有状態。
@@ -75,7 +78,8 @@ pub struct CostView {
 pub enum Target {
     /// JPY で待機。
     Cash,
-    /// その銘柄を全額で保有。`use_yield` は利回りサービスの利用を希望するか（現段階では無視する）。
+    /// その銘柄を全額で保有。`use_yield` が false なら利回りサービスに入れない。
+    /// true でも、実際に使うかは実行設定 `[yield]` で決まる（指定がなければ使わない）。
     Hold { asset: Asset, use_yield: bool },
 }
 

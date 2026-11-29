@@ -4,14 +4,17 @@ use std::collections::{BTreeMap, HashMap};
 
 use rust_decimal::Decimal;
 
-use crate::domain::Asset;
+use crate::catalog::{YieldKind, YieldProgram};
+use crate::domain::{Asset, Timestamp};
 use crate::{Error, Result};
 
-/// 1 銘柄の保有。取得単価は取引所内（`qty`）と移送済み（`cold_qty`）で共通の移動平均とする。
+/// 1 銘柄の保有。取得単価は取引所内（`qty`・`locked_qty`）と移送済み（`cold_qty`）で共通の移動平均とする。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Position {
     /// 取引所内で売却可能な数量（端数を含む）。
     pub qty: Decimal,
+    /// 利回りサービス中・解除待ちで売却できない数量（`Portfolio::lots` の合計）。
+    pub locked_qty: Decimal,
     /// 外部ウォレットへ移送済みの数量（売買しない）。
     pub cold_qty: Decimal,
     /// 移動平均法の 1 単位あたり取得単価（JPY）。
@@ -20,7 +23,59 @@ pub struct Position {
 
 impl Position {
     pub fn total_qty(&self) -> Decimal {
-        self.qty + self.cold_qty
+        self.qty + self.locked_qty + self.cold_qty
+    }
+}
+
+/// 利回りサービスに入れた理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LotPurpose {
+    /// 戦略が保有している銘柄を、保有中に利回りサービスへ入れたもの。
+    Holding,
+    /// 利確分の移し先（§9.4 の `destination = "lending"`）。元手との比較から外す。
+    Sweep,
+}
+
+/// 利回りサービス中の 1 口（docs/architecture.md §9.1 の LockedLot）。条件は開始時のものを固定で使う。
+#[derive(Debug, Clone, PartialEq)]
+pub struct YieldLot {
+    pub lot_id: u64,
+    pub asset: Asset,
+    pub program: YieldProgram,
+    pub purpose: LotPurpose,
+    pub qty: Decimal,
+    pub started_at: Timestamp,
+    /// 直前に報酬・貸借料を計算した時刻（最初は開始時刻）。
+    pub last_payout: Timestamp,
+    /// 開始から `lock_days` 後。これより前の解除は途中解約になる。
+    pub lock_until: Timestamp,
+    /// 次に報酬・貸借料を付与する時刻。解除申請・途中解約の後は `None`（付与しない）。
+    pub next_payout: Option<Timestamp>,
+    /// 解除申請・途中解約の後、売却可能に戻る時刻。
+    pub available_at: Option<Timestamp>,
+}
+
+impl YieldLot {
+    pub fn exit_requested(&self) -> bool {
+        self.available_at.is_some()
+    }
+
+    /// 期間の終わりに自動で返還される（満期がある）か。貸出で `lock_days > 0` のもの。
+    /// ステーキングはロック期間の後も解除を申請するまで続く。
+    pub fn matures(&self) -> bool {
+        self.program.kind == YieldKind::Lending && self.program.lock_days > 0
+    }
+
+    /// いま解除を申請した場合に売却可能になる時刻（申請済みならその時刻）。
+    pub fn earliest_available(&self, now: Timestamp) -> Timestamp {
+        self.available_at.unwrap_or_else(|| {
+            let start = if now < self.lock_until {
+                self.lock_until
+            } else {
+                now
+            };
+            start.plus_ms(i64::from(self.program.unbonding_days) * crate::domain::time::DAY_MS)
+        })
     }
 }
 
@@ -40,6 +95,9 @@ pub struct CostBasisChange {
 pub struct Portfolio {
     pub jpy: Decimal,
     pub positions: BTreeMap<Asset, Position>,
+    /// 利回りサービス中の口（開始順）。
+    pub lots: Vec<YieldLot>,
+    next_lot_id: u64,
 }
 
 impl Portfolio {
@@ -47,7 +105,195 @@ impl Portfolio {
         Portfolio {
             jpy,
             positions: BTreeMap::new(),
+            lots: Vec::new(),
+            next_lot_id: 1,
         }
+    }
+
+    pub fn locked_qty(&self, asset: &str) -> Decimal {
+        self.positions
+            .get(asset)
+            .map(|p| p.locked_qty)
+            .unwrap_or_default()
+    }
+
+    pub fn lot(&self, lot_id: u64) -> Option<&YieldLot> {
+        self.lots.iter().find(|l| l.lot_id == lot_id)
+    }
+
+    /// 売却可能な数量のうち `qty` を利回りサービスに入れる。口の ID を返す。
+    pub fn start_lot(
+        &mut self,
+        program: &YieldProgram,
+        qty: Decimal,
+        purpose: LotPurpose,
+        t: Timestamp,
+    ) -> Result<u64> {
+        let asset = program.asset.clone();
+        let p = self
+            .positions
+            .get_mut(&asset)
+            .ok_or_else(|| Error::Invalid(format!("{asset} を保有していません")))?;
+        if qty <= Decimal::ZERO || qty > p.qty {
+            return Err(Error::Invalid(format!(
+                "{asset} の売却可能な保有 {} を超える、または 0 以下の数量は利回りサービスに入れられません（{qty}）",
+                p.qty
+            )));
+        }
+        p.qty -= qty;
+        p.locked_qty += qty;
+        let day = crate::domain::time::DAY_MS;
+        let lot_id = self.next_lot_id;
+        self.next_lot_id += 1;
+        self.lots.push(YieldLot {
+            lot_id,
+            asset,
+            program: program.clone(),
+            purpose,
+            qty,
+            started_at: t,
+            last_payout: t,
+            lock_until: t.plus_ms(i64::from(program.lock_days) * day),
+            next_payout: Some(t.plus_ms(i64::from(program.payout_interval_days) * day)),
+            available_at: None,
+        });
+        Ok(lot_id)
+    }
+
+    pub fn lot_mut(&mut self, lot_id: u64) -> Result<&mut YieldLot> {
+        self.lots
+            .iter_mut()
+            .find(|l| l.lot_id == lot_id)
+            .ok_or_else(|| Error::Invalid(format!("利回りサービスの口 {lot_id} がありません")))
+    }
+
+    /// 解除申請・途中解約を記録する。報酬の付与を止め、`available_at` に売却可能に戻る。
+    /// 途中解約手数料（数量）は口から差し引き、減少として記録する（平均単価は変えない。税務上の扱いは要確認）。
+    pub fn request_exit(
+        &mut self,
+        lot_id: u64,
+        available_at: Timestamp,
+        fee_qty: Decimal,
+    ) -> Result<Option<CostBasisChange>> {
+        let lot = self.lot_mut(lot_id)?;
+        if fee_qty < Decimal::ZERO || fee_qty > lot.qty {
+            return Err(Error::Invalid(format!(
+                "途中解約手数料 {fee_qty} が口の数量 {} を超えています",
+                lot.qty
+            )));
+        }
+        lot.next_payout = None;
+        lot.available_at = Some(available_at);
+        lot.qty -= fee_qty;
+        let asset = lot.asset.clone();
+        if fee_qty.is_zero() {
+            return Ok(None);
+        }
+        let p = self
+            .positions
+            .get_mut(&asset)
+            .ok_or_else(|| Error::Invalid(format!("{asset} を保有していません")))?;
+        p.locked_qty -= fee_qty;
+        Ok(Some(CostBasisChange {
+            asset,
+            kind: "yield_exit_fee",
+            qty_change: -fee_qty,
+            jpy_amount: Decimal::ZERO,
+            qty_after: p.total_qty(),
+            avg_cost_after: p.avg_cost,
+            realized_pnl_jpy: Decimal::ZERO,
+        }))
+    }
+
+    /// 口を閉じて売却可能に戻す（解除完了・満期返還）。閉じた口を返す。
+    pub fn release_lot(&mut self, lot_id: u64) -> Result<YieldLot> {
+        let i = self
+            .lots
+            .iter()
+            .position(|l| l.lot_id == lot_id)
+            .ok_or_else(|| Error::Invalid(format!("利回りサービスの口 {lot_id} がありません")))?;
+        let lot = self.lots.remove(i);
+        let p = self
+            .positions
+            .get_mut(&lot.asset)
+            .ok_or_else(|| Error::Invalid(format!("{} を保有していません", lot.asset)))?;
+        p.locked_qty -= lot.qty;
+        p.qty += lot.qty;
+        Ok(lot)
+    }
+
+    /// 報酬・貸借料の受け取り。受取時の時価を取得額として加え、平均単価を更新する（§9.2）。
+    /// 受け取った数量は売却可能な保有に加える。
+    pub fn apply_income(
+        &mut self,
+        asset: &str,
+        qty: Decimal,
+        price: Decimal,
+        kind: YieldKind,
+    ) -> Result<CostBasisChange> {
+        if qty < Decimal::ZERO || price < Decimal::ZERO {
+            return Err(Error::Invalid(format!(
+                "{asset} の報酬の数量・時価が負です（{qty}、{price}）"
+            )));
+        }
+        let amount = qty * price;
+        let p = self.positions.entry(asset.to_string()).or_default();
+        let total = p.total_qty();
+        if total + qty > Decimal::ZERO {
+            p.avg_cost = (total * p.avg_cost + amount) / (total + qty);
+        }
+        p.qty += qty;
+        Ok(CostBasisChange {
+            asset: asset.to_string(),
+            kind: kind.income_kind(),
+            qty_change: qty,
+            jpy_amount: amount,
+            qty_after: p.total_qty(),
+            avg_cost_after: p.avg_cost,
+            realized_pnl_jpy: Decimal::ZERO,
+        })
+    }
+
+    /// 利回りサービス中の評価額のうち、取引所破綻時に保全されない分。
+    pub fn unprotected_value(&self, prices: &HashMap<Asset, Decimal>) -> Decimal {
+        self.lots
+            .iter()
+            .filter(|l| !l.program.protected_on_default)
+            .map(|l| l.qty * prices.get(&l.asset).copied().unwrap_or_default())
+            .sum()
+    }
+
+    /// 利確分の移し先として貸し出している分の評価額（元手との比較から外す）。
+    pub fn sweep_lot_value(&self, prices: &HashMap<Asset, Decimal>) -> Decimal {
+        self.lots
+            .iter()
+            .filter(|l| l.purpose == LotPurpose::Sweep)
+            .map(|l| l.qty * prices.get(&l.asset).copied().unwrap_or_default())
+            .sum()
+    }
+
+    /// 利回りサービス中・解除待ちの保有を `{"BTC": {"staking": "0.01"}}` 形式で返す。
+    pub fn locked_json(&self) -> serde_json::Value {
+        let mut m: BTreeMap<&str, BTreeMap<&str, Decimal>> = BTreeMap::new();
+        for l in &self.lots {
+            *m.entry(l.asset.as_str())
+                .or_default()
+                .entry(l.program.kind.as_str())
+                .or_default() += l.qty;
+        }
+        serde_json::to_value(
+            m.into_iter()
+                .map(|(a, k)| {
+                    (
+                        a.to_string(),
+                        k.into_iter()
+                            .map(|(kind, q)| (kind.to_string(), crate::domain::fmt_dec(q)))
+                            .collect::<BTreeMap<_, _>>(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>(),
+        )
+        .unwrap_or_default()
     }
 
     pub fn qty(&self, asset: &str) -> Decimal {
@@ -162,13 +408,13 @@ impl Portfolio {
         })
     }
 
-    /// 取引所内の評価額（JPY ＋ 売却可能な保有）。
+    /// 取引所内の評価額（JPY ＋ 売却可能な保有 ＋ 利回りサービス中の保有）。
     pub fn hot_value(&self, prices: &HashMap<Asset, Decimal>) -> Decimal {
         self.jpy
             + self
                 .positions
                 .iter()
-                .map(|(a, p)| p.qty * prices.get(a).copied().unwrap_or_default())
+                .map(|(a, p)| (p.qty + p.locked_qty) * prices.get(a).copied().unwrap_or_default())
                 .sum::<Decimal>()
     }
 
@@ -188,7 +434,7 @@ impl Portfolio {
         }
         self.positions
             .iter()
-            .map(|(a, p)| p.qty * prices.get(a).copied().unwrap_or_default())
+            .map(|(a, p)| (p.qty + p.locked_qty) * prices.get(a).copied().unwrap_or_default())
             .max()
             .unwrap_or_default()
             / hot
@@ -287,16 +533,16 @@ mod tests {
             "BTC".into(),
             Position {
                 qty: dec("0.00005"),
-                cold_qty: dec("0"),
                 avg_cost: dec("1"),
+                ..Default::default()
             },
         );
         p.positions.insert(
             "ETH".into(),
             Position {
                 qty: dec("1"),
-                cold_qty: dec("0"),
                 avg_cost: dec("1"),
+                ..Default::default()
             },
         );
         let prices: HashMap<Asset, Decimal> = [
@@ -313,5 +559,73 @@ mod tests {
         };
         assert_eq!(p.sellable(&prices, min), vec!["ETH".to_string()]);
         assert_eq!(p.hot_value(&prices), dec("400500"));
+    }
+
+    fn program(protected: bool) -> YieldProgram {
+        YieldProgram {
+            id: 1,
+            exchange: "ex".into(),
+            asset: "ETH".into(),
+            kind: YieldKind::Staking,
+            name: None,
+            annual_rate: dec("0.05"),
+            lock_days: 10,
+            unbonding_days: 2,
+            early_exit: crate::catalog::EarlyExit::Allowed,
+            payout_interval_days: 1,
+            min_qty: None,
+            protected_on_default: protected,
+        }
+    }
+
+    #[test]
+    fn locked_lots_are_valued_but_not_sellable() {
+        let mut p = Portfolio::new(dec("1000"));
+        p.apply_buy("ETH", dec("2"), dec("100"), dec("0")).unwrap();
+        let t = Timestamp(0);
+        let id = p
+            .start_lot(&program(false), dec("1.5"), LotPurpose::Holding, t)
+            .unwrap();
+        assert!(
+            p.start_lot(&program(false), dec("1"), LotPurpose::Holding, t)
+                .is_err()
+        );
+        let prices: HashMap<Asset, Decimal> = [("ETH".to_string(), dec("200"))].into();
+        assert_eq!(p.qty("ETH"), dec("0.5"));
+        assert_eq!(p.locked_qty("ETH"), dec("1.5"));
+        assert_eq!(p.hot_value(&prices), dec("1200"));
+        assert_eq!(p.unprotected_value(&prices), dec("300"));
+        assert_eq!(p.max_weight(&prices), dec("400") / dec("1200"));
+        assert_eq!(
+            p.locked_json(),
+            serde_json::json!({"ETH": {"staking": "1.5"}})
+        );
+        // 報酬は時価で取得: (2 × 100 + 0.1 × 200) ÷ 2.1
+        let c = p
+            .apply_income("ETH", dec("0.1"), dec("200"), YieldKind::Staking)
+            .unwrap();
+        assert_eq!(c.kind, "staking_reward");
+        assert_eq!(c.jpy_amount, dec("20"));
+        assert_eq!(p.positions["ETH"].avg_cost, dec("220") / dec("2.1"));
+        // 途中解約手数料は数量の減少のみ
+        let avg = p.positions["ETH"].avg_cost;
+        let fee = p
+            .request_exit(id, Timestamp(5), dec("0.015"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (fee.kind, fee.qty_change),
+            ("yield_exit_fee", dec("-0.015"))
+        );
+        assert_eq!(p.positions["ETH"].avg_cost, avg);
+        assert_eq!(
+            p.lot(id).unwrap().earliest_available(Timestamp(1)),
+            Timestamp(5)
+        );
+        let lot = p.release_lot(id).unwrap();
+        assert_eq!(lot.qty, dec("1.485"));
+        assert_eq!(p.qty("ETH"), dec("2.085"));
+        assert_eq!(p.locked_qty("ETH"), Decimal::ZERO);
+        assert!(p.lots.is_empty());
     }
 }

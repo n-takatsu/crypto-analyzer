@@ -126,6 +126,7 @@ fn config() -> RunConfig {
             delist_slippage_rate: dec("0.02"),
         },
         sweep: None,
+        yield_cfg: None,
         benchmarks: vec!["hold:ETH".into()],
         split_role: None,
         note: None,

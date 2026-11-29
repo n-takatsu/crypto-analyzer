@@ -168,6 +168,7 @@ fn config() -> RunConfig {
             delist_slippage_rate: dec("0.02"),
         },
         sweep: None,
+        yield_cfg: None,
         benchmarks: vec!["hold:ETH".into(), "cash".into()],
         split_role: None,
         note: None,
@@ -478,14 +479,14 @@ fn unsupported_settings_are_rejected() {
     let (db, catalog) = setup();
     let mut s = HoldStrategy::new("BTC");
     let mut cfg = config();
-    cfg.unsupported = vec!["yield".into()];
+    cfg.unsupported = vec!["scenario".into()];
     assert!(run_backtest(&db, &catalog, &mut s, &cfg).is_err());
     let mut cfg = config();
     cfg.sweep = Some(SweepConfig {
         base_capital_jpy: dec("50000"),
         threshold_jpy: dec("1"),
         min_transfer_btc: dec("0.0001"),
-        destination: "lending".into(),
+        destination: "exchange_vault".into(),
         destination_label: "x".into(),
     });
     assert!(run_backtest(&db, &catalog, &mut s, &cfg).is_err());

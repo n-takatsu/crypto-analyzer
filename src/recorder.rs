@@ -24,6 +24,7 @@ pub struct RunRecord<'a> {
     pub fee_override_json: Option<String>,
     pub exec_model_json: String,
     pub sweep_json: Option<String>,
+    pub yield_json: Option<String>,
     pub initial_jpy: Decimal,
     pub code_version: Option<&'a str>,
     pub data_from: Timestamp,
@@ -37,8 +38,8 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
     conn.execute(
         "INSERT INTO runs (mode, exchange, watchlist_id, strategy, params_json, fee_mode, fee_exchange,
                            fee_override_json, exec_model_json, sweep_json, initial_jpy, code_version,
-                           data_from, data_to, split_role, parent_run_id, started_at, status, note)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18)",
+                           data_from, data_to, split_role, parent_run_id, started_at, status, note, yield_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18, ?19)",
         params![
             r.mode,
             r.exchange,
@@ -58,6 +59,7 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
             r.parent_run_id,
             chrono::Utc::now().timestamp_millis(),
             r.note,
+            r.yield_json,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -175,27 +177,38 @@ pub fn insert_order_and_fill(
     Ok(Some(conn.last_insert_rowid()))
 }
 
+/// 取得・処分の記録が参照する元の事象。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CostRefs {
+    pub fill_id: Option<i64>,
+    pub transfer_id: Option<i64>,
+    pub income_event_id: Option<i64>,
+    pub yield_event_id: Option<i64>,
+}
+
 pub fn insert_cost_basis(
     conn: &Connection,
     run_id: i64,
     exchange: &str,
     ts: Timestamp,
     c: &CostBasisChange,
-    fill_id: Option<i64>,
-    transfer_id: Option<i64>,
+    refs: CostRefs,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO cost_basis_events (run_id, ts, exchange, asset, kind, fill_id, transfer_id, qty_change,
-                                        jpy_amount, qty_after, avg_cost_after, realized_pnl_jpy)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO cost_basis_events (run_id, ts, exchange, asset, kind, fill_id, transfer_id, income_event_id,
+                                        yield_event_id, qty_change, jpy_amount, qty_after, avg_cost_after,
+                                        realized_pnl_jpy)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             run_id,
             ts.ms(),
             exchange,
             c.asset,
             c.kind,
-            fill_id,
-            transfer_id,
+            refs.fill_id,
+            refs.transfer_id,
+            refs.income_event_id,
+            refs.yield_event_id,
             d(c.qty_change),
             d(c.jpy_amount),
             d(c.qty_after),
@@ -242,7 +255,9 @@ pub struct EquityRecord {
     pub ts: Timestamp,
     pub jpy_balance: Decimal,
     pub holdings_json: serde_json::Value,
+    pub locked_json: serde_json::Value,
     pub hot_jpy: Decimal,
+    pub unprotected_jpy: Decimal,
     pub cold_btc: Decimal,
     pub total_jpy: Decimal,
     pub max_weight: Decimal,
@@ -252,13 +267,15 @@ pub fn insert_equity(conn: &Connection, run_id: i64, e: &EquityRecord) -> Result
     conn.execute(
         "INSERT INTO equity_snapshots (run_id, ts, jpy_balance, holdings_json, locked_json, hot_jpy,
                                        unprotected_jpy, cold_btc, total_jpy, max_weight)
-         VALUES (?1, ?2, ?3, ?4, '{}', ?5, '0', ?6, ?7, ?8)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             run_id,
             e.ts.ms(),
             d(e.jpy_balance),
             e.holdings_json.to_string(),
+            e.locked_json.to_string(),
             d(e.hot_jpy),
+            d(e.unprotected_jpy),
             d(e.cold_btc),
             d(e.total_jpy),
             d(e.max_weight.round_dp(6)),
@@ -279,4 +296,74 @@ pub fn insert_benchmark_snapshot(
         params![run_id, name, ts.ms(), d(value)],
     )?;
     Ok(())
+}
+
+/// 利回りサービスの事象（開始・解除申請・解除完了・途中解約）。
+pub struct YieldEventRecord<'a> {
+    pub decision_id: Option<i64>,
+    pub ts: Timestamp,
+    pub asset: &'a str,
+    pub yield_program_id: i64,
+    pub kind: &'a str,
+    pub qty: Decimal,
+    pub fee_qty: Decimal,
+    pub available_at: Option<Timestamp>,
+}
+
+pub fn insert_yield_event(
+    conn: &Connection,
+    run_id: i64,
+    exchange: &str,
+    r: &YieldEventRecord,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO yield_events (run_id, decision_id, ts, exchange, asset, yield_program_id, kind, qty,
+                                   fee_qty, available_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            run_id,
+            r.decision_id,
+            r.ts.ms(),
+            exchange,
+            r.asset,
+            r.yield_program_id,
+            r.kind,
+            d(r.qty),
+            d(r.fee_qty),
+            r.available_at.map(|t| t.ms()),
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// 報酬・貸借料の受け取り（受取時の時価）。
+#[allow(clippy::too_many_arguments)] // income_events の列にそのまま対応させる
+pub fn insert_income(
+    conn: &Connection,
+    run_id: i64,
+    exchange: &str,
+    ts: Timestamp,
+    asset: &str,
+    kind: &str,
+    qty: Decimal,
+    unit_price: Decimal,
+    yield_program_id: i64,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO income_events (run_id, ts, exchange, asset, kind, qty, unit_price_jpy, jpy_value,
+                                    yield_program_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            run_id,
+            ts.ms(),
+            exchange,
+            asset,
+            kind,
+            d(qty),
+            d(unit_price),
+            d(qty * unit_price),
+            yield_program_id,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
 }

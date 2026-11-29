@@ -51,6 +51,66 @@ pub struct InstrumentInfo {
     pub qty_step: Option<Decimal>,
 }
 
+/// 利回りサービスの種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum YieldKind {
+    Staking,
+    Lending,
+}
+
+impl YieldKind {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "staking" => Ok(YieldKind::Staking),
+            "lending" => Ok(YieldKind::Lending),
+            other => Err(Error::Invalid(format!(
+                "利回りサービスの種類は staking か lending です: {other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            YieldKind::Staking => "staking",
+            YieldKind::Lending => "lending",
+        }
+    }
+
+    /// `income_events.kind` / `cost_basis_events.kind`。
+    pub fn income_kind(self) -> &'static str {
+        match self {
+            YieldKind::Staking => "staking_reward",
+            YieldKind::Lending => "lending_fee",
+        }
+    }
+}
+
+/// 期間中の途中解約の条件。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EarlyExit {
+    None,
+    Allowed,
+    /// 数量に対する手数料率。
+    WithFee(Decimal),
+}
+
+/// 利回りサービスの条件（`yield_programs` の 1 行）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct YieldProgram {
+    pub id: i64,
+    pub exchange: ExchangeId,
+    pub asset: Asset,
+    pub kind: YieldKind,
+    pub name: Option<String>,
+    pub annual_rate: Decimal,
+    pub lock_days: u32,
+    pub unbonding_days: u32,
+    pub early_exit: EarlyExit,
+    pub payout_interval_days: u32,
+    pub min_qty: Option<Decimal>,
+    pub protected_on_default: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Period<T> {
     from: Timestamp,
@@ -97,6 +157,7 @@ pub struct Catalog {
     fees: HashMap<ExchangeId, Vec<Period<FeeRow>>>,
     withdrawal_fees: HashMap<(ExchangeId, Asset), Vec<Period<WithdrawalFee>>>,
     events: HashMap<(ExchangeId, String), Vec<InstrumentEvent>>,
+    yield_programs: Vec<Period<YieldProgram>>,
     watchlists: HashMap<String, (i64, Vec<WatchMember>)>,
 }
 
@@ -217,6 +278,68 @@ impl Catalog {
         }
 
         let mut stmt = conn.prepare(
+            "SELECT yield_program_id, exchange, asset, kind, name, effective_from, effective_to,
+                    annual_rate, lock_days, unbonding_days, early_exit, early_exit_fee_rate,
+                    payout_interval_days, min_qty, protected_on_default
+             FROM yield_programs ORDER BY effective_from, yield_program_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                (
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ),
+                (r.get::<_, i64>(5)?, r.get::<_, Option<i64>>(6)?),
+                (
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, i64>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                    r.get::<_, i64>(14)?,
+                ),
+            ))
+        })?;
+        for row in rows {
+            let ((id, ex, asset, kind, name), (from, to), terms) = row?;
+            let (rate, lock, unbond, early, fee_rate, payout, min_qty, protected) = terms;
+            let early_exit = match early.as_str() {
+                "allowed" => EarlyExit::Allowed,
+                "with_fee" => EarlyExit::WithFee(opt_dec(fee_rate)?.ok_or_else(|| {
+                    Error::Invalid(format!("yield_programs {id} の early_exit_fee_rate"))
+                })?),
+                _ => EarlyExit::None,
+            };
+            let days = |v: i64, what: &str| {
+                u32::try_from(v)
+                    .map_err(|_| Error::Invalid(format!("yield_programs {id} の {what}: {v}")))
+            };
+            c.yield_programs.push(Period {
+                from: Timestamp(from),
+                to: to.map(Timestamp),
+                value: YieldProgram {
+                    id,
+                    exchange: ex,
+                    asset,
+                    kind: YieldKind::parse(&kind)?,
+                    name,
+                    annual_rate: parse_dec(&rate)?,
+                    lock_days: days(lock, "lock_days")?,
+                    unbonding_days: days(unbond, "unbonding_days")?,
+                    early_exit,
+                    payout_interval_days: days(payout, "payout_interval_days")?.max(1),
+                    min_qty: opt_dec(min_qty)?,
+                    protected_on_default: protected != 0,
+                },
+            });
+        }
+
+        let mut stmt = conn.prepare(
             "SELECT w.name, w.watchlist_id, m.asset, m.added_at, m.removed_at
              FROM watchlists w LEFT JOIN watchlist_members m ON m.watchlist_id = w.watchlist_id",
         )?;
@@ -287,6 +410,44 @@ impl Catalog {
                     t.to_jst_string()
                 ))
             })
+    }
+
+    /// 時刻 t に開始できる利回りサービスの条件。`name` を指定すればその名前のものに限る。
+    /// 該当がなければ `None`、名前を指定せずに複数が該当すればエラー（どれを使うか決められないため）。
+    pub fn yield_program_at(
+        &self,
+        exchange: &str,
+        asset: &str,
+        kind: YieldKind,
+        name: Option<&str>,
+        t: Timestamp,
+    ) -> Result<Option<&YieldProgram>> {
+        let found: Vec<&YieldProgram> = self
+            .yield_programs
+            .iter()
+            .filter(|p| {
+                p.contains(t)
+                    && p.value.exchange == exchange
+                    && p.value.asset == asset
+                    && p.value.kind == kind
+                    && name.is_none_or(|n| p.value.name.as_deref() == Some(n))
+            })
+            .map(|p| &p.value)
+            .collect();
+        match found.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(one)),
+            many => Err(Error::Invalid(format!(
+                "{exchange} {asset} の {} 時点で有効な {} の条件が {} 件あります。実行設定で name を指定してください（{}）",
+                t.to_jst_string(),
+                kind.as_str(),
+                many.len(),
+                many.iter()
+                    .map(|p| p.name.clone().unwrap_or_else(|| "(名前なし)".into()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
     }
 
     /// 時刻 t における上場状態。事象が登録されていない銘柄は取引可能とみなす。
@@ -561,6 +722,52 @@ kind = "trading_halted"
                 conversion_price: None
             }
         );
+    }
+
+    #[test]
+    fn yield_program_import_validation_and_reimport() {
+        let db = Db::open_in_memory().unwrap();
+        import::import_str(db.conn(), CATALOG).unwrap();
+        let base = |extra: &str| {
+            format!(
+                "[[yield_programs]]\nexchange = \"ex\"\nasset = \"btc\"\nkind = \"lending\"\nname = \"p\"\neffective_from = \"2024-01-01\"\nannual_rate = \"0.01\"\nprotected_on_default = false\n{extra}"
+            )
+        };
+        import::import_str(db.conn(), &base("lock_days = 30\n")).unwrap();
+        // 同じ識別キーなら更新する
+        let s = import::import_str(db.conn(), &base("lock_days = 60\n")).unwrap();
+        assert_eq!((s.inserted, s.updated), (0, 1));
+        let c = Catalog::load(db.conn()).unwrap();
+        let p = c
+            .yield_program_at("ex", "BTC", YieldKind::Lending, None, t("2024-02-01"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((p.lock_days, p.protected_on_default), (60, false));
+        assert!(
+            c.yield_program_at("ex", "BTC", YieldKind::Lending, None, t("2023-12-31"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            c.yield_program_at("ex", "BTC", YieldKind::Staking, None, t("2024-02-01"))
+                .unwrap()
+                .is_none()
+        );
+
+        for bad in [
+            base("early_exit = \"with_fee\"\n"),
+            base("early_exit = \"sometimes\"\n"),
+            base("early_exit = \"with_fee\"\nearly_exit_fee_rate = \"1.5\"\n"),
+            base("payout_interval_days = 0\n"),
+            base("").replace("\"0.01\"", "\"-0.01\""),
+            base("").replace("\"lending\"", "\"mining\""),
+            base("").replace("\"0.01\"", "\"要確認\""),
+        ] {
+            assert!(import::import_str(db.conn(), &bad).is_err(), "{bad}");
+        }
+        // 破綻時の保全は必須（不明のまま取り込まない）
+        let no_protect = base("").replace("protected_on_default = false\n", "");
+        assert!(import::import_str(db.conn(), &no_protect).is_err());
     }
 
     #[test]

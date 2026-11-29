@@ -36,7 +36,7 @@ impl Strategy for HoldStrategy {
             Decision {
                 target: Target::Hold {
                     asset: self.asset.clone(),
-                    use_yield: false,
+                    use_yield: true, // 使うかは実行設定 [yield] で決める
                 },
                 scores: json!({}),
                 reason: format!("{} を保有し続ける", self.asset),

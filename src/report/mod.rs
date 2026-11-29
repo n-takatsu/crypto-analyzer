@@ -86,6 +86,17 @@ pub struct RunMetrics {
     pub slippage_jpy: Decimal,
     /// 比較基準ごとの最終評価額（記録がなければ None）。
     pub benchmarks: Vec<(String, Option<Decimal>)>,
+    /// 利確分の移し先（`runs.sweep_json` の destination）。移送しなければ None。
+    pub sweep_destination: Option<String>,
+    /// 最終時点の取引所内の評価額（利回りサービス中を含む）。
+    pub final_hot_jpy: Option<Decimal>,
+    /// 最終時点で取引所破綻時に保全されない評価額（貸出中など）。
+    pub final_unprotected_jpy: Option<Decimal>,
+    /// ステーキング報酬・貸借料の合計（受取時の時価）。
+    pub staking_income_jpy: Decimal,
+    pub lending_income_jpy: Decimal,
+    /// 利回りサービス中のため売却・乗り換えできなかった判断の回数（`decisions.action = 'blocked'`）。
+    pub blocked: u64,
 }
 
 impl RunMetrics {
@@ -115,7 +126,8 @@ pub fn metrics(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
 
 fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
     let row = conn.query_row(
-        "SELECT mode, exchange, strategy, params_json, fee_mode, COALESCE(fee_exchange, exchange), initial_jpy, split_role
+        "SELECT mode, exchange, strategy, params_json, fee_mode, COALESCE(fee_exchange, exchange), initial_jpy, split_role,
+                json_extract(sweep_json, '$.destination')
          FROM runs WHERE run_id = ?1",
         [run_id],
         |r| {
@@ -128,30 +140,49 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         },
     );
-    let (mode, exchange, strategy, params_json, fee_mode, fee_exchange, init, split_role) =
-        match row {
-            Ok(r) => r,
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                return Err(Error::NotFound(format!("実行 {run_id}")));
-            }
-            Err(e) => return Err(e.into()),
-        };
+    let (
+        mode,
+        exchange,
+        strategy,
+        params_json,
+        fee_mode,
+        fee_exchange,
+        init,
+        split_role,
+        sweep_destination,
+    ) = match row {
+        Ok(r) => r,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return Err(Error::NotFound(format!("実行 {run_id}")));
+        }
+        Err(e) => return Err(e.into()),
+    };
     let initial_jpy = parse_dec(&init)?;
 
     // 評価額の推移。ドローダウンの起点は元手（初回の売買コストによる下落も含める）
     let mut stmt = conn.prepare(
-        "SELECT total_jpy, max_weight FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts",
+        "SELECT total_jpy, max_weight, hot_jpy, unprotected_jpy FROM equity_snapshots
+         WHERE run_id = ?1 ORDER BY ts",
     )?;
     let rows = stmt.query_map([run_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
     })?;
     let (mut last, mut peak, mut max_dd) = (None::<Decimal>, initial_jpy, Decimal::ZERO);
     let (mut weight_sum, mut n) = (Decimal::ZERO, 0u32);
+    let (mut last_hot, mut last_unprotected) = (None::<Decimal>, None::<Decimal>);
     for row in rows {
-        let (total, w) = row?;
+        let (total, w, hot, unprotected) = row?;
+        last_hot = Some(parse_dec(&hot)?);
+        last_unprotected = Some(parse_dec(&unprotected)?);
         let total = parse_dec(&total)?;
         peak = peak.max(total);
         if peak > Decimal::ZERO {
@@ -189,6 +220,24 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
         benchmarks.push((b, v.as_deref().map(parse_dec).transpose()?));
     }
 
+    let mut stmt = conn.prepare("SELECT kind, jpy_value FROM income_events WHERE run_id = ?1")?;
+    let rows = stmt.query_map([run_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let (mut staking_income_jpy, mut lending_income_jpy) = (Decimal::ZERO, Decimal::ZERO);
+    for row in rows {
+        let (kind, v) = row?;
+        match kind.as_str() {
+            "staking_reward" => staking_income_jpy += parse_dec(&v)?,
+            _ => lending_income_jpy += parse_dec(&v)?,
+        }
+    }
+    let blocked: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM decisions WHERE run_id = ?1 AND action = 'blocked'",
+        [run_id],
+        |r| r.get(0),
+    )?;
+
     Ok(RunMetrics {
         run_id,
         mode,
@@ -209,7 +258,91 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
         fee_jpy,
         slippage_jpy,
         benchmarks,
+        sweep_destination,
+        final_hot_jpy: last_hot,
+        final_unprotected_jpy: last_unprotected,
+        staking_income_jpy,
+        lending_income_jpy,
+        blocked: blocked as u64,
     })
+}
+
+/// 取引所破綻を仮定した最終評価額: 移送済み ＋ 保全される取引所内資産 ×（1 − `haircut`）
+/// ＋ 保全されない取引所内資産 ×（1 − `unprotected_haircut`）。
+/// 時系列のシナリオではなく、最終時点の内訳に損失率を当てた参考値。
+pub fn value_after_exchange_failure(
+    m: &RunMetrics,
+    haircut: Decimal,
+    unprotected_haircut: Decimal,
+) -> Option<Decimal> {
+    let total = m.final_total_jpy?;
+    let hot = m.final_hot_jpy?;
+    let unprotected = m.final_unprotected_jpy.unwrap_or_default();
+    let cold = total - hot;
+    Some(
+        cold + (hot - unprotected) * (Decimal::ONE - haircut)
+            + unprotected * (Decimal::ONE - unprotected_haircut),
+    )
+}
+
+/// 取引所破綻時の損失率（比較表の参考値）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FailureHaircut {
+    /// 保全される取引所内資産の損失率。
+    pub protected: Decimal,
+    /// 保全されない取引所内資産（貸出中など）の損失率。
+    pub unprotected: Decimal,
+}
+
+/// 複数の実行を並べて比較する（移し先の比較など）。
+pub fn compare_table(
+    conn: &Connection,
+    run_ids: &[i64],
+    haircut: Option<FailureHaircut>,
+) -> Result<String> {
+    let mut s = String::from(
+        "実行 | 戦略 | 移し先 | 最終評価額 | 損益率 | 最大DD | うち移送済み | うち保全されない分 | 報酬・貸借料 | 手数料 | 動けなかった判断",
+    );
+    if let Some(h) = haircut {
+        s.push_str(&format!(
+            " | 破綻を仮定した評価額（損失率 {} / 保全されない分 {}）",
+            pct(h.protected),
+            pct(h.unprotected)
+        ));
+    }
+    s.push('\n');
+    let opt = |v: Option<Decimal>| v.map(yen).unwrap_or_else(|| "-".into());
+    for &id in run_ids {
+        let m = metrics(conn, id)?;
+        let cold = match (m.final_total_jpy, m.final_hot_jpy) {
+            (Some(t), Some(h)) => Some(t - h),
+            _ => None,
+        };
+        s.push_str(&format!(
+            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            m.run_id,
+            m.strategy,
+            m.sweep_destination.as_deref().unwrap_or("-"),
+            opt(m.final_total_jpy),
+            m.total_return.map(pct).unwrap_or_else(|| "-".into()),
+            pct(m.max_drawdown),
+            opt(cold),
+            opt(m.final_unprotected_jpy),
+            yen(m.staking_income_jpy + m.lending_income_jpy),
+            yen(m.fee_jpy),
+            m.blocked
+        ));
+        if let Some(h) = haircut {
+            s.push_str(&format!(
+                " | {}",
+                opt(value_after_exchange_failure(&m, h.protected, h.unprotected))
+            ));
+        }
+        s.push('\n');
+    }
+    s.push_str("※ 破綻を仮定した評価額は、最終時点の内訳に損失率を当てた参考値です。\n");
+    s.push_str("※ 本ツールは投資助言を行いません。結果は検証用の参考値です。\n");
+    Ok(s)
 }
 
 pub fn pct(v: Decimal) -> String {
@@ -261,6 +394,25 @@ pub fn summary(conn: &Connection, run_id: i64) -> Result<String> {
         yen(m.fee_jpy),
         yen(m.slippage_jpy)
     ));
+    if m.staking_income_jpy > Decimal::ZERO || m.lending_income_jpy > Decimal::ZERO {
+        s.push_str(&format!(
+            "ステーキング報酬 {}  貸借料 {}（受取時の時価）\n",
+            yen(m.staking_income_jpy),
+            yen(m.lending_income_jpy)
+        ));
+    }
+    if let Some(u) = m.final_unprotected_jpy.filter(|u| *u > Decimal::ZERO) {
+        s.push_str(&format!(
+            "最終時点で取引所破綻時に保全されない評価額 {}\n",
+            yen(u)
+        ));
+    }
+    if m.blocked > 0 {
+        s.push_str(&format!(
+            "ロック期間・解除待ち・取引停止で動けなかった判断 {} 回\n",
+            m.blocked
+        ));
+    }
     s.push_str("比較基準との差（最終評価額 − 比較基準）:\n");
     for (b, v) in &m.benchmarks {
         match (v, m.final_total_jpy) {
