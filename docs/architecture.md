@@ -1,0 +1,815 @@
+# アーキテクチャ設計書
+
+対象 Issue: #2
+関連: `docs/design.md`（目的・決定事項）、`schema.sql`（データベース構造 v1）
+
+この文書は実装の前提となる構成・境界・データの流れを定める。
+決定事項の背景は `docs/design.md` を参照し、ここでは「どう作るか」に絞る。
+
+---
+
+## 1. 設計方針
+
+| 方針 | 内容 |
+|---|---|
+| 戦略と執行の分離 | 戦略は「何を持ちたいか」だけを返す。注文の組み立て・約定・手数料計算は執行側が行う |
+| モードの差し替え | バックテスト／デモ／本番は、同じ実行ループに渡す **時刻源・市場データ・執行** の実装を替えるだけで切り替える |
+| 未来データの遮断 | 戦略に渡すデータは、判断時点で確定済みのものだけに型と API で制限する |
+| 時点ごとの条件 | 手数料・送金手数料・利回りサービス（ステーキング・貸出）の条件・銘柄の上場状態は **適用期間つきの履歴データ** とし、各時点で有効だったものを使う |
+| 生存者バイアスの防止 | 廃止された銘柄もデータから消さない。各時点で取引できた銘柄だけを戦略に見せる |
+| 異常な値動きを成績から消さない | 相場が乱れたイベント期間も成績に含める。イベントは記録して切り分け、事前に分かるものだけを売買ルールに使う（§13） |
+| 複数取引所を前提にした構造 | データと条件はすべて取引所の次元を持つ。実装は当面 bitbank のみ |
+| 正確な金額計算 | 価格・数量・金額は `rust_decimal::Decimal`。`f64` は表示と統計集計のみ |
+| すべてを記録 | 何もしなかった判断も含め、判断・注文・約定・損益・残高を SQLite に残す |
+| 攻撃面を持たない | HTTP の待ち受けなし。外向き通信は取引所 API（と将来の通知）のみ |
+| 同期処理 | 日足〜時間足の判断で高頻度処理は不要なため、非同期ランタイムを使わない（§11） |
+
+---
+
+## 2. 全体構成
+
+```mermaid
+flowchart LR
+    subgraph 入力
+        BB[bitbank 公開 API]
+        EX[他取引所 公開 API<br/>（将来）]
+        CSV[CSV ファイル]
+        MAN[手入力<br/>手数料・廃止告知・<br/>利回りサービス条件・<br/>市場イベント]
+    end
+    subgraph crypto-analyzer
+        MD[market_data<br/>取得・取り込み]
+        CAT[catalog<br/>時点ごとの条件参照]
+        DB[(SQLite<br/>WAL)]
+        ENG[engine<br/>実行ループ]
+        STR[strategy]
+        EXE[execution]
+        PF[portfolio<br/>損益・利回り・移送]
+        REC[recorder]
+        RPT[report<br/>要約・CSV・税務集計]
+    end
+    subgraph 閲覧（必要時のみ起動）
+        UI[Datasette / Jupyter 等<br/>localhost・読み取り専用]
+    end
+
+    BB --> MD
+    EX -.-> MD
+    CSV --> MD
+    MAN --> CAT
+    MD --> DB
+    CAT <--> DB
+    DB --> ENG
+    CAT --> ENG
+    ENG --> STR
+    ENG --> EXE
+    ENG --> PF
+    ENG --> REC
+    REC --> DB
+    DB --> RPT
+    DB -.読み取り専用.-> UI
+```
+
+手数料・廃止告知・利回りサービスの条件・市場イベントは API で取れないことが多いため、TOML などのファイルに書いて `catalog import` で取り込む（§12.2）。
+取り込み元のファイルをリポジトリで管理すれば、条件の変更履歴も git に残る。
+
+---
+
+## 3. クレート構成とモジュール
+
+当面は **1 パッケージ（ライブラリ＋バイナリ）** とする。ロジックはすべて `lib` に置き、`main.rs` は CLI の受け付けだけを行う。
+モジュールが育ち、ビルド時間や依存の切り分けが問題になった時点でワークスペースへの分割を検討する。
+
+```
+src/
+├── main.rs              CLI（clap）。引数解析と各コマンドの呼び出しのみ
+├── lib.rs
+├── config.rs            設定ファイル（TOML）の読み込み
+├── domain/              他のどのモジュールにも依存しない基本型
+│   ├── time.rs          Timestamp（UTC ms）、Interval、TimeRange、JST 換算
+│   ├── asset.rs         ExchangeId、Asset、Instrument（exchange + pair）、Side
+│   ├── candle.rs        Candle
+│   └── order.rs         OrderRequest、Fill、Liquidity
+├── market_data/
+│   ├── mod.rs           CandleSource trait
+│   ├── bitbank.rs       bitbank 公開 API クライアント（ローソク足、将来は板）
+│   └── csv.rs           CSV 取り込み
+├── catalog/             時点ごとの条件参照（すべて「時刻 t で有効なもの」を返す）
+│   ├── mod.rs           Catalog（下記をまとめた読み取り口）
+│   ├── fees.rs          手数料・送金手数料の履歴
+│   ├── listing.rs       銘柄の上場状態（instrument_events）
+│   ├── yields.rs        利回りサービス（ステーキング・貸出）の条件の履歴
+│   ├── watchlist.rs     銘柄リスト
+│   ├── events.rs        市場イベント（予定・予定外）
+│   └── import.rs        手入力ファイルの取り込み
+├── storage/
+│   ├── mod.rs           Db（接続、PRAGMA、マイグレーション）
+│   ├── candles.rs       ローソク足の保存・読み出し
+│   └── records.rs       runs / decisions / orders / fills 等の書き込み
+├── strategy/
+│   ├── mod.rs           Strategy trait、MarketView、Decision
+│   ├── hold.rs          動作確認・比較基準用（指定銘柄を保有し続ける）
+│   └── momentum.rs      モメンタム・ローテーション（#4）
+├── execution/
+│   ├── mod.rs           Executor trait、OrderPlanner
+│   ├── price_model.rs   約定価格モデル（半スプレッド・滑り）
+│   ├── backtest.rs      ローソク足ベースの約定（#3）
+│   └── paper.rs         板ベースの約定（後続 Issue）
+├── portfolio/
+│   ├── mod.rs           Portfolio（JPY 残高・保有・利回りサービス中・移送済み BTC）
+│   ├── cost_basis.rs    移動平均法の取得単価・実現損益
+│   ├── yields.rs        利回りサービスの開始・解除・満期・報酬（後続 Issue）
+│   └── sweep.rs         利確分の BTC 移送ポリシー
+├── engine/
+│   ├── mod.rs           実行ループ（Runner）
+│   ├── clock.rs         Clock trait（過去データ用／実時間用）
+│   ├── benchmark.rs     比較基準（指定銘柄の保有、均等保有など）
+│   ├── scenario.rs      ストレスシナリオ（廃止時の換金割引、取引所内資産の毀損）
+│   └── guards.rs        予定イベント前後の見送り・異常な値動きの検出（§13）
+├── recorder.rs          実行中の記録（storage への橋渡し）
+└── report/
+    ├── mod.rs           実行要約
+    ├── csv_export.rs    CSV 出力
+    └── tax.rs           年別集計（移動平均法・総平均法、ステーキング報酬・貸借料）
+```
+
+### 依存方向
+
+```mermaid
+flowchart TD
+    main --> engine & report & market_data & storage & catalog & config
+    engine --> strategy & execution & portfolio & recorder & catalog
+    catalog --> storage
+    recorder --> storage
+    report --> storage
+    market_data --> storage
+    strategy --> domain
+    execution --> domain
+    portfolio --> domain
+    storage --> domain
+    catalog --> domain
+    engine --> domain
+```
+
+- `domain` はどこにも依存しない。
+- `strategy`・`execution`・`portfolio` は `catalog` や `storage` に依存しない。必要な条件（手数料率、取引可能な銘柄、ロックアップ）は engine が `catalog` から引いて値として渡す。
+- `engine` だけが各部品を組み合わせる。
+
+---
+
+## 4. 複数取引所と時点ごとの条件
+
+### 4.1 取引所の扱い
+
+- 1 回の実行（run）は **1 つの取引所** の価格データで動く（`runs.exchange`）。取引所をまたいだ売買や裁定は扱わない。
+- 取引所の比較は「同じ戦略・同じ期間で、取引所だけ変えた run」を並べて行う。
+- 取引所ごとに違うのは、価格データ（`CandleSource` の実装）、手数料・送金手数料、取扱銘柄、利回りサービスの条件、約定モデルのパラメータ。いずれも取引所の次元を持つデータなので、取引所の追加はコード側では `CandleSource`（と将来の `Executor`）の実装追加で済む。
+
+### 4.2 手数料の当て方
+
+`runs.fee_mode` と `runs.fee_exchange` で次の比較を表す。
+
+| 比較したいこと | 設定 |
+|---|---|
+| 実際の手数料履歴どおりの成績（改定の影響を含む） | `fee_mode = 'historical'`、`fee_exchange = NULL` |
+| 同じ値動きに別の取引所の手数料体系を当てた場合 | `fee_mode = 'historical'`、`fee_exchange = 'other'` |
+| 手数料を一定と仮定した場合（感度分析） | `fee_mode = 'fixed'`、`fee_override_json` に料率 |
+
+- 約定ごとに、使った `fee_schedule_id` を `fills` に残す。後から「どの料率で計算されたか」をたどれる。
+- 料率は公式情報で確認した値を `fee_schedules` に登録する。コードに既定値を埋め込まない。
+
+### 4.3 Catalog（時点ごとの条件参照）
+
+```rust
+pub trait Catalog {
+    fn fee_at(&self, ex: &ExchangeId, inst: &Instrument, t: Timestamp) -> Result<FeeRate, CatalogError>;
+    fn withdrawal_fee_at(&self, ex: &ExchangeId, asset: &Asset, t: Timestamp) -> Result<Decimal, CatalogError>;
+    fn listing_at(&self, inst: &Instrument, t: Timestamp) -> ListingStatus;
+    fn yield_programs_at(&self, ex: &ExchangeId, asset: &Asset, t: Timestamp) -> Vec<YieldProgram>;
+    fn watchlist_at(&self, watchlist: WatchlistId, t: Timestamp) -> Vec<Asset>;
+    /// t 時点で日程が公表済み（known_at <= t）の予定イベントのうち、range と重なるもの
+    fn scheduled_events_known_at(&self, t: Timestamp, range: TimeRange) -> Vec<MarketEvent>;
+}
+
+pub enum ListingStatus {
+    NotListed,
+    Active,
+    DelistAnnounced { delist_at: Timestamp },
+    Halted,
+    Delisted,
+}
+```
+
+- 実行開始時に必要な期間分をメモリに読み込み、tick ごとに DB を引かない。
+- 有効な手数料が見つからない時刻があればエラーにする（黙って 0 として扱わない）。
+- 予定外のイベント（`unscheduled`）を返す口は `Catalog` に設けない。売買判断の経路から構造的に参照できないようにする（§13）。
+
+---
+
+## 5. 主要な trait
+
+シグネチャは方針を示す案であり、実装時に調整してよい。
+
+### 5.1 時刻源 `Clock`
+
+```rust
+pub trait Clock {
+    /// 次の判断時刻を返す。過去データなら次の足の確定時刻、実時間なら次の定刻まで待って返す。
+    /// 終了なら None。
+    fn next_tick(&mut self) -> Option<Timestamp>;
+}
+```
+
+| 実装 | モード | 動作 |
+|---|---|---|
+| `HistoricalClock` | バックテスト | 保存済みローソク足の確定時刻を順に返す。待たない |
+| `RealtimeClock` | デモ・本番 | 実時間で次の足の確定時刻まで待つ |
+
+### 5.2 市場データの参照 `MarketView`
+
+戦略に渡す読み取り専用のデータ。**判断時刻 `now` より後に確定する足は含めず、`now` 時点で購入対象にできる銘柄だけを列挙する**。
+
+```rust
+pub struct MarketView<'a> {
+    now: Timestamp,
+    universe: &'a [Asset],                       // 購入対象にできる銘柄（§7.1）
+    candles: &'a HashMap<Asset, Vec<Candle>>,     // now 以前に確定した足
+}
+
+impl MarketView<'_> {
+    pub fn now(&self) -> Timestamp;
+    pub fn universe(&self) -> &[Asset];
+    /// 確定済みの足を新しい順に最大 n 本
+    pub fn recent(&self, asset: &Asset, n: usize) -> &[Candle];
+    pub fn last_close(&self, asset: &Asset) -> Option<Decimal>;
+}
+```
+
+スライスの切り出しと対象銘柄の判定は engine が行い、戦略は `now` 以降の足や、その時点で存在しない銘柄に触れる手段を持たない。
+
+### 5.3 戦略 `Strategy`
+
+戦略は **目標の保有状態** と、その根拠（指標値・理由）だけを返す。数量や注文は決めない。
+
+```rust
+pub enum Target {
+    Cash,                                  // JPY で待機
+    Hold { asset: Asset, use_yield: bool }, // その銘柄を全額で保有。use_yield は利回りサービスの利用を希望するか
+}
+
+pub struct Decision {
+    pub target: Target,
+    pub scores: serde_json::Value, // 各銘柄の指標値。decisions.scores_json に保存
+    pub reason: String,
+}
+
+pub struct HoldingView<'a> {
+    pub asset: Option<&'a Asset>,          // 主な保有銘柄（端数を除く。§9.1）。なければ JPY 待機
+    pub locked_until: Option<Timestamp>,   // 利回りサービスのロック期間・解除待ちで売れない期限
+}
+
+pub trait Strategy {
+    fn name(&self) -> &str;
+    fn params(&self) -> serde_json::Value;          // runs.params_json に保存
+    fn decide(&mut self, market: &MarketView, holding: &HoldingView, costs: &CostView) -> Decision;
+}
+```
+
+- `CostView` には、その時点の手数料率・想定スプレッド・利用できる利回りサービス（利回り・ロック期間・途中解約の条件）が入る。戦略が「乗り換えコストやロックアップを上回る利点があるか」を判断できるようにするため。
+- 将来、複数銘柄への分散保有が必要になったら `Target` を配分比率に拡張する（当面は全額 1 銘柄か JPY）。
+
+### 5.4 執行 `Executor`
+
+```rust
+pub struct ExecContext<'a> {
+    pub now: Timestamp,
+    pub quotes: &'a dyn Quotes, // 約定価格の根拠（次の足の始値、または板）
+    pub fee: FeeRate,           // その時点の手数料（catalog から engine が渡す）
+}
+
+pub trait Executor {
+    fn submit(&mut self, order: &OrderRequest, ctx: &ExecContext) -> Result<Vec<Fill>, ExecError>;
+}
+```
+
+| 実装 | モード | 約定価格の決め方 |
+|---|---|---|
+| `BacktestExecutor` | バックテスト | 次の足の始値に、半スプレッド＋滑りを不利な方向に加える（§8.2） |
+| `PaperExecutor` | デモ | 公開 API の板を取得し、反対側の気配から数量分を順に消化する。約定時の板を `book_snapshots` に保存 |
+| `LiveExecutor` | 本番（将来） | 取引所に発注する。必ず `OrderGuard` で包む（§12） |
+
+### 5.5 注文の組み立て `OrderPlanner`
+
+`Decision` と現在の保有から、注文・利回りサービス操作の列を作る。戦略とは独立した共通処理。
+
+- 保有 A → 目標 B：① A の売却可能な全量を売り（成行、刻みに切り捨て） → ② 得た JPY で B を買う（成行）
+- 保有 A → 目標 Cash：A の売却可能な全量を売り
+- Cash → 目標 B：JPY で B を買う
+- 目標が `use_yield: true` で、実行の設定（`runs.yield_json`）が許す利回りサービスがあれば、買った後に開始する。
+- **売れない場合**: A が利回りサービスのロック期間・解除待ち中なら売らず、`decisions.action = 'blocked'` を記録する。途中解約できる条件なら、設定に従って解除申請または途中解約を行う。
+- **端数**: 最小注文数量に満たない保有（§9.1）は売却の計画に含めない。最小数量未満の売り注文を毎回出して拒否される状態にしないため。
+- **買えない場合**: B が取引停止・廃止発表済みなら買わない（`MarketView` の対象銘柄に入らないので通常は起きない）。
+- ② の金額は ① の約定結果が確定してから計算する（順次実行）。
+
+**注文の指定方法**: 判断時点では約定価格（次の足の始値や板）が分からないため、買いは数量ではなく **JPY の予算** で指定する。
+
+```rust
+pub enum OrderSize {
+    /// 買い: この JPY 予算（手数料込み）を超えない範囲で買う。数量は執行側が約定価格から決める
+    QuoteBudget(Decimal),
+    /// 売り: この数量を売る
+    BaseQty(Decimal),
+}
+```
+
+- 執行側（`Executor`）は約定価格が決まった時点で、`数量 = 予算 ÷ (約定価格 × (1 + 手数料率))` を計算し、銘柄ごとの刻み（`instruments.qty_step`）に切り捨てる。これで約定価格が判断時より上がっても、代金と手数料が JPY 残高を超えない。
+- 板で約定させるデモでは、板を順に消化しながら、累計の代金と手数料が予算に収まる範囲で止める。
+- 切り捨て後の数量が最小注文数量未満なら約定させず、`orders.status = 'rejected'`、`orders.reject_reason` に理由を記録する。
+- 売りの数量も刻みに切り捨てる。切り捨てで残った分は端数として保有に残る（§9.1）。
+- `orders.requested_jpy` に予算、`orders.requested_qty` に売り数量を記録する。
+
+### 5.6 データ取得 `CandleSource`
+
+```rust
+pub trait CandleSource {
+    fn exchange(&self) -> &ExchangeId;
+    fn fetch(&self, inst: &Instrument, interval: Interval, range: TimeRange) -> Result<Vec<Candle>, FetchError>;
+}
+```
+
+`BitbankPublic`（HTTP）と `CsvSource`（ファイル）が実装する。他の取引所はこの trait の実装を追加する。
+取得結果は `storage::candles` が主キーで重複を避けて保存する。
+
+---
+
+## 6. 実行ループ
+
+バックテストとデモで同じ `Runner` を使う。
+
+```mermaid
+sequenceDiagram
+    participant C as Clock
+    participant R as Runner
+    participant K as Catalog
+    participant S as Strategy
+    participant P as OrderPlanner
+    participant E as Executor
+    participant PF as Portfolio
+    participant B as Benchmarks
+    participant D as Recorder
+
+    R->>D: runs / benchmarks を登録
+    loop 各 tick
+        C->>R: next_tick() = t
+        R->>K: t 時点の上場状態・手数料・利回りサービス条件・銘柄リスト
+        R->>R: 廃止の強制換金・シナリオ損失・利回りサービスの報酬・解除完了・満期を反映
+        R->>R: 対象銘柄と t 以前に確定した足で MarketView を作る
+        alt 廃止発表・廃止による強制売却が必要（§7.2）
+            R->>D: decisions に forced_exit を記録
+            R->>P: 対象銘柄の売却だけを計画
+        else 予定イベント・異常な値動きのルールに該当（§13）
+            R->>D: decisions に skipped_event / skipped_anomaly を記録
+            Note over R,P: OrderPlanner を呼ばず、注文を出さない
+        else 通常
+            R->>S: decide(view, holding, costs)
+            S-->>R: Decision
+            R->>D: decisions に記録（hold・blocked も記録）
+            R->>P: Decision → 注文・利回りサービス操作の列
+        end
+        loop 各注文（計画がある場合のみ）
+            R->>E: submit(order)
+            E-->>R: Fill
+            R->>PF: 約定を反映（移動平均法で損益計算）
+            R->>D: orders / fills / cost_basis_events に記録
+        end
+        R->>PF: 移送ポリシーを評価
+        R->>D: transfers に記録（該当時）
+        R->>B: 各比較基準の評価額を更新
+        R->>D: equity_snapshots / benchmark_snapshots に記録
+    end
+    R->>D: runs を finished に更新
+```
+
+- tick の最初に「時間の経過で起きること」（廃止・報酬・解除完了・シナリオ）を処理してから戦略を呼ぶ。
+- 1 つの tick で取る経路は 1 つで、優先順位は **強制売却 → 見送りルール → 通常の判断** とする。
+  見送りのときは `Decision` を作り替えず、`OrderPlanner` 自体を呼ばない（`Target::Hold` は「全額をその銘柄で持つ」目標なので、見送りの代わりに使うと残っている JPY で買い注文が出てしまうため）。
+  見送り中も、移送ポリシーの評価と残高・比較基準の記録は通常どおり行う。
+- 1 tick 分の書き込みは 1 トランザクションにまとめる。途中で失敗したら run を `failed` にして終了する。
+- デモは長時間動くため、tick ごとにコミットし、再起動時は同じ run を再開するか新しい run にするかを設定で選べるようにする（デモ執行の Issue で詳細化）。
+
+---
+
+## 7. 銘柄の扱い
+
+### 7.1 対象銘柄（ユニバース）
+
+時刻 `t` に戦略へ渡す対象銘柄は、次をすべて満たすもの。
+
+1. 実行に指定した銘柄リスト（`watchlists`）に `t` 時点で含まれている
+2. 実行の取引所に、その銘柄の JPY ペアがある
+3. `t` 時点の上場状態が `Active`（廃止発表済み・取引停止・廃止は除く）
+4. 判断に必要な本数の確定済みの足がある
+
+各 tick の対象銘柄は `decisions.universe_json` に記録する。
+**どの銘柄をリストに入れるかは利用者が判断して登録する。本ツールは銘柄を推奨しない。**
+
+### 7.2 廃止の扱い
+
+| 状態 | 動作 |
+|---|---|
+| 廃止発表（`delist_announced`） | 新規購入の対象から外す。保有中なら、設定した猶予（既定: 次の tick）で売却する（`action = 'forced_exit'`） |
+| 取引停止（`trading_halted`） | 売買できない。保有中なら評価は最後の価格のまま、停止解除まで待つ |
+| 廃止（`delisted`）時点で残っている | `forced_conversion` の価格で JPY に換える。価格が登録されていなければ最後の価格を使う |
+
+強制換金は売却として扱い、損益を確定させる（`cost_basis_events.kind = 'forced_conversion'`）。
+
+### 7.3 生存者バイアス
+
+- 廃止された銘柄のローソク足と `instrument_events` は削除しない。
+- バックテストの期間に、その時点で上場していた銘柄が含まれていないと結果が実際より良く出る。データ取得時に、廃止銘柄の過去データも取れるかを確認する（§15）。
+
+---
+
+## 8. 時刻・価格・手数料のモデル
+
+### 8.1 時刻と未来データの遮断
+
+- ローソク足は開始時刻 `open_time` で保存し、確定時刻は `open_time + interval`。
+- 時刻 `t` の判断では、確定時刻が `t` 以下の足だけを使う。
+- **判断は足の確定時、約定は次の足**とする。バックテストでは次の足の始値を基準にする。
+  確定した足の終値でそのまま約定させると、判断に使った価格で必ず約定できることになり、成績が実際より良く出るため。
+- 条件の履歴（手数料・上場状態・利回りサービス条件・銘柄リスト）も `t` 時点で有効なものだけを使う。
+  廃止発表は、発表時刻より前の判断には反映しない。
+- 日次集計は JST の暦日で区切る。bitbank の日足の区切りが UTC か JST かは実装時に確認する（§15）。
+
+### 8.2 バックテストの約定価格
+
+ローソク足には板の情報がないため、次のモデルで近似する。パラメータは `runs.exec_model_json` に記録する。
+
+```
+買い: 約定価格 = 次の足の始値 × (1 + 半スプレッド率 + 滑り率)
+売り: 約定価格 = 次の足の始値 × (1 − 半スプレッド率 − 滑り率)
+```
+
+- 半スプレッド率・滑り率は取引所・銘柄ごとに設定する。初期値はデモ運用で記録した板から推定して見直す。
+- 廃止発表後の売却には、別の滑り率（板が薄くなることを想定した値）を設定できるようにする。
+- `fills.ref_price` には始値を、`fills.slippage_jpy` には始値との差額 × 数量を記録する。
+
+### 8.3 手数料
+
+- 成行注文は taker として扱う。
+- 料率は `Catalog::fee_at` で約定時刻に有効なものを引く（§4.2）。
+- 手数料は約定代金に対して計算する。徴収通貨は `fee_schedules.fee_currency` で持ち、当面は JPY を前提とする（bitbank の実際は要確認、§15）。
+
+---
+
+## 9. ポートフォリオと損益
+
+### 9.1 保有状態
+
+```rust
+pub struct Portfolio {
+    jpy: Decimal,
+    positions: BTreeMap<Asset, Position>, // 取引所内（hot）
+    cold_btc: Decimal,                    // 移送済み BTC の累計
+}
+
+pub struct Position {
+    free_qty: Decimal,          // 売却可能（端数を含む）
+    locked: Vec<LockedLot>,     // 利回りサービス中・解除待ち（program、available_at、取引所破綻時に保全されるかを持つ）
+    avg_cost: Decimal,          // 移動平均法の 1 単位あたり取得単価（JPY）。free と locked で共通
+}
+```
+
+**端数（dust）の扱い**
+
+売却数量を刻みに切り捨てると、最小注文数量に満たない保有が残ることがある。これを「端数」と呼び、次のように扱う。
+
+- 判定: 売却可能な数量が、その時点の最小注文数量（`instruments.min_order_qty`）未満の保有を端数とする。
+- 評価: 端数も保有として残し、評価額（`hot_jpy`・`total_jpy`）と集中度に含める。取得単価（平均単価）も保持する。
+- 売却: 売却の計画には含めない（§5.5）。
+- 買い直し: 同じ銘柄を後で買ったときは端数と合算し、1 つの保有として移動平均の平均単価を更新する。合算後に最小注文数量以上になれば、通常の売却対象に戻る。
+- 戦略への提示: `HoldingView.asset` には、端数を除いた保有のうち評価額が最大の 1 銘柄を渡す。端数しかなければ `None`（JPY 待機）とする。売却可能でない保有（利回りサービス中）しかない場合は、その銘柄と `locked_until` を渡す。
+- 廃止: 端数の銘柄が廃止された場合も、§7.2 の強制換金で JPY に換える。
+
+### 9.2 移動平均法
+
+- 買い: `新しい平均単価 = (保有数量 × 平均単価 + 約定代金 + 手数料) ÷ (保有数量 + 買い数量)`
+- 売り: `実現損益 = (約定代金 − 手数料) − 平均単価 × 売り数量`。平均単価は変わらない。
+- ステーキング報酬・貸借料: 受取時の時価を取得額として加え、平均単価を更新する（§9.3）。
+- 途中解約手数料（数量で支払う場合）: 数量の減少として記録し（`kind = 'yield_exit_fee'`）、平均単価は変えない。税務上の扱いは要確認（§15）。
+- 取得・処分の事象ごとに `cost_basis_events` へ記録する（`kind` で種類を区別）。
+- 総平均法は年単位の集計が必要なため、`report::tax` で暦年（JST）ごとに算出する。
+
+### 9.3 利回りサービス：ステーキング・貸出（後続 Issue で実装）
+
+ステーキングと貸出を「利回りサービス」として同じ枠組みで扱い、条件は `yield_programs` に種類（`kind`）つきで持つ。
+
+| 観点 | ステーキング | 貸出 |
+|---|---|---|
+| 売れない期間 | ロックアップ・解除待ち | 貸出期間（年単位のこともある） |
+| 途中解約 | 解除申請で可能なことが多い | 不可、または手数料つき（`early_exit`） |
+| 取引所破綻時 | サービスによる | 分別管理の対象外で保全されない恐れがある（`protected_on_default = 0`） |
+| 所得 | 報酬（`staking_reward`） | 貸借料（`lending_fee`） |
+
+- `runs.yield_json` で、利用する種類・銘柄・用途（乗り換え資金の保有中に使うか、利確分の移し先に使うか、§9.4）を指定する。指定がなければ使わない。
+- 開始時から `lock_days` の間は売れない。解除申請から `unbonding_days` 後に売却可能になる。この時刻は `yield_events.available_at` に記録する。
+- 途中解約ができる条件なら、手数料（`early_exit_fee_rate`）を数量で差し引いて売却可能に戻す（`yield_events.kind = 'early_exit'`）。
+- 報酬・貸借料は `payout_interval_days` ごとに、`annual_rate` から日割りで計算した数量を付与する（満期一括なら満期時）。受取時の時価で `income_events` と `cost_basis_events` に記録する。
+- 一般に、ステーキング報酬・貸借料は受取時の時価で所得になるとされる。この扱いは公式の資料で確認する（§15）。
+- 戦略が乗り換えを判断しても売れない期間は、`decisions.action = 'blocked'` として記録する。乗り換え戦略と利回りサービスの相性は、この記録から評価する。
+- 取引所破綻時に保全されない分の評価額は、毎 tick `equity_snapshots.unprotected_jpy` に記録する。
+- bitbank の貸出・ステーキングの有無と条件（対象銘柄、期間、料率、途中解約、保全の扱い）は、実装時に公式情報で確認する（§15）。
+
+### 9.4 利確分の BTC 移送（`sweep`）
+
+設定値（`runs.sweep_json`）:
+
+| 項目 | 意味 |
+|---|---|
+| `base_capital_jpy` | 元手。取引所内にはこの額を残す |
+| `threshold_jpy` | 取引所内の評価額が元手をこの額以上上回ったら移送を検討する |
+| `min_transfer_btc` | 送金手数料に対して小さすぎる移送を避ける最小量 |
+| `destination` | 移し先。`external_wallet`（外部ウォレットへ送金）または `lending`（取引所の BTC 貸出に回す） |
+
+動作（初版）:
+
+1. 取引所内の評価額 − 元手 ≥ `threshold_jpy` のとき、超過分を移送対象とする。
+2. 保有が BTC なら、超過分に相当する BTC を移送する。保有が JPY なら、超過分で BTC を買ってから移送する。
+3. 保有が BTC 以外の銘柄の場合は、移送を見送り次の機会に回す（移送のためだけの売却で損益を確定させない）。
+4. 利回りサービス中で売れない分は移送の対象にしない。
+5. 移送量が `min_transfer_btc` 未満なら見送る。
+6. 送金手数料（`Catalog::withdrawal_fee_at`）を差し引き、`transfers` に `simulated`（本番当面は `notified`）で記録する。
+7. 移送分は `cold_btc` に加算し、以後は `total_jpy` にのみ含める。取引所内資産の毀損シナリオ（§9.6）の影響を受けない。
+
+送金手数料として支払った BTC の税務上の扱いは要確認（§15）。初版では数量の減少として記録し（`kind = 'transfer_fee'`）、平均単価は変えない。
+
+**移し先の比較**: `destination` を変えた実行を並べると、「外部ウォレットへ移す（利回りなし・取引所のリスクから切り離す）」と「貸出に回す（貸借料あり・取引所破綻時に保全されない恐れ）」を比較できる。
+`lending` の場合は送金せず、§9.3 の貸出として記録する（`cold_btc` には加えず、取引所内の `unprotected_jpy` に含める）。
+取引所内資産の毀損シナリオ（§9.6）と組み合わせ、貸借料が破綻リスクに見合うかを評価する。
+
+### 9.5 比較基準（ベンチマーク）
+
+実行ごとに複数の比較基準を `benchmarks` に登録し、毎 tick の評価額を `benchmark_snapshots` に記録する。
+
+| 名前の例 | 内容 |
+|---|---|
+| `hold:BTC` | 開始時に元手の全額で BTC を買って持ち続ける（既定で必ず含める） |
+| `hold:<銘柄>` | 指定銘柄を同様に持ち続ける |
+| `equal_weight:<リスト名>` | 開始時の銘柄リストを均等に買って持ち続ける |
+| `cash` | JPY のまま何もしない |
+
+- 買いには本体と同じ約定価格モデルと手数料を適用する（条件をそろえるため）。
+- 比較基準の銘柄が廃止された場合も、本体と同じ規則（§7.2）で換金する。
+
+### 9.6 ストレスシナリオ
+
+通常の実行とは別に、最悪の場合を仮定した実行を行い、結果を並べて比べる。設定は `runs.scenario_json` に記録する。
+
+| シナリオ | 内容 |
+|---|---|
+| 廃止時の換金割引 | 強制換金・廃止発表後の売却価格を、直前の価格から X% 引きにする |
+| 取引所内資産の毀損 | 指定時刻に、取引所内の資産（hot）を Y% 失ったものとする。保全されない資産（貸出中など）には別の損失率 Z% を指定できる。移送済み BTC（cold）は影響を受けない |
+
+- 発生させた損失は `scenario_events` と `cost_basis_events`（`kind = 'loss_writeoff'`）に記録する。
+- 全額を 1 銘柄に入れる戦略の集中度は、毎 tick `equity_snapshots.max_weight` に記録する。
+- 毀損の税務上の扱いは要確認（§15）。
+
+---
+
+## 10. 記録とテーブルの対応
+
+| テーブル | 書き込むモジュール | タイミング |
+|---|---|---|
+| `exchanges` / `assets` / `instruments` | `catalog::import` | 初期化時・設定変更時 |
+| `instrument_events` / `fee_schedules` / `withdrawal_fees` / `yield_programs` | `catalog::import` | 手入力ファイルの取り込み時 |
+| `watchlists` / `watchlist_members` | `catalog::import` | 手入力ファイルの取り込み時 |
+| `market_events` | `catalog::import` | 手入力ファイルの取り込み時 |
+| `candles` | `market_data` → `storage::candles` | 取得・取り込み時 |
+| `runs` / `benchmarks` | `recorder` | 実行開始時と終了時 |
+| `decisions` | `recorder` | 毎 tick（`hold`・`blocked`・`skipped_*` を含む） |
+| `orders` / `fills` | `recorder` | 注文・約定ごと |
+| `book_snapshots` | `recorder`（`PaperExecutor` から） | デモの約定ごと |
+| `yield_events` / `income_events` | `recorder`（`portfolio::yields` の結果） | 利回りサービスの操作・報酬・満期ごと |
+| `transfers` | `recorder`（`sweep` の結果） | 移送時 |
+| `scenario_events` | `recorder`（`engine::scenario` の結果） | シナリオ損失の発生時 |
+| `cost_basis_events` | `recorder`（`portfolio` の結果） | 取得・処分の事象ごと |
+| `equity_snapshots` / `benchmark_snapshots` | `recorder` | 毎 tick |
+
+- `runs.code_version` にはビルド時の git コミットハッシュを入れる（`build.rs` で埋め込む）。
+- パラメータ総当たりでは、親の run を作り、各組み合わせを `parent_run_id` で紐づける。
+
+---
+
+### 10.1 スキーマのバージョンと移行
+
+- `schema.sql` v0 は、どの環境のデータベースにも適用していない（実装前に v1 へ置き換えた）。**v1 を最初に適用するバージョン**とし、v0 からの移行手順は用意しない。万一 v0 で作ったデータベースがあれば、削除して v1 で作り直す。
+- v1 以降の変更は、`schema_version` で現在のバージョンを確認し、`migrations/` 以下の移行 SQL（例: `0002_xxx.sql`）を順に適用する方式とする。`CREATE TABLE IF NOT EXISTS` は既存テーブルの定義を変えないため、列やキーの変更は必ず移行 SQL で行う。
+- 移行 SQL には、テーブルの再構築・既存行の値の補完・影響するビューの作り直しを含める。
+- 新規作成（`schema.sql`）も移行 SQL も、**全体を 1 つのトランザクションで適用し、`schema_version` への記録は最後に行う**。
+- **適用する側は、文が 1 つでも失敗したらその時点で実行を止め、`COMMIT` を実行せずにロールバックする**（`schema_version` も更新しない）。エラー後も後続の文を実行し続けると、末尾の `COMMIT` が不完全なスキーマを確定させ、v1 と記録されてしまうため。
+  - Rust の初期化処理は、文を 1 つずつ実行して最初のエラーで中断し、トランザクションをロールバックする（`rusqlite` の `execute_batch` は最初のエラーで中断するが、開いたトランザクションは明示的にロールバックする）。
+  - `sqlite3` コマンドで手動適用する場合は `-bail` を付ける。
+  - この条件を守れば、途中で失敗・中断しても中途半端な状態が残らず、バージョンの記録と実際の構造が食い違わない。
+- 初期化処理（`storage::Db`）は、起動時に `schema_version` を確認し、未作成なら `schema.sql` を、古ければ移行 SQL を適用する。記録されたバージョンより新しいコードが想定するテーブルが欠けていれば、起動を止めてエラーにする。
+
+### 10.2 実行と取引所の整合性
+
+- 1 つの実行は 1 つの取引所で動く（§4.1）。実行に属する記録（`orders`・`fills`・`cost_basis_events`・`yield_events`・`income_events`・`transfers`・`scenario_events`）は、`(run_id, exchange)` の外部キーで `runs(run_id, exchange)` を参照し、実行の取引所と異なる取引所の記録をデータベースが拒否する。
+- `fills` は `(order_id, run_id)` で `orders` を参照し、注文と約定が同じ実行に属することを強制する。
+- 別の取引所の手数料体系を当てる比較（`runs.fee_exchange`）では、手数料の参照先（`fills.fee_schedule_id`）だけが別の取引所になり、約定そのものは実行の取引所で記録する。
+- 年別の税務集計（`v_tax_yearly_moving_avg`）は、実行・取引所・銘柄・年で集計する。
+
+---
+
+## 11. 採用候補クレート
+
+| 用途 | クレート | 理由 |
+|---|---|---|
+| 10 進数 | `rust_decimal` | 金額の誤差防止 |
+| SQLite | `rusqlite`（`bundled`） | 同期 API で単純。SQLite を同梱しビルド環境に依存しない |
+| HTTP | `reqwest`（`blocking`、`rustls-tls`） | 同期で使える。OpenSSL に依存しない |
+| シリアライズ | `serde`、`serde_json`、`toml` | API 応答・設定・JSON 列・手入力ファイル |
+| CLI | `clap`（`derive`） | サブコマンドの定義 |
+| 日時 | `chrono` | JST 換算と日付の表示 |
+| エラー | `thiserror`（lib）、`anyhow`（main） | ライブラリは型付きエラー、CLI は簡潔に |
+| ログ | `tracing`、`tracing-subscriber` | 秘密情報を出さないよう、出力項目を明示的に選ぶ |
+
+**同期処理にする理由**: 判断は日足〜時間足で、1 回の tick で行う通信は数回。並行処理の利点が小さく、非同期ランタイムは依存とデバッグの負担を増やす。
+将来 WebSocket で板を常時購読する必要が出た場合に再検討する。
+
+依存クレートは最小限にとどめ、追加時は PR で理由を書く（サプライチェーン対策）。
+
+---
+
+## 12. 設定・CLI・テスト
+
+### 12.1 設定ファイル
+
+- `config.example.toml` をリポジトリに置き、実際の設定は `config.local.toml`（`.gitignore` 済み）に書く。
+- デモ段階の設定に秘密情報は含まれない。
+
+```toml
+db_path = "data/crypto-analyzer.db"
+
+[exec_model.bitbank]
+default_half_spread_rate = "0.0005"
+default_slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"     # 廃止発表後の売却に使う滑り率
+```
+
+### 12.2 手入力の条件ファイル
+
+手数料・送金手数料・上場状態の変化・利回りサービスの条件・銘柄リスト・市場イベントは、`catalog/` 以下の TOML に書いて `catalog import` で取り込む。
+公開情報だけを書くファイルなのでリポジトリで管理し、変更履歴を git に残す。
+
+```toml
+# catalog/bitbank.toml（例。値は公式情報で確認して記入する）
+[[fee_schedules]]
+effective_from = "2024-01-01T00:00:00+09:00"
+maker_rate = "..."
+taker_rate = "..."
+source_url = "https://..."
+
+[[instrument_events]]
+pair = "xxx_jpy"
+kind = "delist_announced"
+ts = "..."
+effective_at = "..."
+source_url = "https://..."
+```
+
+### 12.3 CLI（案）
+
+| コマンド | 内容 | Issue |
+|---|---|---|
+| `db init` | スキーマ適用 | #3 |
+| `catalog import <file>` | 手入力の条件ファイルを取り込み | #3 |
+| `fetch --exchange --pair --interval --from --to` | 公開 API からローソク足を取得・保存 | #3 |
+| `import-csv --exchange --pair --interval <file>` | CSV からローソク足を取り込み | #3 |
+| `backtest --strategy --params --watchlist --exchange [--fee-exchange] [--scenario]` | 1 回のバックテスト | #3 / #4 |
+| `sweep --grid <file> --train <期間> --test <期間>` | パラメータ総当たり（探索用・確認用を分けて実行） | #4 |
+| `report --run <id>` | 実行要約と比較基準との差、イベント期間の切り分けを表示 | #3 |
+| `export --run <id> --table <名前>` | CSV 出力 | #3 |
+| `paper` | デモ運用 | 後続 |
+
+### 12.4 本番移行時の安全装置（将来）
+
+デモ段階では実装しないが、構造上の置き場所を決めておく。
+
+- `OrderGuard`: `LiveExecutor` を包むデコレータ。1 回あたり・1 日あたりの発注額上限を **コード内の定数** で持ち、超える注文は拒否して通知する。設定ファイルでは緩められない。
+- API キーは環境変数または OS の資格情報ストアから読み、`config` 構造体には保持しない。`Debug` 出力にも出ない型で包む。
+- 出金権限を持つキーを前提とするコードは書かない（移送は通知 → 手動）。
+
+### 12.5 テスト
+
+- **ネットワークを使わない**。取引所の応答は記録済み JSON（`tests/fixtures/`）でパーサを検証する。実通信の確認は手動で行う。
+- 単体テスト: 移動平均法、手数料、数量の丸め、約定価格モデル、移送ポリシー、時点ごとの条件参照（適用期間の境界）。
+- 戦略テスト: 合成したローソク足で、乗り換え・待機・`blocked` の判定を確認する。
+- 結合テスト:
+  - 「BTC を保有し続ける」戦略の評価額が、比較基準 `hold:BTC` と一致する（実行ループ・約定・記録の整合性）。
+  - 手数料の改定日をまたぐ実行で、改定前後の約定に別の `fee_schedule_id` が使われる。
+  - 廃止発表後は対象銘柄から外れ、保有していれば売却される。
+- 未来データ遮断のテスト: 判断時刻より後の足・後の廃止発表・後の手数料改定・日程公表前の予定イベント・予定外のイベントが判断に影響しないことを確認する。
+- イベントルールのテスト: 予定イベントの前後で見送りになる、異常な値動きの検出がその時点までの足だけで判定される。
+- テスト用 DB はメモリ上（`:memory:`）で作る。
+
+---
+
+## 13. 市場イベントと異常な値動き
+
+米国の雇用統計・FOMC・大統領令などの前後は、相場が感情的に動きやすい。
+この期間を**成績から除外することはしない**。実際に運用すればその損益は発生し、
+予定外のイベントを後から除外すると判断時点より後の情報を使うことになるため。
+代わりに、次の 3 つの方法で扱う。
+
+| 方法 | 目的 | 使うデータ | 判断時点より後の情報 |
+|---|---|---|---|
+| A. 記録と切り分け | イベント期間を除いたときの戦略の実力を見る | 予定・予定外の両方 | 分析のみに使い、売買判断には使わない |
+| B. 予定イベントのルール | 乱れやすい期間の売買を避ける効果を検証する | 予定イベントのうち、日程が公表済みのもの | 使わない |
+| C. 異常な値動きの検出 | 予定外の急変時に判断を見送る効果を検証する | その時点までに確定した足のみ | 使わない |
+
+### 13.1 A. 記録と切り分け
+
+- イベントは `market_events` に手入力で登録する（§12.2）。分析で「イベント期間」とみなす範囲を `window_from`〜`window_to` に持つ。
+- `v_daily_pnl_events` で日ごとにイベント期間との重なりを付け、`v_event_pnl_split` で「イベント期間を含む日」と「含まない日」の損益を分けて集計する。
+- `report` では、通常の成績（除外しない）と切り分けを**並べて**表示する。切り分けた数字だけを成績として扱わない。
+- 予定外のイベントは発生後に登録するため、この分析にだけ使う。
+
+### 13.2 B. 予定イベントのルール
+
+設定（`runs.event_rule_json`）:
+
+```json
+{
+  "categories": ["us_nfp", "fomc", "us_cpi"],
+  "pre_hours": 12,
+  "post_hours": 12,
+  "mode": "no_trade"
+}
+```
+
+| `mode` | 動作 |
+|---|---|
+| `no_trade` | 判断時刻がイベントの前後 `pre_hours`〜`post_hours` に入っていれば、売買を見送る（`decisions.action = 'skipped_event'`。戦略の `decide` も `OrderPlanner` も呼ばない、§6） |
+| `exclude_from_signal` | 売買は行うが、イベント前後に重なる足を指標の計算から外す |
+
+- 使えるのは `schedule_type = 'scheduled'` かつ `known_at <= 判断時刻` のイベントだけ（`Catalog::scheduled_events_known_at`）。
+- 日足で判断する場合、`exclude_from_signal` は該当日の足をまるごと外すことになる。足の欠落が騰落率の計算に与える影響は戦略側で扱う（例: 欠けた日を飛ばして N 本を数える）。
+- 同じ戦略で「ルールあり」と「ルールなし」の run を並べて比較する。
+- 廃止に伴う強制売却（§7.2）は、このルールより優先する。
+
+### 13.3 C. 異常な値動きの検出
+
+設定（`runs.anomaly_rule_json`）:
+
+```json
+{
+  "lookback": 30,
+  "multiplier": 3.0,
+  "action": "skip_once"
+}
+```
+
+- 判断時刻の直前に確定した足の変化率の絶対値が、その前 `lookback` 本の変化率の絶対値の平均の `multiplier` 倍を超えたら「異常」とする。
+- 判定には判断時刻までに確定した足だけを使う。
+- `skip_once` では、その tick の売買を見送る（`decisions.action = 'skipped_anomaly'`）。戦略の `decide` も `OrderPlanner` も呼ばない（§6）。検出した値は `decisions.scores_json` に記録する。
+- 廃止に伴う強制売却（§7.2）は、このルールより優先する。
+- B と同様に、ルールの有無で run を並べて比較する。
+
+### 13.4 注意
+
+- B・C のルールは「相場の乱れを避けると成績が良くなるか」を検証するためのものであり、効果があるかどうかは結果を見て判断する。
+- パラメータ（`pre_hours`、`multiplier` など）も過剰適合の対象になる。探索用と確認用の期間を分けて評価する（#4）。
+
+---
+
+## 14. 実装の段階
+
+| 段階 | 範囲 | Issue |
+|---|---|---|
+| 1 | スキーマ v1 の適用、catalog の取り込み、bitbank のローソク足取得、バックテスト基盤、比較基準、要約・CSV 出力 | #3 |
+| 2 | モメンタム・ローテーション、パラメータ総当たり、探索用・確認用の分離 | #4 |
+| 3 | 板を使ったデモ執行 | 後続 |
+| 4 | 利回りサービス（ステーキング・貸出。条件の履歴、ロック期間・途中解約、報酬・貸借料と税務記録、利確分の移し先としての貸出） | 後続 |
+| 5 | 他の取引所の `CandleSource` と手数料データ | 後続 |
+| 6 | 市場イベントの切り分け（A）、予定イベントのルール（B）、異常な値動きの検出（C） | 後続 |
+| 7 | ストレスシナリオの拡充、本番移行の検討 | 後続 |
+
+段階 1 から、スキーマと trait は取引所・条件の履歴・廃止・利回りサービスを表せる形にしておく。実装していない機能は、該当する設定が与えられたらエラーにする（黙って無視しない）。
+
+---
+
+## 15. 未決事項（実装時に確認）
+
+| 項目 | 影響 | 確認先 |
+|---|---|---|
+| bitbank API の現行仕様（エンドポイント、レート制限、取得可能期間） | `market_data::bitbank` | 公式ドキュメント |
+| 廃止された銘柄の過去ローソク足を取得できるか | 生存者バイアス対策 | 公式ドキュメント／実際の応答 |
+| 日足の区切りが UTC か JST か | 判断時刻・日次集計 | 公式ドキュメント／実データ |
+| 手数料率と徴収通貨、BTC 送金手数料、過去の改定履歴 | `fee_schedules` / `withdrawal_fees` | 公式の手数料ページ・お知らせ |
+| 板取引の対象銘柄、最小注文数量、数量・価格の刻み | `instruments`、`OrderPlanner` | 公式ドキュメント |
+| 過去の取扱廃止の告知（日時・換金価格） | `instrument_events` | 公式のお知らせ |
+| bitbank の貸出・ステーキングにあたるサービスの有無と条件（対象銘柄、期間、料率、途中解約、破綻時の保全の扱い） | `yield_programs` | 公式サイト・利用規約 |
+| ステーキング報酬・貸借料、途中解約手数料、BTC で支払う送金手数料、資産毀損の税務上の扱い | `cost_basis_events` の記録方法 | 国税庁の資料・税理士 |
+| 欠損した足（取引停止など）の扱い | 騰落率の計算 | 実データを見て決める |
+| バックテストの半スプレッド・滑りの初期値 | 成績の信頼性 | デモ運用で記録した板から推定 |
+| 市場イベントの登録元と、カテゴリごとの既定のイベント期間 | `market_events` | 経済指標カレンダーなど。登録の手間との兼ね合いで決める |

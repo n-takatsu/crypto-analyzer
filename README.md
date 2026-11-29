@@ -11,6 +11,7 @@
 
 - `schema.sql` — SQLite のテーブル・ビュー定義
 - `docs/design.md` — 設計メモと決定事項
+- `docs/architecture.md` — アーキテクチャ設計書（モジュール構成・trait・実行ループ）
 - `src/` — 本体（実装中）
 
 ## 状態
