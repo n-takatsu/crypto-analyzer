@@ -122,7 +122,12 @@ fn schema_version(conn: &Connection) -> Result<Option<i64>> {
 /// `schema.sql` を適用する。最初のエラーで中断し、開いたトランザクションはロールバックする
 /// （docs/architecture.md §10.1）。
 fn apply_schema(conn: &Connection) -> Result<()> {
-    if let Err(e) = conn.execute_batch(SCHEMA_SQL) {
+    apply_sql(conn, SCHEMA_SQL)
+}
+
+/// SQL を適用する。最初のエラーで中断し、開いたトランザクションはロールバックする。
+fn apply_sql(conn: &Connection, sql: &str) -> Result<()> {
+    if let Err(e) = conn.execute_batch(sql) {
         if !conn.is_autocommit() {
             // 失敗した場合は COMMIT せず、途中までの変更を残さない。
             let _ = conn.execute_batch("ROLLBACK");
@@ -200,10 +205,9 @@ mod tests {
             "CREATE VIEW IF NOT EXISTS v_run_summary AS",
             "CREATE TABLE broken (;\nCREATE VIEW IF NOT EXISTS v_run_summary AS",
         );
-        assert!(conn.execute_batch(&broken).is_err());
-        if !conn.is_autocommit() {
-            conn.execute_batch("ROLLBACK").unwrap();
-        }
+        // 本番と同じ適用処理（失敗時のロールバックを含む）を通す
+        assert!(apply_sql(&conn, &broken).is_err());
+        assert!(conn.is_autocommit(), "トランザクションが残っていない");
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
             .unwrap();

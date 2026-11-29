@@ -212,9 +212,13 @@ fn validate_price_model(field: &str, p: &PriceModel) -> Result<()> {
 /// 既定値・ペアごとの設定・廃止発表後の滑り率を適用した後のモデルをそれぞれ検証する。
 pub fn validate_exec_model(m: &ExecModel) -> Result<()> {
     validate_price_model("exec_model", &m.default)?;
+    // ペア名を介さずに既定の廃止用モデルを組み立てる（同名のペア設定に隠されないように）
     validate_price_model(
         "exec_model（delist_slippage_rate 適用時）",
-        &m.for_delist("__default__"),
+        &PriceModel {
+            slippage_rate: m.delist_slippage_rate,
+            ..m.default
+        },
     )?;
     let mut pairs: Vec<&String> = m.per_pair.keys().collect();
     pairs.sort();
@@ -294,6 +298,26 @@ delist_slippage_rate = "0.02"
                 .contains("exec_model.pairs.eth_jpy.slippage_rate"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn default_delist_model_is_validated_even_if_a_pair_has_the_same_name() {
+        let text = BASE
+            .replace(
+                r#"half_spread_rate = "0.0005""#,
+                r#"half_spread_rate = "0.6""#,
+            )
+            .replace(r#"slippage_rate = "0.0005""#, r#"slippage_rate = "0.1""#)
+            .replace(
+                r#"delist_slippage_rate = "0.02""#,
+                r#"delist_slippage_rate = "0.5""#,
+            )
+            + "\n[exec_model.pairs.__default__]\nhalf_spread_rate = \"0.1\"\nslippage_rate = \"0.1\"\n";
+        let e = RunFile::parse(&text)
+            .unwrap()
+            .to_run_config(None)
+            .unwrap_err();
+        assert!(e.to_string().contains("delist_slippage_rate"), "{e}");
     }
 
     #[test]

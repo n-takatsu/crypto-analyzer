@@ -691,3 +691,50 @@ fn halted_benchmark_asset_is_bought_after_resume() {
     assert_eq!(value_at("2024-01-08"), dec("50000"));
     assert_ne!(value_at("2024-01-15"), dec("50000"));
 }
+
+#[test]
+fn failure_after_writes_in_a_tick_leaves_no_partial_records() {
+    let (db, catalog) = setup();
+    // 判断・注文を書いた後の残高記録で失敗させる（テスト用のトリガー）
+    let fail_at = Timestamp::parse("2024-01-20").unwrap().ms();
+    db.conn()
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_equity BEFORE INSERT ON equity_snapshots
+             WHEN NEW.ts >= {fail_at}
+             BEGIN SELECT RAISE(ABORT, 'test failure'); END;"
+        ))
+        .unwrap();
+    let mut s = HoldStrategy::new("BTC");
+    assert!(run_backtest(&db, &catalog, &mut s, &config()).is_err());
+    let status: String = db
+        .conn()
+        .query_row("SELECT status FROM runs", [], |x| x.get(0))
+        .unwrap();
+    assert_eq!(status, "failed");
+    for table in [
+        "decisions",
+        "orders",
+        "equity_snapshots",
+        "benchmark_snapshots",
+    ] {
+        let n: i64 = db
+            .conn()
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE ts >= ?1"),
+                [fail_at],
+                |x| x.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "{table}: 失敗した tick の記録は残らない");
+    }
+    // 失敗前の tick の記録は残っている
+    let before: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM decisions WHERE ts < ?1",
+            [fail_at],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert!(before > 0);
+}

@@ -610,6 +610,31 @@ fee_currency = "BTC"
             .query_row("SELECT COUNT(*) FROM fee_schedules", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 3, "拒否した取り込みは何も残さない");
+
+        // 有効な行の後に不正な行がある場合も、先行する行を含めて何も残さない
+        let err = import::import_str(
+            db.conn(),
+            r#"
+[[fee_schedules]]
+exchange = "ex"
+effective_from = "2025-06-01"
+maker_rate = "0"
+taker_rate = "0.0009"
+
+[[fee_schedules]]
+exchange = "ex"
+effective_from = "2025-07-01"
+maker_rate = "0"
+taker_rate = "0.001"
+fee_currency = "BTC"
+"#,
+        );
+        assert!(err.is_err());
+        let n: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM fee_schedules", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3, "先行する有効な行もロールバックされる");
     }
 
     #[test]

@@ -3,18 +3,22 @@
 use std::process::Command;
 
 fn main() {
-    // 未ステージの編集でも識別子（-dirty）を再計算するよう、追跡対象のソース・設定も監視する。
-    for path in [
-        ".git/HEAD",
-        ".git/index",
-        "src",
-        "tests",
-        "schema.sql",
-        "Cargo.toml",
-        "Cargo.lock",
-        "build.rs",
-    ] {
-        println!("cargo:rerun-if-changed={path}");
+    // `git status` の判定対象（追跡対象のファイル）と再実行の条件を一致させる。
+    // 追跡対象のどれかを編集すれば識別子（-dirty）が再計算される。
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/index");
+    println!("cargo:rerun-if-changed=build.rs");
+    if let Some(files) = Command::new("git")
+        .args(["ls-files", "-z"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+    {
+        for path in files.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            if let Ok(p) = std::str::from_utf8(path) {
+                println!("cargo:rerun-if-changed={p}");
+            }
+        }
     }
     let hash = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
