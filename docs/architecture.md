@@ -17,6 +17,7 @@
 | 未来データの遮断 | 戦略に渡すデータは、判断時点で確定済みのものだけに型と API で制限する |
 | 時点ごとの条件 | 手数料・送金手数料・ステーキング条件・銘柄の上場状態は **適用期間つきの履歴データ** とし、各時点で有効だったものを使う |
 | 生存者バイアスの防止 | 廃止された銘柄もデータから消さない。各時点で取引できた銘柄だけを戦略に見せる |
+| 異常な値動きを成績から消さない | 相場が乱れたイベント期間も成績に含める。イベントは記録して切り分け、事前に分かるものだけを売買ルールに使う（§13） |
 | 複数取引所を前提にした構造 | データと条件はすべて取引所の次元を持つ。実装は当面 bitbank のみ |
 | 正確な金額計算 | 価格・数量・金額は `rust_decimal::Decimal`。`f64` は表示と統計集計のみ |
 | すべてを記録 | 何もしなかった判断も含め、判断・注文・約定・損益・残高を SQLite に残す |
@@ -33,7 +34,7 @@ flowchart LR
         BB[bitbank 公開 API]
         EX[他取引所 公開 API<br/>（将来）]
         CSV[CSV ファイル]
-        MAN[手入力<br/>手数料・廃止告知・<br/>ステーキング条件]
+        MAN[手入力<br/>手数料・廃止告知・<br/>ステーキング条件・<br/>市場イベント]
     end
     subgraph crypto-analyzer
         MD[market_data<br/>取得・取り込み]
@@ -67,7 +68,7 @@ flowchart LR
     DB -.読み取り専用.-> UI
 ```
 
-手数料・廃止告知・ステーキング条件は API で取れないことが多いため、TOML などのファイルに書いて `catalog import` で取り込む（§12.2）。
+手数料・廃止告知・ステーキング条件・市場イベントは API で取れないことが多いため、TOML などのファイルに書いて `catalog import` で取り込む（§12.2）。
 取り込み元のファイルをリポジトリで管理すれば、条件の変更履歴も git に残る。
 
 ---
@@ -97,6 +98,7 @@ src/
 │   ├── listing.rs       銘柄の上場状態（instrument_events）
 │   ├── staking.rs       ステーキング条件の履歴
 │   ├── watchlist.rs     銘柄リスト
+│   ├── events.rs        市場イベント（予定・予定外）
 │   └── import.rs        手入力ファイルの取り込み
 ├── storage/
 │   ├── mod.rs           Db（接続、PRAGMA、マイグレーション）
@@ -120,7 +122,8 @@ src/
 │   ├── mod.rs           実行ループ（Runner）
 │   ├── clock.rs         Clock trait（過去データ用／実時間用）
 │   ├── benchmark.rs     比較基準（指定銘柄の保有、均等保有など）
-│   └── scenario.rs      ストレスシナリオ（廃止時の換金割引、取引所内資産の毀損）
+│   ├── scenario.rs      ストレスシナリオ（廃止時の換金割引、取引所内資産の毀損）
+│   └── guards.rs        予定イベント前後の見送り・異常な値動きの検出（§13）
 ├── recorder.rs          実行中の記録（storage への橋渡し）
 └── report/
     ├── mod.rs           実行要約
@@ -182,6 +185,8 @@ pub trait Catalog {
     fn listing_at(&self, inst: &Instrument, t: Timestamp) -> ListingStatus;
     fn staking_terms_at(&self, ex: &ExchangeId, asset: &Asset, t: Timestamp) -> Option<StakingTerms>;
     fn watchlist_at(&self, watchlist: WatchlistId, t: Timestamp) -> Vec<Asset>;
+    /// t 時点で日程が公表済み（known_at <= t）の予定イベントのうち、range と重なるもの
+    fn scheduled_events_known_at(&self, t: Timestamp, range: TimeRange) -> Vec<MarketEvent>;
 }
 
 pub enum ListingStatus {
@@ -195,6 +200,7 @@ pub enum ListingStatus {
 
 - 実行開始時に必要な期間分をメモリに読み込み、tick ごとに DB を引かない。
 - 有効な手数料が見つからない時刻があればエラーにする（黙って 0 として扱わない）。
+- 予定外のイベント（`unscheduled`）を返す口は `Catalog` に設けない。売買判断の経路から構造的に参照できないようにする（§13）。
 
 ---
 
@@ -340,8 +346,10 @@ sequenceDiagram
         R->>K: t 時点の上場状態・手数料・ステーキング条件・銘柄リスト
         R->>R: 廃止の強制換金・シナリオ損失・ステーキング報酬・解除完了を反映
         R->>R: 対象銘柄と t 以前に確定した足で MarketView を作る
+        R->>R: 予定イベント・異常な値動きのルールを評価（§13）
         R->>S: decide(view, holding, costs)
         S-->>R: Decision
+        R->>R: 見送り条件に当たれば Decision を hold に置き換え（skipped_*）
         R->>D: decisions に記録（hold・blocked も記録）
         R->>P: Decision → 注文・ステーキング操作の列
         loop 各注文
@@ -391,7 +399,7 @@ sequenceDiagram
 ### 7.3 生存者バイアス
 
 - 廃止された銘柄のローソク足と `instrument_events` は削除しない。
-- バックテストの期間に、その時点で上場していた銘柄が含まれていないと結果が実際より良く出る。データ取得時に、廃止銘柄の過去データも取れるかを確認する（§14）。
+- バックテストの期間に、その時点で上場していた銘柄が含まれていないと結果が実際より良く出る。データ取得時に、廃止銘柄の過去データも取れるかを確認する（§15）。
 
 ---
 
@@ -405,7 +413,7 @@ sequenceDiagram
   確定した足の終値でそのまま約定させると、判断に使った価格で必ず約定できることになり、成績が実際より良く出るため。
 - 条件の履歴（手数料・上場状態・ステーキング条件・銘柄リスト）も `t` 時点で有効なものだけを使う。
   廃止発表は、発表時刻より前の判断には反映しない。
-- 日次集計は JST の暦日で区切る。bitbank の日足の区切りが UTC か JST かは実装時に確認する（§14）。
+- 日次集計は JST の暦日で区切る。bitbank の日足の区切りが UTC か JST かは実装時に確認する（§15）。
 
 ### 8.2 バックテストの約定価格
 
@@ -424,7 +432,7 @@ sequenceDiagram
 
 - 成行注文は taker として扱う。
 - 料率は `Catalog::fee_at` で約定時刻に有効なものを引く（§4.2）。
-- 手数料は約定代金に対して計算する。徴収通貨は `fee_schedules.fee_currency` で持ち、当面は JPY を前提とする（bitbank の実際は要確認、§14）。
+- 手数料は約定代金に対して計算する。徴収通貨は `fee_schedules.fee_currency` で持ち、当面は JPY を前提とする（bitbank の実際は要確認、§15）。
 
 ---
 
@@ -459,7 +467,7 @@ pub struct Position {
 - `runs.staking_json` で利用の有無と対象を指定する。指定がなければ使わない。
 - ステーキング開始時、`staking_terms.lockup_days` の間は売れない。解除申請から `unbonding_days` 後に売却可能になる。この期間は `staking_events.available_at` に記録する。
 - 報酬は `payout_interval_days` ごとに、`annual_rate` から日割りで計算した数量を付与する。受取時の時価で `income_events` と `cost_basis_events`（`kind = 'staking_reward'`）に記録する。
-- 一般に、ステーキング報酬は受取時の時価で所得になるとされる。この扱いは公式の資料で確認する（§14）。
+- 一般に、ステーキング報酬は受取時の時価で所得になるとされる。この扱いは公式の資料で確認する（§15）。
 - 戦略が乗り換えを判断しても売れない期間は、`decisions.action = 'blocked'` として記録する。乗り換え戦略とステーキングの相性は、この記録から評価する。
 
 ### 9.4 利確分の BTC 移送（`sweep`）
@@ -482,7 +490,7 @@ pub struct Position {
 6. 送金手数料（`Catalog::withdrawal_fee_at`）を差し引き、`transfers` に `simulated`（本番当面は `notified`）で記録する。
 7. 移送分は `cold_btc` に加算し、以後は `total_jpy` にのみ含める。取引所内資産の毀損シナリオ（§9.6）の影響を受けない。
 
-送金手数料として支払った BTC の税務上の扱いは要確認（§14）。初版では数量の減少として記録し（`kind = 'transfer_fee'`）、平均単価は変えない。
+送金手数料として支払った BTC の税務上の扱いは要確認（§15）。初版では数量の減少として記録し（`kind = 'transfer_fee'`）、平均単価は変えない。
 
 ### 9.5 比較基準（ベンチマーク）
 
@@ -509,7 +517,7 @@ pub struct Position {
 
 - 発生させた損失は `scenario_events` と `cost_basis_events`（`kind = 'loss_writeoff'`）に記録する。
 - 全額を 1 銘柄に入れる戦略の集中度は、毎 tick `equity_snapshots.max_weight` に記録する。
-- 毀損の税務上の扱いは要確認（§14）。
+- 毀損の税務上の扱いは要確認（§15）。
 
 ---
 
@@ -520,9 +528,10 @@ pub struct Position {
 | `exchanges` / `assets` / `instruments` | `catalog::import` | 初期化時・設定変更時 |
 | `instrument_events` / `fee_schedules` / `withdrawal_fees` / `staking_terms` | `catalog::import` | 手入力ファイルの取り込み時 |
 | `watchlists` / `watchlist_members` | `catalog::import` | 手入力ファイルの取り込み時 |
+| `market_events` | `catalog::import` | 手入力ファイルの取り込み時 |
 | `candles` | `market_data` → `storage::candles` | 取得・取り込み時 |
 | `runs` / `benchmarks` | `recorder` | 実行開始時と終了時 |
-| `decisions` | `recorder` | 毎 tick（`hold`・`blocked` を含む） |
+| `decisions` | `recorder` | 毎 tick（`hold`・`blocked`・`skipped_*` を含む） |
 | `orders` / `fills` | `recorder` | 注文・約定ごと |
 | `book_snapshots` | `recorder`（`PaperExecutor` から） | デモの約定ごと |
 | `staking_events` / `income_events` | `recorder`（`portfolio::staking` の結果） | ステーキング操作・報酬ごと |
@@ -574,7 +583,7 @@ delist_slippage_rate = "0.02"     # 廃止発表後の売却に使う滑り率
 
 ### 12.2 手入力の条件ファイル
 
-手数料・送金手数料・上場状態の変化・ステーキング条件・銘柄リストは、`catalog/` 以下の TOML に書いて `catalog import` で取り込む。
+手数料・送金手数料・上場状態の変化・ステーキング条件・銘柄リスト・市場イベントは、`catalog/` 以下の TOML に書いて `catalog import` で取り込む。
 公開情報だけを書くファイルなのでリポジトリで管理し、変更履歴を git に残す。
 
 ```toml
@@ -603,7 +612,7 @@ source_url = "https://..."
 | `import-csv --exchange --pair --interval <file>` | CSV からローソク足を取り込み | #3 |
 | `backtest --strategy --params --watchlist --exchange [--fee-exchange] [--scenario]` | 1 回のバックテスト | #3 / #4 |
 | `sweep --grid <file> --train <期間> --test <期間>` | パラメータ総当たり（探索用・確認用を分けて実行） | #4 |
-| `report --run <id>` | 実行要約と比較基準との差を表示 | #3 |
+| `report --run <id>` | 実行要約と比較基準との差、イベント期間の切り分けを表示 | #3 |
 | `export --run <id> --table <名前>` | CSV 出力 | #3 |
 | `paper` | デモ運用 | 後続 |
 
@@ -624,12 +633,81 @@ source_url = "https://..."
   - 「BTC を保有し続ける」戦略の評価額が、比較基準 `hold:BTC` と一致する（実行ループ・約定・記録の整合性）。
   - 手数料の改定日をまたぐ実行で、改定前後の約定に別の `fee_schedule_id` が使われる。
   - 廃止発表後は対象銘柄から外れ、保有していれば売却される。
-- 未来データ遮断のテスト: 判断時刻より後の足・後の廃止発表・後の手数料改定が判断に影響しないことを確認する。
+- 未来データ遮断のテスト: 判断時刻より後の足・後の廃止発表・後の手数料改定・日程公表前の予定イベント・予定外のイベントが判断に影響しないことを確認する。
+- イベントルールのテスト: 予定イベントの前後で見送りになる、異常な値動きの検出がその時点までの足だけで判定される。
 - テスト用 DB はメモリ上（`:memory:`）で作る。
 
 ---
 
-## 13. 実装の段階
+## 13. 市場イベントと異常な値動き
+
+米国の雇用統計・FOMC・大統領令などの前後は、相場が感情的に動きやすい。
+この期間を**成績から除外することはしない**。実際に運用すればその損益は発生し、
+予定外のイベントを後から除外すると判断時点より後の情報を使うことになるため。
+代わりに、次の 3 つの方法で扱う。
+
+| 方法 | 目的 | 使うデータ | 判断時点より後の情報 |
+|---|---|---|---|
+| A. 記録と切り分け | イベント期間を除いたときの戦略の実力を見る | 予定・予定外の両方 | 分析のみに使い、売買判断には使わない |
+| B. 予定イベントのルール | 乱れやすい期間の売買を避ける効果を検証する | 予定イベントのうち、日程が公表済みのもの | 使わない |
+| C. 異常な値動きの検出 | 予定外の急変時に判断を見送る効果を検証する | その時点までに確定した足のみ | 使わない |
+
+### 13.1 A. 記録と切り分け
+
+- イベントは `market_events` に手入力で登録する（§12.2）。分析で「イベント期間」とみなす範囲を `window_from`〜`window_to` に持つ。
+- `v_daily_pnl_events` で日ごとにイベント期間との重なりを付け、`v_event_pnl_split` で「イベント期間を含む日」と「含まない日」の損益を分けて集計する。
+- `report` では、通常の成績（除外しない）と切り分けを**並べて**表示する。切り分けた数字だけを成績として扱わない。
+- 予定外のイベントは発生後に登録するため、この分析にだけ使う。
+
+### 13.2 B. 予定イベントのルール
+
+設定（`runs.event_rule_json`）:
+
+```json
+{
+  "categories": ["us_nfp", "fomc", "us_cpi"],
+  "pre_hours": 12,
+  "post_hours": 12,
+  "mode": "no_trade"
+}
+```
+
+| `mode` | 動作 |
+|---|---|
+| `no_trade` | 判断時刻がイベントの前後 `pre_hours`〜`post_hours` に入っていれば、売買を見送る（`decisions.action = 'skipped_event'`） |
+| `exclude_from_signal` | 売買は行うが、イベント前後に重なる足を指標の計算から外す |
+
+- 使えるのは `schedule_type = 'scheduled'` かつ `known_at <= 判断時刻` のイベントだけ（`Catalog::scheduled_events_known_at`）。
+- 日足で判断する場合、`exclude_from_signal` は該当日の足をまるごと外すことになる。足の欠落が騰落率の計算に与える影響は戦略側で扱う（例: 欠けた日を飛ばして N 本を数える）。
+- 同じ戦略で「ルールあり」と「ルールなし」の run を並べて比較する。
+- 廃止に伴う強制売却（§7.2）は、このルールより優先する。
+
+### 13.3 C. 異常な値動きの検出
+
+設定（`runs.anomaly_rule_json`）:
+
+```json
+{
+  "lookback": 30,
+  "multiplier": 3.0,
+  "action": "skip_once"
+}
+```
+
+- 判断時刻の直前に確定した足の変化率の絶対値が、その前 `lookback` 本の変化率の絶対値の平均の `multiplier` 倍を超えたら「異常」とする。
+- 判定には判断時刻までに確定した足だけを使う。
+- `skip_once` では、その tick の売買を見送る（`decisions.action = 'skipped_anomaly'`）。検出した値は `decisions.scores_json` に記録する。
+- 廃止に伴う強制売却（§7.2）は、このルールより優先する。
+- B と同様に、ルールの有無で run を並べて比較する。
+
+### 13.4 注意
+
+- B・C のルールは「相場の乱れを避けると成績が良くなるか」を検証するためのものであり、効果があるかどうかは結果を見て判断する。
+- パラメータ（`pre_hours`、`multiplier` など）も過剰適合の対象になる。探索用と確認用の期間を分けて評価する（#4）。
+
+---
+
+## 14. 実装の段階
 
 | 段階 | 範囲 | Issue |
 |---|---|---|
@@ -638,13 +716,14 @@ source_url = "https://..."
 | 3 | 板を使ったデモ執行 | 後続 |
 | 4 | ステーキング（条件の履歴、ロックアップ、報酬と税務記録） | 後続 |
 | 5 | 他の取引所の `CandleSource` と手数料データ | 後続 |
-| 6 | ストレスシナリオの拡充、本番移行の検討 | 後続 |
+| 6 | 市場イベントの切り分け（A）、予定イベントのルール（B）、異常な値動きの検出（C） | 後続 |
+| 7 | ストレスシナリオの拡充、本番移行の検討 | 後続 |
 
 段階 1 から、スキーマと trait は取引所・条件の履歴・廃止・ステーキングを表せる形にしておく。実装していない機能は、該当する設定が与えられたらエラーにする（黙って無視しない）。
 
 ---
 
-## 14. 未決事項（実装時に確認）
+## 15. 未決事項（実装時に確認）
 
 | 項目 | 影響 | 確認先 |
 |---|---|---|
@@ -658,3 +737,4 @@ source_url = "https://..."
 | ステーキング報酬、BTC で支払う送金手数料、資産毀損の税務上の扱い | `cost_basis_events` の記録方法 | 国税庁の資料・税理士 |
 | 欠損した足（取引停止など）の扱い | 騰落率の計算 | 実データを見て決める |
 | バックテストの半スプレッド・滑りの初期値 | 成績の信頼性 | デモ運用で記録した板から推定 |
+| 市場イベントの登録元と、カテゴリごとの既定のイベント期間 | `market_events` | 経済指標カレンダーなど。登録の手間との兼ね合いで決める |

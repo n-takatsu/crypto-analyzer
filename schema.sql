@@ -14,6 +14,7 @@
 --   * 銘柄の上場・廃止などの履歴（instrument_events）と、銘柄リスト（watchlists）
 --   * 比較基準を複数化（benchmarks / benchmark_snapshots）
 --   * ステーキング（staking_events / income_events）とストレスシナリオ（scenario_events）
+--   * 市場イベント（market_events）と、イベント期間の切り分け・売買見送りルール
 
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -131,6 +132,32 @@ CREATE TABLE IF NOT EXISTS staking_terms (
 CREATE INDEX IF NOT EXISTS idx_staking_terms ON staking_terms (exchange, asset, effective_from);
 
 ---------------------------------------------------------------------------
+-- 市場イベント
+---------------------------------------------------------------------------
+
+-- 経済指標の発表・政策・要人の発言など、相場が乱れやすいイベント。手入力を前提とする。
+--   * 予定されたイベント（scheduled）は、日程が公表された時刻 known_at 以降の判断でだけ使える。
+--   * 予定外のイベント（unscheduled）は発生後にしか分からないため、売買ルールには使わず、
+--     成績の切り分け（分析）にだけ使う。
+CREATE TABLE IF NOT EXISTS market_events (
+    market_event_id INTEGER PRIMARY KEY,
+    ts              INTEGER NOT NULL,           -- 発表・発生時刻
+    schedule_type   TEXT NOT NULL CHECK (schedule_type IN ('scheduled', 'unscheduled')),
+    category        TEXT NOT NULL,              -- 例: 'us_nfp'（米雇用統計）, 'fomc', 'us_cpi', 'executive_order', 'other'
+    title           TEXT NOT NULL,
+    region          TEXT,                       -- 例: 'US', 'JP'
+    known_at        INTEGER,                    -- 日程が公表された時刻（scheduled のみ。NULL なら売買ルールに使わない）
+    window_from     INTEGER NOT NULL,           -- 分析で「イベント期間」とみなす範囲 [window_from, window_to)
+    window_to       INTEGER NOT NULL,
+    source_url      TEXT,
+    note            TEXT,
+    CHECK (window_to > window_from),
+    CHECK (schedule_type = 'scheduled' OR known_at IS NULL)
+);
+CREATE INDEX IF NOT EXISTS idx_market_events_ts ON market_events (ts);
+CREATE INDEX IF NOT EXISTS idx_market_events_window ON market_events (window_from, window_to);
+
+---------------------------------------------------------------------------
 -- 銘柄リスト
 ---------------------------------------------------------------------------
 
@@ -205,6 +232,8 @@ CREATE TABLE IF NOT EXISTS runs (
     sweep_json          TEXT,                   -- 利確分の BTC 移送の設定。NULL なら移送しない
     staking_json        TEXT,                   -- ステーキングの利用設定。NULL なら使わない
     scenario_json       TEXT,                   -- ストレスシナリオ（廃止時の換金割引率など）。NULL なら通常
+    event_rule_json     TEXT,                   -- 予定イベント前後の売買見送り・指標除外ルール。NULL なら使わない
+    anomaly_rule_json   TEXT,                   -- 異常な値動きの検出ルール。NULL なら使わない
     initial_jpy         TEXT NOT NULL,          -- 元手
     code_version        TEXT,                   -- git のコミットハッシュ
     data_from           INTEGER,                -- 対象期間（UTC ms）
@@ -242,7 +271,9 @@ CREATE TABLE IF NOT EXISTS decisions (
                         'hold', 'enter', 'switch', 'to_cash',
                         'forced_exit',          -- 廃止発表などによる退出
                         'blocked',              -- 乗り換えたいがロックアップ中などで動けない
-                        'sweep', 'stake', 'unstake'
+                        'sweep', 'stake', 'unstake',
+                        'skipped_event',        -- 予定イベント前後のため見送り
+                        'skipped_anomaly'       -- 異常な値動きを検出したため見送り
                     )),
     target_asset    TEXT,
     reason          TEXT,
@@ -524,3 +555,31 @@ SELECT c.run_id, c.asset,
        SUM(CASE WHEN c.kind = 'staking_reward' THEN CAST(c.jpy_amount AS REAL) ELSE 0 END) AS staking_income_jpy
 FROM cost_basis_events c
 GROUP BY c.run_id, c.asset, jst_year;
+
+-- 日ごとにイベント期間と重なるかを付けた損益（JST 日付）。
+-- 予定・予定外のどちらも対象にする（分析用。売買判断には使わない）。
+CREATE VIEW IF NOT EXISTS v_daily_pnl_events AS
+SELECT d.run_id, d.jst_date, d.total_jpy, d.total_pnl_jpy,
+       (SELECT COUNT(*) FROM market_events m
+         WHERE m.window_from < (CAST(strftime('%s', d.jst_date) AS INTEGER) - 9 * 3600 + 86400) * 1000
+           AND m.window_to   > (CAST(strftime('%s', d.jst_date) AS INTEGER) - 9 * 3600) * 1000
+       ) AS event_count,
+       (SELECT group_concat(m.category, ',') FROM market_events m
+         WHERE m.window_from < (CAST(strftime('%s', d.jst_date) AS INTEGER) - 9 * 3600 + 86400) * 1000
+           AND m.window_to   > (CAST(strftime('%s', d.jst_date) AS INTEGER) - 9 * 3600) * 1000
+       ) AS event_categories
+FROM v_daily_pnl d;
+
+-- イベント期間を含む日と含まない日に分けた損益の合計。
+-- 成績そのもの（v_run_summary）は除外せず、この切り分けを並べて見る。
+CREATE VIEW IF NOT EXISTS v_event_pnl_split AS
+SELECT run_id,
+       CASE WHEN event_count > 0 THEN 'event_days' ELSE 'other_days' END AS bucket,
+       COUNT(*)                     AS days,
+       SUM(total_pnl_jpy)           AS pnl_jpy,
+       AVG(total_pnl_jpy)           AS avg_daily_pnl_jpy,
+       MIN(total_pnl_jpy)           AS worst_day_pnl_jpy,
+       MAX(total_pnl_jpy)           AS best_day_pnl_jpy
+FROM v_daily_pnl_events
+WHERE total_pnl_jpy IS NOT NULL
+GROUP BY run_id, bucket;
