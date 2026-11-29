@@ -278,15 +278,26 @@ impl<'a> Runner<'a> {
         let n = clock.len();
         let conn = self.conn;
         while let Some(t) = clock.next_tick() {
-            let tx = conn.unchecked_transaction()?;
-            if let Err(e) = self.tick(t) {
-                drop(tx); // ロールバック
-                recorder::finish_run(self.conn, self.run_id, "failed")?;
-                return Err(e);
+            // 開始・処理・コミットのどれが失敗しても同じ失敗処理に進む。
+            // トランザクションはこのブロックの中で解放（失敗時はロールバック）される。
+            let result = (|| -> Result<()> {
+                let tx = conn.unchecked_transaction()?;
+                self.tick(t)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if let Err(e) = result {
+                return Err(match recorder::finish_run(conn, self.run_id, "failed") {
+                    Ok(()) => e,
+                    Err(update) => Error::Invalid(format!(
+                        "実行 {} の tick {} が失敗しました（{e}）。さらに状態を failed に更新できませんでした（{update}）",
+                        self.run_id,
+                        t.to_jst_string()
+                    )),
+                });
             }
-            tx.commit()?;
         }
-        recorder::finish_run(self.conn, self.run_id, "finished")?;
+        recorder::finish_run(conn, self.run_id, "finished")?;
         Ok(RunResult {
             run_id: self.run_id,
             ticks: n,
@@ -346,16 +357,20 @@ impl<'a> Runner<'a> {
 
     /// 時刻 t に購入対象にできる銘柄（docs/architecture.md §7.1）。
     fn universe(&self, t: Timestamp) -> Result<Vec<Asset>> {
-        let need = self.strategy.warmup_bars().max(1);
         Ok(self
             .catalog
             .watchlist_at(&self.cfg.watchlist, t)?
             .into_iter()
-            .filter(|a| {
-                self.series.get(a).is_some_and(|s| s.visible(t) >= need)
-                    && self.listing(a, t) == ListingStatus::Active
-            })
+            .filter(|a| self.tradable(a, t))
             .collect())
+    }
+
+    /// 銘柄リスト以外の購入可否の条件（本体と比較基準で共通）: ローソク足があり、
+    /// 判断に必要な本数が確定済みで、上場状態が取引可能（廃止発表・停止・廃止でない）。
+    fn tradable(&self, asset: &str, t: Timestamp) -> bool {
+        let need = self.strategy.warmup_bars().max(1);
+        self.series.get(asset).is_some_and(|s| s.visible(t) >= need)
+            && self.listing(asset, t) == ListingStatus::Active
     }
 
     fn exec_ctx(&self, asset: &str, t: Timestamp, model: PriceModel) -> Result<ExecContext> {
@@ -684,7 +699,13 @@ impl<'a> Runner<'a> {
                 PlanStep::SellAll(a) => {
                     let model = self.cfg.exec_model.for_pair(self.pair(&a)?);
                     let qty = self.portfolio.qty(&a);
-                    self.execute(t, did, &a, Side::Sell, OrderSize::BaseQty(qty), model)?;
+                    let filled =
+                        self.execute(t, did, &a, Side::Sell, OrderSize::BaseQty(qty), model)?;
+                    if filled.is_none() {
+                        // 売却が約定しなければ、この tick の残りの手順（買い）は行わない。
+                        // 買いの金額は売却の約定結果が確定してから決める前提のため。
+                        break;
+                    }
                 }
                 PlanStep::BuyWithAllJpy(a) => {
                     let budget = self.portfolio.jpy;
@@ -711,12 +732,16 @@ impl<'a> Runner<'a> {
     }
 
     /// 利確分の BTC 移送（docs/architecture.md §9.4）。
+    ///
+    /// 移送数量と送金手数料の合計が超過分の BTC 換算を超えないようにする（元手を減らさない）。
+    /// JPY 待機中に移送のための BTC を買う場合は、買う前に移送できる数量を見積もり、
+    /// 最小移送数量に届かなければ買わない。
     fn sweep(&mut self, t: Timestamp) -> Result<()> {
         let Some(cfg) = self.cfg.sweep.clone() else {
             return Ok(());
         };
         let prices = self.prices(t);
-        let Some(btc_price) = prices.get(BTC).copied() else {
+        let Some(btc_price) = prices.get(BTC).copied().filter(|p| *p > Decimal::ZERO) else {
             return Ok(());
         };
         let hot = self.portfolio.hot_value(&prices);
@@ -730,9 +755,28 @@ impl<'a> Runner<'a> {
             return Ok(());
         }
         let (fee_qty, fee_id) = self.catalog.withdrawal_fee_at(&self.cfg.exchange, BTC, t)?;
+        let floor8 =
+            |d: Decimal| d.round_dp_with_strategy(8, rust_decimal::RoundingStrategy::ToZero);
+        // 超過分の上限（送金手数料込み）
+        let cap_by_excess = excess / btc_price - fee_qty;
+
         let did = if sellable.is_empty() {
-            // JPY 待機中なら、超過分で BTC を買ってから移送する。
+            // JPY 待機中: 超過分で BTC を買ってから移送する。買う前に移送できる数量を見積もる。
             let budget = excess.min(self.portfolio.jpy);
+            let model = self.cfg.exec_model.for_pair(self.pair(BTC)?);
+            let ctx = self.exec_ctx(BTC, t, model)?;
+            let Some(ref_price) = ctx.ref_price else {
+                return Ok(());
+            };
+            let est_price = ref_price * (Decimal::ONE + model.cost_rate());
+            let est_bought = crate::domain::money::floor_to_step(
+                budget / (est_price * (Decimal::ONE + ctx.fee.taker)),
+                ctx.qty_step,
+            );
+            let est_transfer = floor8((est_bought - fee_qty).min(cap_by_excess));
+            if est_transfer < cfg.min_transfer_btc || est_transfer <= Decimal::ZERO {
+                return Ok(());
+            }
             let did = self.decision(
                 t,
                 None,
@@ -742,7 +786,6 @@ impl<'a> Runner<'a> {
                 Some(BTC),
                 "利確分を BTC にして移送",
             )?;
-            let model = self.cfg.exec_model.for_pair(self.pair(BTC)?);
             if self
                 .execute(
                     t,
@@ -758,6 +801,10 @@ impl<'a> Runner<'a> {
             }
             did
         } else {
+            let est = floor8(cap_by_excess.min(self.portfolio.qty(BTC) - fee_qty));
+            if est < cfg.min_transfer_btc || est <= Decimal::ZERO {
+                return Ok(());
+            }
             self.decision(
                 t,
                 Some(BTC),
@@ -769,9 +816,7 @@ impl<'a> Runner<'a> {
             )?
         };
         let free = self.portfolio.qty(BTC);
-        let want = (excess / btc_price)
-            .min(free - fee_qty)
-            .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::ToZero);
+        let want = floor8(cap_by_excess.min(free - fee_qty));
         if want < cfg.min_transfer_btc || want <= Decimal::ZERO {
             return Ok(());
         }
@@ -854,8 +899,19 @@ impl<'a> Runner<'a> {
                 // 未購入の銘柄を買う（次の足がなければ次の tick に持ち越す）
                 let pending = std::mem::take(&mut b.pending);
                 for a in pending {
-                    if self.listing(&a, t) != ListingStatus::Active || !self.series.contains_key(&a)
-                    {
+                    if !self.series.contains_key(&a) {
+                        continue; // その取引所で扱っていない銘柄は対象外
+                    }
+                    match self.listing(&a, t) {
+                        // 廃止発表済み・廃止なら恒久的に除外
+                        ListingStatus::DelistAnnounced { .. } | ListingStatus::Delisted { .. } => {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    // 本体と同じ購入可否の判定。一時的に買えない（停止中・上場前・足が足りない）なら次の tick に持ち越す。
+                    if !self.tradable(&a, t) {
+                        b.pending.push(a);
                         continue;
                     }
                     let model = self.cfg.exec_model.for_pair(self.pair(&a)?);

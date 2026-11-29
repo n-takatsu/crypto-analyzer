@@ -129,6 +129,7 @@ impl RunFile {
             per_pair,
             delist_slippage_rate: parse_dec(&em.delist_slippage_rate)?,
         };
+        validate_exec_model(&exec_model)?;
         let sweep = self
             .sweep
             .as_ref()
@@ -182,5 +183,123 @@ impl RunFile {
             }
             other => Err(Error::Unsupported(format!("戦略 {other}"))),
         }
+    }
+}
+
+/// 約定コストの設定を検証する。コストは負にできず、売りの約定価格が 0 以下になる合計も認めない。
+fn validate_price_model(field: &str, p: &PriceModel) -> Result<()> {
+    if p.half_spread_rate < rust_decimal::Decimal::ZERO {
+        return Err(Error::Invalid(format!(
+            "{field}.half_spread_rate は 0 以上にしてください（{}）",
+            p.half_spread_rate
+        )));
+    }
+    if p.slippage_rate < rust_decimal::Decimal::ZERO {
+        return Err(Error::Invalid(format!(
+            "{field}.slippage_rate は 0 以上にしてください（{}）",
+            p.slippage_rate
+        )));
+    }
+    if p.cost_rate() >= rust_decimal::Decimal::ONE {
+        return Err(Error::Invalid(format!(
+            "{field} の half_spread_rate と slippage_rate の合計は 1 未満にしてください（合計 {}。売りの約定価格が 0 以下になります）",
+            p.cost_rate()
+        )));
+    }
+    Ok(())
+}
+
+/// 既定値・ペアごとの設定・廃止発表後の滑り率を適用した後のモデルをそれぞれ検証する。
+pub fn validate_exec_model(m: &ExecModel) -> Result<()> {
+    validate_price_model("exec_model", &m.default)?;
+    validate_price_model(
+        "exec_model（delist_slippage_rate 適用時）",
+        &m.for_delist("__default__"),
+    )?;
+    let mut pairs: Vec<&String> = m.per_pair.keys().collect();
+    pairs.sort();
+    for pair in pairs {
+        validate_price_model(&format!("exec_model.pairs.{pair}"), &m.for_pair(pair))?;
+        validate_price_model(
+            &format!("exec_model.pairs.{pair}（delist_slippage_rate 適用時）"),
+            &m.for_delist(pair),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"
+[run]
+exchange = "ex"
+interval = "1day"
+from = "2024-01-01"
+to = "2024-02-01"
+watchlist = "main"
+initial_jpy = "50000"
+
+[strategy]
+name = "hold"
+asset = "BTC"
+
+[fees]
+mode = "historical"
+
+[exec_model]
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"
+"#;
+
+    #[test]
+    fn valid_config() {
+        let f = RunFile::parse(BASE).unwrap();
+        assert!(f.to_run_config(None).is_ok());
+    }
+
+    #[test]
+    fn rejects_negative_or_too_large_costs() {
+        let neg = BASE.replace(
+            r#"half_spread_rate = "0.0005""#,
+            r#"half_spread_rate = "-0.01""#,
+        );
+        let e = RunFile::parse(&neg)
+            .unwrap()
+            .to_run_config(None)
+            .unwrap_err();
+        assert!(e.to_string().contains("exec_model.half_spread_rate"), "{e}");
+
+        let big = BASE.replace(
+            r#"delist_slippage_rate = "0.02""#,
+            r#"delist_slippage_rate = "1""#,
+        );
+        let e = RunFile::parse(&big)
+            .unwrap()
+            .to_run_config(None)
+            .unwrap_err();
+        assert!(e.to_string().contains("delist_slippage_rate"), "{e}");
+
+        let pair = format!(
+            "{BASE}\n[exec_model.pairs.eth_jpy]\nhalf_spread_rate = \"0.001\"\nslippage_rate = \"-0.5\"\n"
+        );
+        let e = RunFile::parse(&pair)
+            .unwrap()
+            .to_run_config(None)
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("exec_model.pairs.eth_jpy.slippage_rate"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn unsupported_sections_are_reported() {
+        let y = format!("{BASE}\n[yield]\nkind = \"lending\"\n");
+        let cfg = RunFile::parse(&y).unwrap().to_run_config(None).unwrap();
+        assert_eq!(cfg.unsupported.len(), 1);
     }
 }

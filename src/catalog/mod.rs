@@ -335,11 +335,14 @@ impl Catalog {
         if !seen_any && first_listed_later {
             return ListingStatus::NotListed;
         }
-        // 廃止予定日時を過ぎたら、廃止の事象が未登録でも廃止とみなす。
-        if let ListingStatus::DelistAnnounced {
-            delist_at: Some(at),
-        } = status
+        // 廃止予定日時を過ぎたら、廃止の事象が未登録でも廃止とみなす。取引停止中も同じ
+        // （再上場の `listed` は発表を取り消す。強制換金価格が登録済みの `Delisted` は変えない）。
+        if let Some(Some(at)) = announced
             && at <= t
+            && matches!(
+                status,
+                ListingStatus::DelistAnnounced { .. } | ListingStatus::Halted
+            )
         {
             return ListingStatus::Delisted {
                 conversion_price: None,
@@ -523,6 +526,90 @@ members = [
                 conversion_price: Some(dec("123.4"))
             }
         );
+    }
+
+    #[test]
+    fn delist_deadline_applies_while_halted() {
+        let db = Db::open_in_memory().unwrap();
+        import::import_str(db.conn(), CATALOG).unwrap();
+        import::import_str(
+            db.conn(),
+            r#"
+[[instrument_events]]
+exchange = "ex"
+pair = "btc_jpy"
+ts = "2024-05-01"
+kind = "delist_announced"
+effective_at = "2024-05-20"
+
+[[instrument_events]]
+exchange = "ex"
+pair = "btc_jpy"
+ts = "2024-05-10"
+kind = "trading_halted"
+"#,
+        )
+        .unwrap();
+        let c = Catalog::load(db.conn()).unwrap();
+        assert_eq!(
+            c.listing_at("ex", "btc_jpy", t("2024-05-15")),
+            ListingStatus::Halted
+        );
+        assert_eq!(
+            c.listing_at("ex", "btc_jpy", t("2024-05-21")),
+            ListingStatus::Delisted {
+                conversion_price: None
+            }
+        );
+    }
+
+    #[test]
+    fn reimport_updates_period_and_rejects_non_jpy_fee() {
+        let db = Db::open_in_memory().unwrap();
+        import::import_str(db.conn(), CATALOG).unwrap();
+        // ペア個別の手数料を終了させる（effective_to を追記して再取り込み）
+        let s = import::import_str(
+            db.conn(),
+            r#"
+[[fee_schedules]]
+exchange = "ex"
+pair = "alt_jpy"
+effective_from = "2024-01-15"
+effective_to = "2024-03-01"
+maker_rate = "0"
+taker_rate = "0.002"
+"#,
+        )
+        .unwrap();
+        assert_eq!((s.inserted, s.updated), (0, 1));
+        let c = Catalog::load(db.conn()).unwrap();
+        assert_eq!(
+            c.fee_at("ex", "alt_jpy", t("2024-02-15")).unwrap().taker,
+            dec("0.002")
+        );
+        // 終了後は取引所共通の手数料に戻る
+        assert_eq!(
+            c.fee_at("ex", "alt_jpy", t("2024-03-15")).unwrap().taker,
+            dec("0.001")
+        );
+
+        let err = import::import_str(
+            db.conn(),
+            r#"
+[[fee_schedules]]
+exchange = "ex"
+effective_from = "2025-01-01"
+maker_rate = "0"
+taker_rate = "0.001"
+fee_currency = "BTC"
+"#,
+        );
+        assert!(err.is_err());
+        let n: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM fee_schedules", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3, "拒否した取り込みは何も残さない");
     }
 
     #[test]

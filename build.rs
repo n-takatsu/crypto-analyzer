@@ -3,8 +3,19 @@
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/index");
+    // 未ステージの編集でも識別子（-dirty）を再計算するよう、追跡対象のソース・設定も監視する。
+    for path in [
+        ".git/HEAD",
+        ".git/index",
+        "src",
+        "tests",
+        "schema.sql",
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
     let hash = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
         .output()

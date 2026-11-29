@@ -143,9 +143,10 @@ impl Interval {
         }
     }
 
-    /// 日足以上は年単位、それ未満は日単位で取引所から取得する。
-    pub fn is_daily_or_longer(self) -> bool {
-        self.duration_ms() >= DAY_MS
+    /// 1 時間足以下か（bitbank 公開 API では日単位 `YYYYMMDD` で取得する間隔）。
+    /// 4 時間足以上は年単位 `YYYY` で取得する。
+    pub fn is_hourly_or_shorter(self) -> bool {
+        self.duration_ms() <= HOUR_MS
     }
 }
 

@@ -123,8 +123,8 @@ fn main() -> Result<()> {
                 .with_context(|| format!("{} を読めません", file.display()))?;
             let s = import::import_str(db.conn(), &text)?;
             println!(
-                "取り込みました: 追加・更新 {} 件、既存のため省略 {} 件",
-                s.inserted, s.skipped
+                "取り込みました: 条件の履歴 追加 {} 件・更新 {} 件、取引所・銘柄などの登録 {} 件",
+                s.inserted, s.updated, s.masters
             );
         }
         Command::Fetch {

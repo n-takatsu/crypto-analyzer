@@ -74,6 +74,18 @@ fee_qty = "0.0006"
 [[instrument_events]]
 exchange = "ex"
 pair = "alt_jpy"
+ts = "2023-12-01"
+kind = "trading_halted"
+
+[[instrument_events]]
+exchange = "ex"
+pair = "alt_jpy"
+ts = "2024-01-10"
+kind = "trading_resumed"
+
+[[instrument_events]]
+exchange = "ex"
+pair = "alt_jpy"
 ts = "2024-01-20"
 kind = "delist_announced"
 effective_at = "2024-02-10"
@@ -110,6 +122,11 @@ fn candles(start: &str, growth: &str) -> Vec<Candle> {
 }
 
 fn setup() -> (Db, Catalog) {
+    setup_without(None)
+}
+
+/// `skip` に指定したペアの、指定時刻に始まる足を除いて用意する（データの欠落を再現する）。
+fn setup_without(skip: Option<(&str, Timestamp)>) -> (Db, Catalog) {
     let db = Db::open_in_memory().unwrap();
     import::import_str(db.conn(), CATALOG).unwrap();
     let now = Timestamp(0);
@@ -118,16 +135,13 @@ fn setup() -> (Db, Catalog) {
         ("eth_jpy", "400000", "-0.005"),
         ("alt_jpy", "100", "0.002"),
     ] {
-        upsert_candles(
-            db.conn(),
-            "ex",
-            pair,
-            Interval::Day1,
-            &candles(start, g),
-            "test",
-            now,
-        )
-        .unwrap();
+        let mut cs = candles(start, g);
+        if let Some((p, t)) = skip
+            && p == pair
+        {
+            cs.retain(|c| c.open_time != t);
+        }
+        upsert_candles(db.conn(), "ex", pair, Interval::Day1, &cs, "test", now).unwrap();
     }
     let catalog = Catalog::load(db.conn()).unwrap();
     (db, catalog)
@@ -311,11 +325,15 @@ fn no_lookahead_and_fee_change_is_applied() {
         .unwrap();
     assert!(switches > 20);
     // 実行の取引所と異なる記録はない（DB の制約でも保証）
-    let realized = query_dec(
-        &db,
-        "SELECT CAST(SUM(CAST(realized_pnl_jpy AS REAL)) AS TEXT) FROM cost_basis_events WHERE run_id = ?1",
-        r.run_id,
-    );
+    // 損益は 10 進文字列を Decimal で合計する（REAL で合算しない）
+    let realized: Decimal = db
+        .conn()
+        .prepare("SELECT realized_pnl_jpy FROM cost_basis_events WHERE run_id = ?1")
+        .unwrap()
+        .query_map([r.run_id], |x| x.get::<_, String>(0))
+        .unwrap()
+        .map(|x| parse_dec(&x.unwrap()).unwrap())
+        .sum();
     assert!(
         realized < Decimal::ZERO,
         "毎日の乗り換えでは手数料と滑りで損失になるはず: {realized}"
@@ -513,4 +531,163 @@ fn missing_fee_schedule_fails_run_without_partial_tick() {
         .query_row("SELECT COUNT(*) FROM decisions", [], |x| x.get(0))
         .unwrap();
     assert_eq!(decisions, 0, "失敗した tick の記録は残らない");
+}
+
+/// 指定時刻までは ETH、以後は BTC を目標にする戦略。
+struct SwitchAt(Timestamp);
+
+impl Strategy for SwitchAt {
+    fn name(&self) -> &str {
+        "switch_at"
+    }
+    fn params(&self) -> serde_json::Value {
+        json!({})
+    }
+    fn decide(&mut self, m: &MarketView, _h: &HoldingView, _c: &CostView) -> Decision {
+        let asset = if m.now() < self.0 { "ETH" } else { "BTC" };
+        Decision {
+            target: Target::Hold {
+                asset: asset.into(),
+                use_yield: false,
+            },
+            scores: json!({}),
+            reason: "テスト".into(),
+        }
+    }
+}
+
+#[test]
+fn rejected_sell_skips_following_buy() {
+    let switch = Timestamp::parse("2024-01-31T00:00:00Z").unwrap();
+    // 乗り換えの tick に ETH の次の足がない → ETH の売りは約定しない
+    let (db, catalog) = setup_without(Some(("eth_jpy", switch)));
+    let mut s = SwitchAt(switch);
+    let r = run_backtest(&db, &catalog, &mut s, &config()).unwrap();
+
+    let rejected_sells: Vec<i64> = db
+        .conn()
+        .prepare(
+            "SELECT decision_id FROM orders WHERE run_id = ?1 AND side = 'sell' AND status = 'rejected'",
+        )
+        .unwrap()
+        .query_map([r.run_id], |x| x.get(0))
+        .unwrap()
+        .map(|x| x.unwrap())
+        .collect();
+    assert!(
+        !rejected_sells.is_empty(),
+        "売りが拒否される tick があるはず"
+    );
+    for did in rejected_sells {
+        let buys: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM orders WHERE decision_id = ?1 AND side = 'buy'",
+                [did],
+                |x| x.get(0),
+            )
+            .unwrap();
+        assert_eq!(buys, 0, "売りが約定しなかった判断で買いを出してはいけない");
+    }
+    // 次の tick で乗り換えが完了している
+    let last: String = db
+        .conn()
+        .query_row(
+            "SELECT holdings_json FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts DESC LIMIT 1",
+            [r.run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert!(last.contains("BTC") && !last.contains("ETH"), "{last}");
+}
+
+#[test]
+fn sweep_never_reduces_base_capital_and_skips_untransferable_buys() {
+    // 移送した tick でも、取引所内の評価額は元手を下回らない（送金手数料も超過分から払う）
+    let (db, catalog) = setup();
+    let mut s = HoldStrategy::new("BTC");
+    let mut cfg = config();
+    cfg.sweep = Some(SweepConfig {
+        base_capital_jpy: dec("50000"),
+        threshold_jpy: dec("8000"),
+        min_transfer_btc: dec("0.0001"),
+        destination: "external_wallet".into(),
+        destination_label: "cold-1".into(),
+    });
+    let r = run_backtest(&db, &catalog, &mut s, &cfg).unwrap();
+    let hots: Vec<String> = db
+        .conn()
+        .prepare(
+            "SELECT e.hot_jpy FROM equity_snapshots e JOIN transfers t ON t.run_id = e.run_id AND t.ts = e.ts
+             WHERE e.run_id = ?1",
+        )
+        .unwrap()
+        .query_map([r.run_id], |x| x.get(0))
+        .unwrap()
+        .map(|x| x.unwrap())
+        .collect();
+    assert!(!hots.is_empty());
+    for h in hots {
+        assert!(parse_dec(&h).unwrap() >= dec("50000"), "{h}");
+    }
+
+    // JPY 待機中で、移送できる数量が最小移送数量に届かないなら BTC を買わない
+    let mut cash = HoldStrategy::new("NONE");
+    let mut cfg = config();
+    cfg.sweep = Some(SweepConfig {
+        base_capital_jpy: dec("40000"),
+        threshold_jpy: dec("5000"),
+        min_transfer_btc: dec("0.01"),
+        destination: "external_wallet".into(),
+        destination_label: "cold-1".into(),
+    });
+    let r = run_backtest(&db, &catalog, &mut cash, &cfg).unwrap();
+    let fills: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM fills WHERE run_id = ?1",
+            [r.run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert_eq!(fills, 0);
+
+    // 届くなら買って移送する
+    let mut cfg2 = cfg.clone();
+    cfg2.sweep.as_mut().unwrap().min_transfer_btc = dec("0.0001");
+    let r = run_backtest(&db, &catalog, &mut cash, &cfg2).unwrap();
+    let transfers: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM transfers WHERE run_id = ?1",
+            [r.run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert_eq!(transfers, 1);
+}
+
+#[test]
+fn halted_benchmark_asset_is_bought_after_resume() {
+    let (db, catalog) = setup();
+    let mut s = HoldStrategy::new("BTC");
+    let mut cfg = config();
+    cfg.benchmarks = vec!["hold:ALT".into()];
+    let r = run_backtest(&db, &catalog, &mut s, &cfg).unwrap();
+    let value_at = |day: &str| -> Decimal {
+        let t = Timestamp::parse(day).unwrap().ms();
+        let v: String = db
+            .conn()
+            .query_row(
+                "SELECT value_jpy FROM benchmark_snapshots WHERE run_id = ?1 AND benchmark = 'hold:ALT'
+                 AND ts <= ?2 ORDER BY ts DESC LIMIT 1",
+                [r.run_id, t],
+                |x| x.get(0),
+            )
+            .unwrap();
+        parse_dec(&v).unwrap()
+    };
+    // 取引停止中（〜1/10）は現金のまま、再開後に購入されて評価額が動く
+    assert_eq!(value_at("2024-01-08"), dec("50000"));
+    assert_ne!(value_at("2024-01-15"), dec("50000"));
 }

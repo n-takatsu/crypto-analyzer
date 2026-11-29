@@ -33,7 +33,15 @@ pub const DEFAULT_QTY_DP: u32 = 8;
 /// 割り算の結果を丸めずに使うと、約定代金と手数料の合計が予算をわずかに超えることがあるため。
 pub fn floor_to_step(value: Decimal, step: Option<Decimal>) -> Decimal {
     match step {
-        Some(s) if s > Decimal::ZERO => (value / s).floor() * s,
+        Some(s) if s > Decimal::ZERO => {
+            // 割り算の結果は 28 桁で丸められ、境界の直下で整数に丸め上がることがある。
+            // 結果が value を超えたら 1 刻み戻し、「value 以下の最大の step の倍数」を保証する。
+            let mut r = (value / s).floor() * s;
+            while r > value {
+                r -= s;
+            }
+            r
+        }
         _ => value.round_dp_with_strategy(DEFAULT_QTY_DP, rust_decimal::RoundingStrategy::ToZero),
     }
 }
@@ -56,5 +64,12 @@ mod tests {
             dec("0.1234")
         );
         assert_eq!(floor_to_step(dec("0.123456789"), None), dec("0.12345678"));
+        // 回帰テスト: 刻みの倍数の直下（28 桁）で、結果が入力を超えない
+        let v = dec("2.9999999999999999999999999999");
+        let r = floor_to_step(v, Some(dec("3")));
+        assert!(r <= v, "{r} > {v}");
+        assert_eq!(r, dec("0"));
+        assert_eq!(floor_to_step(dec("3"), Some(dec("3"))), dec("3"));
+        assert_eq!(floor_to_step(dec("2.9"), Some(dec("3"))), dec("0"));
     }
 }

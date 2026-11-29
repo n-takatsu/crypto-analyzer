@@ -133,8 +133,12 @@ pub struct MarketEventEntry {
 /// 取り込み件数。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ImportSummary {
+    /// 新しく追加した行。
     pub inserted: usize,
-    pub skipped: usize,
+    /// 同じ識別キーの既存行を更新した行（内容が同じでも数える）。
+    pub updated: usize,
+    /// 取引所・銘柄・ペア・銘柄リストの登録件数（追加・更新の合計）。
+    pub masters: usize,
 }
 
 fn ts(s: &str) -> Result<i64> {
@@ -162,13 +166,20 @@ pub fn import_str(conn: &Connection, text: &str) -> Result<ImportSummary> {
 pub fn import(conn: &Connection, f: &CatalogFile) -> Result<ImportSummary> {
     let tx = conn.unchecked_transaction()?;
     let mut s = ImportSummary::default();
-    let mut count = |n: usize| {
-        if n > 0 {
-            s.inserted += 1;
+    // 識別キーが同じ行があれば更新し、なければ追加する（再取り込みで重複させない）。
+    let mut upsert = |update: &dyn Fn() -> rusqlite::Result<usize>,
+                      insert: &dyn Fn() -> rusqlite::Result<usize>|
+     -> Result<()> {
+        if update()? > 0 {
+            s.updated += 1;
         } else {
-            s.skipped += 1;
+            insert()?;
+            s.inserted += 1;
         }
+        Ok(())
     };
+    // 取引所・銘柄・ペア・銘柄リストの登録（追加または更新）件数
+    let mut masters = 0usize;
 
     for e in &f.exchanges {
         let n = tx.execute(
@@ -176,7 +187,7 @@ pub fn import(conn: &Connection, f: &CatalogFile) -> Result<ImportSummary> {
              ON CONFLICT (exchange) DO UPDATE SET name = excluded.name, note = excluded.note",
             params![e.exchange, e.name, e.note],
         )?;
-        count(n);
+        masters += n;
     }
     for a in &f.assets {
         let n = tx.execute(
@@ -184,7 +195,7 @@ pub fn import(conn: &Connection, f: &CatalogFile) -> Result<ImportSummary> {
              ON CONFLICT (asset) DO UPDATE SET name = excluded.name, note = excluded.note",
             params![a.asset.to_uppercase(), a.name, a.note],
         )?;
-        count(n);
+        masters += n;
     }
     for i in &f.instruments {
         let n = tx.execute(
@@ -203,65 +214,93 @@ pub fn import(conn: &Connection, f: &CatalogFile) -> Result<ImportSummary> {
                 i.note
             ],
         )?;
-        count(n);
+        masters += n;
     }
     for fe in &f.fee_schedules {
         let from = ts(&fe.effective_from)?;
-        let n = tx.execute(
-            "INSERT INTO fee_schedules (exchange, pair, effective_from, effective_to, maker_rate, taker_rate, fee_currency, source_url, note)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
-             WHERE NOT EXISTS (SELECT 1 FROM fee_schedules
-                               WHERE exchange = ?1 AND pair IS ?2 AND effective_from = ?3)",
-            params![
-                fe.exchange,
-                fe.pair,
-                from,
-                opt_ts(&fe.effective_to)?,
-                dec_text(&fe.maker_rate)?,
-                dec_text(&fe.taker_rate)?,
-                fe.fee_currency.clone().unwrap_or_else(|| "JPY".into()),
-                fe.source_url,
-                fe.note
-            ],
+        let to = opt_ts(&fe.effective_to)?;
+        let maker = dec_text(&fe.maker_rate)?;
+        let taker = dec_text(&fe.taker_rate)?;
+        let currency = fe.fee_currency.clone().unwrap_or_else(|| "JPY".into());
+        // 当面は JPY 建ての手数料のみ扱う（docs/architecture.md §8.3）。通貨情報を失ったまま
+        // JPY として計算しないよう、取り込み時に拒否する。
+        if currency != "JPY" {
+            return Err(Error::Invalid(format!(
+                "fee_schedules.fee_currency は現在 \"JPY\" のみ対応です（{} {:?} {}: {currency:?}）",
+                fe.exchange, fe.pair, fe.effective_from
+            )));
+        }
+        upsert(
+            &|| {
+                tx.execute(
+                    "UPDATE fee_schedules SET effective_to = ?4, maker_rate = ?5, taker_rate = ?6,
+                       fee_currency = ?7, source_url = ?8, note = ?9
+                     WHERE exchange = ?1 AND pair IS ?2 AND effective_from = ?3",
+                    params![
+                        fe.exchange,
+                        fe.pair,
+                        from,
+                        to,
+                        maker,
+                        taker,
+                        currency,
+                        fe.source_url,
+                        fe.note
+                    ],
+                )
+            },
+            &|| {
+                tx.execute(
+                    "INSERT INTO fee_schedules (exchange, pair, effective_from, effective_to, maker_rate, taker_rate,
+                                                fee_currency, source_url, note)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![fe.exchange, fe.pair, from, to, maker, taker, currency, fe.source_url, fe.note],
+                )
+            },
         )?;
-        count(n);
     }
     for w in &f.withdrawal_fees {
-        let n = tx.execute(
-            "INSERT INTO withdrawal_fees (exchange, asset, effective_from, effective_to, fee_qty, source_url, note)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
-             WHERE NOT EXISTS (SELECT 1 FROM withdrawal_fees
-                               WHERE exchange = ?1 AND asset = ?2 AND effective_from = ?3)",
-            params![
-                w.exchange,
-                w.asset.to_uppercase(),
-                ts(&w.effective_from)?,
-                opt_ts(&w.effective_to)?,
-                dec_text(&w.fee_qty)?,
-                w.source_url,
-                w.note
-            ],
+        let asset = w.asset.to_uppercase();
+        let from = ts(&w.effective_from)?;
+        let to = opt_ts(&w.effective_to)?;
+        let fee = dec_text(&w.fee_qty)?;
+        upsert(
+            &|| {
+                tx.execute(
+                    "UPDATE withdrawal_fees SET effective_to = ?4, fee_qty = ?5, source_url = ?6, note = ?7
+                     WHERE exchange = ?1 AND asset = ?2 AND effective_from = ?3",
+                    params![w.exchange, asset, from, to, fee, w.source_url, w.note],
+                )
+            },
+            &|| {
+                tx.execute(
+                    "INSERT INTO withdrawal_fees (exchange, asset, effective_from, effective_to, fee_qty, source_url, note)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![w.exchange, asset, from, to, fee, w.source_url, w.note],
+                )
+            },
         )?;
-        count(n);
     }
     for ev in &f.instrument_events {
-        let n = tx.execute(
-            "INSERT INTO instrument_events (exchange, pair, ts, kind, effective_at, price, source_url, note)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
-             WHERE NOT EXISTS (SELECT 1 FROM instrument_events
-                               WHERE exchange = ?1 AND pair = ?2 AND ts = ?3 AND kind = ?4)",
-            params![
-                ev.exchange,
-                ev.pair,
-                ts(&ev.ts)?,
-                ev.kind,
-                opt_ts(&ev.effective_at)?,
-                opt_dec_text(&ev.price)?,
-                ev.source_url,
-                ev.note
-            ],
+        let t = ts(&ev.ts)?;
+        let eff = opt_ts(&ev.effective_at)?;
+        let price = opt_dec_text(&ev.price)?;
+        upsert(
+            &|| {
+                tx.execute(
+                    "UPDATE instrument_events SET effective_at = ?5, price = ?6, source_url = ?7, note = ?8
+                     WHERE exchange = ?1 AND pair = ?2 AND ts = ?3 AND kind = ?4",
+                    params![ev.exchange, ev.pair, t, ev.kind, eff, price, ev.source_url, ev.note],
+                )
+            },
+            &|| {
+                tx.execute(
+                    "INSERT INTO instrument_events (exchange, pair, ts, kind, effective_at, price, source_url, note)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![ev.exchange, ev.pair, t, ev.kind, eff, price, ev.source_url, ev.note],
+                )
+            },
         )?;
-        count(n);
     }
     for wl in &f.watchlists {
         let now = chrono::Utc::now().timestamp_millis();
@@ -275,7 +314,7 @@ pub fn import(conn: &Connection, f: &CatalogFile) -> Result<ImportSummary> {
             [&wl.name],
             |r| r.get(0),
         )?;
-        count(1);
+        masters += 1;
         for m in &wl.members {
             let n = tx.execute(
                 "INSERT INTO watchlist_members (watchlist_id, asset, added_at, removed_at, reason)
@@ -290,31 +329,34 @@ pub fn import(conn: &Connection, f: &CatalogFile) -> Result<ImportSummary> {
                     m.reason
                 ],
             )?;
-            count(n);
+            masters += n;
         }
     }
     for me in &f.market_events {
         let t = ts(&me.ts)?;
-        let n = tx.execute(
-            "INSERT INTO market_events (ts, schedule_type, category, title, region, known_at, window_from, window_to, source_url, note)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-             WHERE NOT EXISTS (SELECT 1 FROM market_events WHERE ts = ?1 AND category = ?3 AND title = ?4)",
-            params![
-                t,
-                me.schedule_type,
-                me.category,
-                me.title,
-                me.region,
-                opt_ts(&me.known_at)?,
-                ts(&me.window_from)?,
-                ts(&me.window_to)?,
-                me.source_url,
-                me.note
-            ],
+        let known = opt_ts(&me.known_at)?;
+        let (wf, wt) = (ts(&me.window_from)?, ts(&me.window_to)?);
+        upsert(
+            &|| {
+                tx.execute(
+                    "UPDATE market_events SET schedule_type = ?2, region = ?5, known_at = ?6, window_from = ?7,
+                       window_to = ?8, source_url = ?9, note = ?10
+                     WHERE ts = ?1 AND category = ?3 AND title = ?4",
+                    params![t, me.schedule_type, me.category, me.title, me.region, known, wf, wt, me.source_url, me.note],
+                )
+            },
+            &|| {
+                tx.execute(
+                    "INSERT INTO market_events (ts, schedule_type, category, title, region, known_at, window_from,
+                                                window_to, source_url, note)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![t, me.schedule_type, me.category, me.title, me.region, known, wf, wt, me.source_url, me.note],
+                )
+            },
         )?;
-        count(n);
     }
     tx.commit()?;
+    s.masters = masters;
     Ok(s)
 }
 

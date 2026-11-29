@@ -1,14 +1,14 @@
 //! bitbank 公開 API（API キー不要）からのローソク足取得。
 //!
 //! 想定している仕様（実装時点で公式ドキュメントでの確認が必要。docs/architecture.md §15）:
-//! - `GET {base}/{pair}/candlestick/{type}/{YYYY}`（日足）または `/{YYYYMMDD}`（日足未満）
+//! - `GET {base}/{pair}/candlestick/{type}/{YYYY}`（4 時間足以上）または `/{YYYYMMDD}`（1 時間足以下）
 //! - 応答 `{"success":1,"data":{"candlestick":[{"type":"1day","ohlcv":[["始値","高値","安値","終値","出来高",開始時刻ms],...]}]}}`
-//! - 日付の区切りが UTC か JST かは未確認のため、前後 1 日分を余分に取得して期間で絞り込む。
+//! - 取得単位（年・日）の区切りは UTC。期間と重なる単位だけを要求し、未来の単位は要求しない。
 
 use std::thread::sleep;
 use std::time::Duration;
 
-use chrono::{Datelike, Duration as ChronoDuration};
+use chrono::Datelike;
 use serde::Deserialize;
 
 use super::CandleSource;
@@ -59,32 +59,37 @@ impl BitbankPublic {
     }
 }
 
-/// 取得単位（年または日）の文字列を列挙する。
-pub fn period_keys(interval: Interval, range: TimeRange) -> Result<Vec<String>> {
-    let margin = ChronoDuration::days(1);
+/// 取得単位（UTC の年または日）の文字列を列挙する。
+///
+/// 半開区間 `[from, to)` と重なる単位だけを返し、`now` より後の単位は含めない
+/// （未来の日付を要求するとエラーになるため）。
+pub fn period_keys(interval: Interval, range: TimeRange, now: Timestamp) -> Result<Vec<String>> {
+    let to_excl = range.to.min(now.plus_ms(1));
+    if to_excl <= range.from {
+        return Ok(Vec::new());
+    }
     let from = range
         .from
         .to_utc()
-        .ok_or_else(|| Error::Invalid("開始時刻が範囲外です".into()))?
-        - margin;
-    let to = range
-        .to
+        .ok_or_else(|| Error::Invalid("開始時刻が範囲外です".into()))?;
+    // 終了は含まないので、最後の単位は (to - 1ms) が属する単位
+    let last = to_excl
+        .plus_ms(-1)
         .to_utc()
-        .ok_or_else(|| Error::Invalid("終了時刻が範囲外です".into()))?
-        + margin;
+        .ok_or_else(|| Error::Invalid("終了時刻が範囲外です".into()))?;
     let mut keys = Vec::new();
-    if interval.is_daily_or_longer() {
-        for y in from.year()..=to.year() {
-            keys.push(format!("{y:04}"));
-        }
-    } else {
+    if interval.is_hourly_or_shorter() {
         let mut d = from.date_naive();
-        let end = to.date_naive();
+        let end = last.date_naive();
         while d <= end {
             keys.push(d.format("%Y%m%d").to_string());
             d = d
                 .succ_opt()
                 .ok_or_else(|| Error::Invalid("日付が範囲外です".into()))?;
+        }
+    } else {
+        for y in from.year()..=last.year() {
+            keys.push(format!("{y:04}"));
         }
     }
     Ok(keys)
@@ -158,7 +163,8 @@ impl CandleSource for BitbankPublic {
             return Err(Error::Invalid(format!("ペアの表記が不正です: {pair}")));
         }
         let mut all = Vec::new();
-        for (i, key) in period_keys(interval, range)?.iter().enumerate() {
+        let now = Timestamp(chrono::Utc::now().timestamp_millis());
+        for (i, key) in period_keys(interval, range, now)?.iter().enumerate() {
             if i > 0 {
                 sleep(self.request_interval);
             }
@@ -205,17 +211,30 @@ mod tests {
 
     #[test]
     fn keys() {
-        let r = TimeRange::new(
-            Timestamp::parse("2023-12-31").unwrap(),
-            Timestamp::parse("2024-01-02").unwrap(),
-        )
-        .unwrap();
+        let t = |s: &str| Timestamp::parse(s).unwrap();
+        let now = t("2026-11-29T12:00:00Z");
+        let r = TimeRange::new(t("2023-12-31T00:00:00Z"), t("2024-01-02T00:00:00Z")).unwrap();
         assert_eq!(
-            period_keys(Interval::Day1, r).unwrap(),
+            period_keys(Interval::Day1, r, now).unwrap(),
             vec!["2023", "2024"]
         );
-        let hourly = period_keys(Interval::Hour1, r).unwrap();
-        assert_eq!(hourly.first().unwrap(), "20231229");
-        assert_eq!(hourly.last().unwrap(), "20240102");
+        // 4 時間足以上は年単位
+        assert_eq!(
+            period_keys(Interval::Hour4, r, now).unwrap(),
+            vec!["2023", "2024"]
+        );
+        // 1 時間足以下は日単位。終了（UTC の日付境界）の日は含めない
+        assert_eq!(
+            period_keys(Interval::Hour1, r, now).unwrap(),
+            vec!["20231231", "20240101"]
+        );
+        // 未来の日付は要求しない
+        let r = TimeRange::new(t("2026-11-29T00:00:00Z"), t("2026-12-02T00:00:00Z")).unwrap();
+        assert_eq!(
+            period_keys(Interval::Min5, r, now).unwrap(),
+            vec!["20261129"]
+        );
+        let r = TimeRange::new(t("2026-12-01T00:00:00Z"), t("2026-12-02T00:00:00Z")).unwrap();
+        assert!(period_keys(Interval::Min5, r, now).unwrap().is_empty());
     }
 }
