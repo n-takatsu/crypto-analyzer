@@ -1,0 +1,32 @@
+# Rust build output
+/target/
+
+# 認証情報・ローカル設定（APIキーやシークレットは絶対にコミットしない）
+.env
+.env.*
+!.env.example
+config.local.*
+*.local.toml
+secrets/
+*.key
+*.pem
+
+# SQLite データベース（取得データ・実行結果はリポジトリに含めない）
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/
+
+# 出力・分析用の一時ファイル
+out/
+*.csv
+.ipynb_checkpoints/
+
+# エディタ・OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

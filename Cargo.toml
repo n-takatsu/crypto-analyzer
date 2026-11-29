@@ -1,0 +1,8 @@
+[package]
+name = "crypto-analyzer"
+version = "0.1.0"
+edition = "2024"
+description = "暗号資産の売買戦略をバックテスト・デモ運用で検証するツール（bitbank 対応）"
+publish = false
+
+[dependencies]
