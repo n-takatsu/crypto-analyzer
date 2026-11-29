@@ -768,11 +768,13 @@ impl<'a> Runner<'a> {
             let Some(ref_price) = ctx.ref_price else {
                 return Ok(());
             };
-            let est_price = ref_price * (Decimal::ONE + model.cost_rate());
-            let est_bought = crate::domain::money::floor_to_step(
-                budget / (est_price * (Decimal::ONE + ctx.fee.taker)),
-                ctx.qty_step,
-            );
+            // 単価が 0 以下（始値 0、手数料率 -100% など）なら見積もれないので見送る（0 除算を避ける）
+            let unit =
+                ref_price * (Decimal::ONE + model.cost_rate()) * (Decimal::ONE + ctx.fee.taker);
+            if ref_price <= Decimal::ZERO || unit <= Decimal::ZERO {
+                return Ok(());
+            }
+            let est_bought = crate::domain::money::floor_to_step(budget / unit, ctx.qty_step);
             let est_transfer = floor8((est_bought - fee_qty).min(cap_by_excess));
             if est_transfer < cfg.min_transfer_btc || est_transfer <= Decimal::ZERO {
                 return Ok(());
@@ -815,8 +817,11 @@ impl<'a> Runner<'a> {
                 "利確分の BTC を移送",
             )?
         };
+        // 移送用の買いのコスト（スプレッド・手数料）で評価額が下がるため、上限は買った後の評価額で計算し直す
+        let excess_now = self.portfolio.hot_value(&prices) - cfg.base_capital_jpy;
+        let cap_now = (excess_now / btc_price - fee_qty).min(cap_by_excess);
         let free = self.portfolio.qty(BTC);
-        let want = floor8(cap_by_excess.min(free - fee_qty));
+        let want = floor8(cap_now.min(free - fee_qty));
         if want < cfg.min_transfer_btc || want <= Decimal::ZERO {
             return Ok(());
         }

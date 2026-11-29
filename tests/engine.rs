@@ -738,3 +738,80 @@ fn failure_after_writes_in_a_tick_leaves_no_partial_records() {
         .unwrap();
     assert!(before > 0);
 }
+
+#[test]
+fn sweep_estimate_does_not_panic_on_zero_price_or_minus_100_percent_fee() {
+    // 最初の約定機会の BTC の始値が 0 のデータ
+    let db = Db::open_in_memory().unwrap();
+    import::import_str(db.conn(), CATALOG).unwrap();
+    let first_open = Timestamp::parse("2024-01-03T00:00:00Z").unwrap();
+    let mut btc = candles("10000000", "0.01");
+    for c in btc.iter_mut().filter(|c| c.open_time == first_open) {
+        c.open = dec("0");
+    }
+    upsert_candles(
+        db.conn(),
+        "ex",
+        "btc_jpy",
+        Interval::Day1,
+        &btc,
+        "test",
+        Timestamp(0),
+    )
+    .unwrap();
+    let catalog = Catalog::load(db.conn()).unwrap();
+    let sweep = SweepConfig {
+        base_capital_jpy: dec("40000"),
+        threshold_jpy: dec("5000"),
+        min_transfer_btc: dec("0.01"),
+        destination: "external_wallet".into(),
+        destination_label: "cold-1".into(),
+    };
+    let mut cash = HoldStrategy::new("NONE");
+    let mut cfg = config();
+    cfg.benchmarks = vec![];
+    cfg.sweep = Some(sweep.clone());
+    assert!(run_backtest(&db, &catalog, &mut cash, &cfg).is_ok());
+
+    // 手数料率 -100%（固定料率）でも 0 除算しない
+    let (db, catalog) = setup();
+    let mut cfg = config();
+    cfg.benchmarks = vec![];
+    cfg.sweep = Some(sweep);
+    cfg.fee = FeeMode::Fixed {
+        maker: dec("0"),
+        taker: dec("-1"),
+    };
+    assert!(run_backtest(&db, &catalog, &mut cash, &cfg).is_ok());
+}
+
+#[test]
+fn every_transfer_keeps_hot_value_at_or_above_base_capital() {
+    // JPY 待機中に BTC を買って移送する経路でも、移送後の評価額は元手を下回らない
+    let (db, catalog) = setup();
+    let mut cash = HoldStrategy::new("NONE");
+    let mut cfg = config();
+    cfg.sweep = Some(SweepConfig {
+        base_capital_jpy: dec("40000"),
+        threshold_jpy: dec("5000"),
+        min_transfer_btc: dec("0.0001"),
+        destination: "external_wallet".into(),
+        destination_label: "cold-1".into(),
+    });
+    let r = run_backtest(&db, &catalog, &mut cash, &cfg).unwrap();
+    let hots: Vec<String> = db
+        .conn()
+        .prepare(
+            "SELECT e.hot_jpy FROM equity_snapshots e JOIN transfers t ON t.run_id = e.run_id AND t.ts = e.ts
+             WHERE e.run_id = ?1",
+        )
+        .unwrap()
+        .query_map([r.run_id], |x| x.get(0))
+        .unwrap()
+        .map(|x| x.unwrap())
+        .collect();
+    assert_eq!(hots.len(), 1);
+    for h in hots {
+        assert!(parse_dec(&h).unwrap() >= dec("40000"), "{h}");
+    }
+}
