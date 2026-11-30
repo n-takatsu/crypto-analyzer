@@ -330,8 +330,8 @@ pub struct RiskRow {
     pub diff_vs_hold_btc: Option<Decimal>,
     /// 段階の切替の延期の回数と日数（#23。段階の切替のない実行では `None`）。
     pub postpone: Option<(u32, Decimal)>,
-    /// 含み損で保有していた日の数（JST の日ごとの最後の記録、#23）。
-    pub loss_days: u64,
+    /// 含み損で保有していた日の数（JST の日ごとの最後の記録、#23）。記録がなければ `None`。
+    pub loss_days: Option<u64>,
     pub risk: RunRisk,
     pub bucket: Option<String>,
 }
@@ -397,9 +397,9 @@ fn risk_rows_inner(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Re
              ORDER BY ts DESC LIMIT 1",
         )?;
         let risk = run_risk(conn, id, opts.as_of, opts.window_days)?;
-        let postpone = super::phases::phase_report(conn, id, as_of)?
-            .map(|p| (p.postpone_count(), p.postponed_days()));
-        let (loss_days, _) = super::phases::loss_days(conn, id, as_of)?;
+        let postpone = super::phases::postpone_totals(conn, id, as_of)?;
+        let (loss, observed) = super::phases::loss_days(conn, id, as_of)?;
+        let loss_days = (observed > 0).then_some(loss);
         let bucket = (!opts.levels.is_empty())
             .then(|| opts.bucket_by.value(&risk.all))
             .flatten()
@@ -515,7 +515,9 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
             opt_pct(a.volatility),
             opt_pct(a.downside_deviation),
             worst_day(a),
-            r.loss_days,
+            r.loss_days
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".into()),
             r.postpone
                 .map(|(n, d)| format!("{n} 回（{d} 日）"))
                 .unwrap_or_else(|| "-".into()),
@@ -548,7 +550,7 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
             "※ 直近{n}日は、集計時点（指定がなければ最後の記録）の日を含む JST の {n} 暦日です。起点はその前の日の評価額です。\n"
         ));
     }
-    s.push_str("※ 含み損の日数は、JST の日ごとの最後の記録で保有の評価額が取得価額を下回った日の数です。切替の延期は段階の切替のある実行だけに示します（延期の回数と、延期を始めてから切替か集計時点までの日数）。\n");
+    s.push_str("※ 含み損の日数は、JST の日ごとの最後の記録で保有の評価額が取得価額を下回った日の数です。切替の延期は段階の切替のある実行だけに示します（延期の回数と日数。日数は延期を始めてから、切り替えた判断時刻まで。まだ延期中なら集計対象の最後の記録まで）。\n");
     s.push_str("※ 「-」は記録がなく求められない値です。\n");
     if let Some(t) = opts.as_of {
         s.push_str(&format!(
@@ -632,7 +634,7 @@ pub fn risk_csv<W: std::io::Write>(
             d(a.downside_deviation),
             d(a.worst_day_return),
             d(a.worst_day_jpy),
-            r.loss_days.to_string(),
+            r.loss_days.map(|n| n.to_string()).unwrap_or_default(),
             r.postpone.map(|(n, _)| n.to_string()).unwrap_or_default(),
             d(r.postpone.map(|(_, d)| d)),
             r.risk

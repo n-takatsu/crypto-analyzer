@@ -376,7 +376,8 @@ fn indefinite_postpone_switches_once_the_condition_clears() {
     let sw = &ev[2];
     assert!(sw.0 > day("2024-01-29").ms());
     assert!(loss_ratio(sw.4, sw.5) < dec("0.1"));
-    // 切替の前の判断時刻まで含み損が条件以上だった（含み損益の記録で確かめる）
+    // 切替の前の判断時刻まで含み損の比率が条件以上だった。切替の記録の取得価額は、前の判断時刻の
+    // 売買の後の値（切替の判断時刻では売買の前に記録する）なので、前の判断時刻の含み損益と組み合わせる
     let before: String = db
         .conn()
         .query_row(
@@ -386,7 +387,7 @@ fn indefinite_postpone_switches_once_the_condition_clears() {
         )
         .unwrap();
     let un = parse_dec(&before).unwrap();
-    assert!(un < Decimal::ZERO);
+    assert!(-un / sw.4 >= dec("0.1"), "{un} / {}", sw.4);
 
     // 期間の終わりまで条件に当たったままなら、延期中として示す
     let (db, catalog) = setup();
@@ -413,7 +414,7 @@ fn indefinite_postpone_switches_once_the_condition_clears() {
     );
     let rows = report::risk::risk_rows(db.conn(), &[r.run_id], &RiskOptions::default()).unwrap();
     assert_eq!(rows[0].postpone, Some((1, days)));
-    assert!(rows[0].loss_days > 0);
+    assert!(rows[0].loss_days.is_some_and(|n| n > 0));
     let table = report::risk::risk_table(db.conn(), &[r.run_id], &RiskOptions::default()).unwrap();
     assert!(table.contains(&format!("1 回（{days} 日）")), "{table}");
 }
@@ -598,13 +599,146 @@ fn invalid_phase_settings_are_rejected() {
     let mut s = f.build_strategy().unwrap();
     assert!(run_backtest(&db, &catalog, s.as_mut(), &cfg).is_ok());
 
-    // パラメータ総当たりには使えない
-    let f = RunFile::parse(&format!(
-        "{}\n[grid]\nlookback = [2, 3]\n[split]\ntrain_from = \"2024-01-01\"\ntrain_to = \"2024-02-01\"\n",
-        toml("2024-02-20", &phase("stop", ""))
-    ))
-    .unwrap();
-    assert!(f.grid_spec().is_err());
+    // パラメータ総当たりには使えない（grid に対応する戦略でも、段階の切替があれば拒否する）
+    let momentum = toml("2024-02-20", "").replace(
+        "name = \"accumulate\"\nperiod = \"weekly\"\nbudget_jpy = \"10000\"\nasset = \"BTC\"\nlookback = 3",
+        "name = \"momentum_rotation\"\nlookback = 3\nswitch_threshold = \"0.01\"",
+    );
+    let grid = "\n[grid]\nlookback = [2, 3]\n[split]\ntrain_from = \"2024-01-01\"\ntrain_to = \"2024-02-01\"\n";
+    let f = RunFile::parse(&format!("{momentum}{grid}")).unwrap();
+    assert!(f.grid_spec().is_ok());
+    let f = RunFile::parse(&format!("{momentum}{}{grid}", phase("stop", ""))).unwrap();
+    let e = f.grid_spec().unwrap_err().to_string();
+    assert!(e.contains("段階の切替"), "{e}");
+}
+
+#[test]
+fn switch_happens_at_the_first_decision_after_a_time_between_ticks() {
+    let (db, catalog) = setup();
+    let text = toml("2024-02-20", &phase("stop", "")).replace(
+        "from = \"2024-01-29\"\ndeposits",
+        "from = \"2024-01-29T12:00:00+09:00\"\ndeposits",
+    );
+    let r = run(&db, &catalog, &text);
+    let ev = events(&db, r.run_id);
+    assert_eq!(ev[1].1, "switch");
+    assert_eq!(ev[1].0, day("2024-01-30").ms());
+}
+
+#[test]
+fn a_postpone_date_already_passed_at_the_first_check() {
+    // 予定日（1/28 12:00）と延期先（1/28 18:00）の間に判断時刻がない。最初に条件を見るのは 1/29 0:00
+    let base = |pp: &str| {
+        toml("2024-02-20", &phase("stop", pp)).replace(
+            "from = \"2024-01-29\"\ndeposits",
+            "from = \"2024-01-28T12:00:00+09:00\"\ndeposits",
+        )
+    };
+    let pp = "[phases.postpone]\nmax_unrealized_loss = \"0.1\"\nmode = \"until\"\nuntil = \"2024-01-28T18:00:00+09:00\"\n";
+    // 延期先で条件を見直さない設定では、延期せずにその判断時刻で切り替える
+    let (db, catalog) = setup();
+    let r = run(&db, &catalog, &base(pp));
+    let ev = events(&db, r.run_id);
+    let kinds: Vec<&str> = ev.iter().map(|e| e.1.as_str()).collect();
+    assert_eq!(kinds, vec!["start", "switch"]);
+    assert_eq!(ev[1].0, day("2024-01-29").ms());
+    // 延期先を見直す設定では、判断時刻の後になる最初の延期先（6 時間ずつ重ねて 1/29 6:00）まで延期する
+    let (db, catalog) = setup();
+    let r = run(&db, &catalog, &base(&format!("{pp}recheck = true\n")));
+    let ev = events(&db, r.run_id);
+    assert_eq!(ev[1].1, "postpone");
+    assert_eq!(ev[1].0, day("2024-01-29").ms());
+    assert_eq!(
+        ev[1].3,
+        Some(day("2024-01-29").ms() + 6 * 3_600_000),
+        "{ev:?}"
+    );
+}
+
+#[test]
+fn later_phases_do_not_narrow_the_universe_before_the_switch() {
+    // 後の段階（逆張り）は 30 本の足を使うが、切替の前の積立は 3 本で判断できる。
+    // 1/8 の時点で足は 7 本しかないが、積立は買える
+    let (db, catalog) = setup();
+    let later = r#"
+[[phases]]
+from = "2024-02-15"
+[phases.strategy]
+name = "mean_reversion"
+lookback = 30
+entry_drop = "0.1"
+max_hold_bars = 5
+"#;
+    let r = run(&db, &catalog, &toml("2024-02-20", later));
+    let first_buy: Option<i64> = db
+        .conn()
+        .query_row(
+            "SELECT MIN(ts) FROM decisions WHERE run_id = ?1 AND action = 'accumulate'",
+            [r.run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert!(
+        first_buy.is_some_and(|t| t < day("2024-01-15").ms()),
+        "{first_buy:?}"
+    );
+}
+
+#[test]
+fn realized_gains_use_the_rate_at_the_sale() {
+    // 1/16（BTC の高値）に ETH へ乗り換えて売却益を出す。売却は 0.3 の期間、最終時点は 0.15
+    let (db, catalog) = setup();
+    let tax = "\n[tax]\nrate = \"0.2\"\n[[tax.periods]]\nfrom = \"2024-01-10\"\nrate = \"0.3\"\n[[tax.periods]]\nfrom = \"2024-02-10\"\nrate = \"0.15\"\n";
+    let text = toml("2024-02-20", &format!("{}{tax}", phase("stop", ""))).replace(
+        "from = \"2024-01-29\"\ndeposits",
+        "from = \"2024-01-16\"\ndeposits",
+    );
+    let r = run(&db, &catalog, &text);
+    let t = report::tax::estimate(db.conn(), r.run_id).unwrap().unwrap();
+    assert_eq!(t.rate, dec("0.15"));
+    assert!(t.realized_pnl_jpy > Decimal::ZERO, "{t:?}");
+    assert_eq!(
+        t.realized_by_rate,
+        vec![(Some(day("2024-01-10")), dec("0.3"), t.realized_pnl_jpy)]
+    );
+    let at_sale = (t.realized_pnl_jpy * dec("0.3")).round_dp(0);
+    assert_eq!(t.tax_on_realized_jpy(), at_sale);
+    assert_ne!(at_sale, (t.realized_pnl_jpy * dec("0.15")).round_dp(0));
+    // 実現損益が最初の税率の期間（0.2）だけにあり、最終時点の税率（0.3）と違えば、その税率も示す
+    let (db, catalog) = setup();
+    let tax = "\n[tax]\nrate = \"0.2\"\n[[tax.periods]]\nfrom = \"2024-02-01\"\nrate = \"0.3\"\n";
+    let text = toml("2024-02-20", &format!("{}{tax}", phase("stop", ""))).replace(
+        "from = \"2024-01-29\"\ndeposits",
+        "from = \"2024-01-16\"\ndeposits",
+    );
+    let r = run(&db, &catalog, &text);
+    let summary = report::summary(db.conn(), r.run_id).unwrap();
+    assert!(
+        summary.contains("最初の税率の期間: 税率 20.0%"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn risk_shows_no_loss_days_without_records() {
+    let (db, catalog) = setup();
+    let r = run(&db, &catalog, &toml("2024-02-20", &phase("stop", "")));
+    let opts = RiskOptions {
+        as_of: Some(day("2024-01-01")),
+        ..RiskOptions::default()
+    };
+    let rows = report::risk::risk_rows(db.conn(), &[r.run_id], &opts).unwrap();
+    assert_eq!(rows[0].loss_days, None);
+    let rows = report::risk::risk_rows(db.conn(), &[r.run_id], &RiskOptions::default()).unwrap();
+    assert!(rows[0].loss_days.is_some());
+}
+
+#[test]
+fn deposit_stop_notice_tells_how_to_continue() {
+    let n = crypto_analyzer::engine::deposit_stop_notice(1, "hold", day("2024-01-29"));
+    assert!(n.contains("段階 2（hold）"), "{n}");
+    assert!(n.contains("2024-01-29T00:00:00+09:00"), "{n}");
+    assert!(n.contains("deposits = \"continue\""), "{n}");
 }
 
 #[test]

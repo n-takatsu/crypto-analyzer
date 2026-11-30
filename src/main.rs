@@ -617,6 +617,31 @@ fn load_candidate(path: &PathBuf, what: &str) -> Result<(String, RunConfig, Box<
     }
     let cfg = file.to_run_config(option_env!("CRYPTO_ANALYZER_GIT_HASH").map(str::to_string))?;
     let strategy = file.build_strategy()?;
+    // 段階の切替で入金をやめる予定があれば、起動時に知らせる（#23。続けるなら設定に書く）
+    if strategy.deposit_plan().is_some() {
+        let params = strategy.params();
+        for (i, p) in params["phases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .skip(1)
+        {
+            if p["deposits"] == "stop"
+                && let Some(from) = p["from"].as_str().and_then(|f| Timestamp::parse(f).ok())
+            {
+                eprintln!(
+                    "{}（{}）",
+                    crypto_analyzer::engine::deposit_stop_notice(
+                        i,
+                        p["strategy"].as_str().unwrap_or("?"),
+                        from
+                    ),
+                    path.display()
+                );
+            }
+        }
+    }
     let label = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())

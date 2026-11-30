@@ -864,7 +864,11 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
             yen(t.holdings_cost_jpy)
         ));
         // 税率の期間（#23）があれば、期間ごとの実現損益と税率を示す
-        if t.realized_by_rate.iter().any(|(from, _, _)| from.is_some()) {
+        // 実現損益に当てた税率が最終時点の税率と違う場合（最初の税率の期間だけに実現損益がある場合を含む）も示す
+        if t.realized_by_rate
+            .iter()
+            .any(|(from, rate, _)| from.is_some() || *rate != t.rate)
+        {
             for (from, rate, pnl) in &t.realized_by_rate {
                 s.push_str(&format!(
                     "  {}: 税率 {}、実現損益 {}\n",

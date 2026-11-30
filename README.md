@@ -29,6 +29,8 @@ target/release/crypto-analyzer catalog import catalog/bitbank.toml
 
 # 3. ローソク足を取得（公開 API、キー不要）または CSV から取り込む
 target/release/crypto-analyzer fetch --pair btc_jpy --interval 1day --from 2023-01-01 --to 2025-01-01
+#    銘柄リスト main の ETH も判断の対象にするなら、eth_jpy も取得する（足のない銘柄は判断から外れる）
+target/release/crypto-analyzer fetch --pair eth_jpy --interval 1day --from 2023-01-01 --to 2025-01-01
 target/release/crypto-analyzer import-csv --exchange bitbank --pair btc_jpy --interval 1day btc_jpy.csv
 
 # 4. バックテストを実行（設定例: examples/run.hold_btc.example.toml）

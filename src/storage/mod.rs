@@ -160,7 +160,7 @@ fn verify_tables(conn: &Connection) -> Result<()> {
     }
     if !missing.is_empty() {
         return Err(Error::Invalid(format!(
-            "スキーマが不完全です。欠けているテーブル: {}",
+            "スキーマが不完全です。欠けているテーブル: {}（古い版のデータベースです。データベースを作り直してください）",
             missing.join(", ")
         )));
     }

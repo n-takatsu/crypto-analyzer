@@ -172,6 +172,11 @@ impl Strategy for Phased {
             .unwrap_or(1)
     }
 
+    /// 読み込む足の範囲は全段階の最大（切替の後の段階の判断にも足りるように）。
+    fn decision_bars(&self) -> usize {
+        self.phases[self.current].strategy.decision_bars()
+    }
+
     fn deposit_plan(&self) -> Option<DepositPlan> {
         self.phases[0].strategy.deposit_plan()
     }

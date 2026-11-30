@@ -52,6 +52,15 @@ pub use config::{
 const BTC: &str = "BTC";
 
 /// 暗号資産の数量を 8 桁で切り捨てる。
+/// 入金をやめる切替の知らせ（#23）。起動時（`main`）と、デモで予定日が近づいたときに出す。
+pub fn deposit_stop_notice(to_index: usize, strategy: &str, from: Timestamp) -> String {
+    format!(
+        "お知らせ: 段階 {}（{strategy}）への切替の予定日は {} です。切替の後は入金をやめます（deposits = \"stop\"）。入金を続ける場合は、[[phases]] に deposits = \"continue\" を書いてください（デモの途中で変えるには、止めて設定を直してから起動し直します。新しい実行になります）",
+        to_index + 1,
+        from.to_jst_string()
+    )
+}
+
 /// 保有の含み損の比率（含み損 ÷ 取得価額）。含み益や保有なしなら 0（#23）。
 fn unrealized_loss_ratio(cost: Decimal, value: Decimal) -> Decimal {
     if cost <= Decimal::ZERO || value >= cost {
@@ -472,7 +481,12 @@ struct PhaseState {
     postponed_since: Option<Timestamp>,
     /// この切替の延期の回数。
     postponed_count: u32,
+    /// 入金をやめる切替の予定日が近いことを知らせた段階（デモ、#23）。
+    stop_notified: Option<usize>,
 }
+
+/// 入金をやめる切替の予定日の何日前から知らせるか（デモ）。
+const STOP_NOTICE_DAYS: i64 = 7;
 
 impl<'a> Runner<'a> {
     fn prepare(
@@ -1071,7 +1085,7 @@ impl<'a> Runner<'a> {
     /// 異常な値動きの検出の本数が足りないだけなら判断時刻の処理は進め、通常の判断だけを
     /// 見送る（廃止に伴う売却は行う。`rule_skip` の skipped_data）。
     fn data_ready(&self, t: Timestamp) -> bool {
-        let need = self.strategy.warmup_bars().max(1);
+        let need = self.strategy.decision_bars().max(1);
         self.series
             .get(BTC)
             .is_some_and(|s| s.close_times.last() == Some(&t) && s.candles.len() >= need)
@@ -1147,7 +1161,8 @@ impl<'a> Runner<'a> {
     /// 判断時刻 t に、その銘柄の足が何本足りないか（範囲で外さずに数える本数、範囲に重ならない足の本数）。
     fn bar_deficits(&self, s: &Series, t: Timestamp) -> (usize, usize) {
         let windows = signal_windows(self.cfg, self.catalog, t);
-        let need = history_need(self.cfg, self.strategy.warmup_bars(), &windows);
+        // 判断に必要な本数はいまの段階のもの（読み込む範囲は全段階の最大、#23）
+        let need = history_need(self.cfg, self.strategy.decision_bars(), &windows);
         // t までに確定した足だけを渡す（バックテストでは期間の終わりまでの足を持っているため）
         need.deficits(&s.candles[..s.visible(t)], self.cfg.interval, t)
     }
@@ -1170,7 +1185,7 @@ impl<'a> Runner<'a> {
             let enough = if apply_rules {
                 self.bar_deficits(s, t).1 == 0
             } else {
-                s.visible(t) >= self.strategy.warmup_bars().max(1)
+                s.visible(t) >= self.strategy.decision_bars().max(1)
             };
             // デモでは、判断時刻に確定した最新の足がない（取得に失敗した）銘柄は古い足で判断しない
             enough && (!self.paper || s.close_times.last() == Some(&t))
@@ -1528,6 +1543,7 @@ impl<'a> Runner<'a> {
                 },
             )?;
         }
+        self.notice_deposit_stop(t);
         while let Some(rule) = self.strategy.next_switch() {
             let due = self.phase.due.unwrap_or(rule.from);
             if t < due {
@@ -1576,13 +1592,35 @@ impl<'a> Runner<'a> {
                 // 入金をやめる（入金の累計と記録は残す）
                 self.deposit = None;
             }
-            let started = self.phase.started;
+            let (started, stop_notified) = (self.phase.started, self.phase.stop_notified);
             self.phase = PhaseState {
                 started,
+                stop_notified,
                 ..PhaseState::default()
             };
         }
         Ok(())
+    }
+
+    /// デモで、入金をやめる切替の予定日が近づいたら 1 回だけ知らせる（入金を続けるなら設定を変えて起動し直す）。
+    fn notice_deposit_stop(&mut self, t: Timestamp) {
+        if !self.paper || self.deposit.is_none() {
+            return;
+        }
+        let Some(rule) = self.strategy.next_switch() else {
+            return;
+        };
+        if rule.deposits != DepositsAfter::Stop
+            || self.phase.stop_notified == Some(rule.to_index)
+            || t.plus_ms(STOP_NOTICE_DAYS * DAY_MS) < rule.from
+        {
+            return;
+        }
+        self.phase.stop_notified = Some(rule.to_index);
+        eprintln!(
+            "{}",
+            deposit_stop_notice(rule.to_index, &self.phase_name(rule.to_index), rule.from)
+        );
     }
 
     /// 延期するなら、次に条件を見る日時（無期限の延期は `t` のまま）を返す。延期しないなら `None`。
@@ -1594,20 +1632,21 @@ impl<'a> Runner<'a> {
         match p.mode {
             PostponeMode::Indefinite => Some(t),
             PostponeMode::Until { until, recheck } => {
-                if self.phase.postponed_since.is_none() {
+                if self.phase.postponed_since.is_none() && t < until {
                     return Some(until);
                 }
                 if !recheck {
-                    // 延期先で条件を見直さない設定では、延期先で切り替える
+                    // 延期先で条件を見直さない設定では、延期先（最初の判断時刻で延期先を過ぎていればその時点）で切り替える
                     return None;
                 }
-                // 同じ長さだけ延期を重ねる（判断時刻がなく延期先を過ぎていれば、t の後になるまで重ねる）
+                // 同じ長さだけ延期を重ねる（判断時刻がなく延期先を過ぎていれば、t の後になる最初の延期先まで一度に進める）
                 let len = until.ms() - rule.from.ms();
-                let mut next = self.phase.due.unwrap_or(until);
-                while next <= t {
-                    next = next.plus_ms(len);
+                let next = self.phase.due.unwrap_or(until);
+                if next > t {
+                    return Some(next);
                 }
-                Some(next)
+                let steps = (t.ms() - next.ms()) / len + 1;
+                Some(next.plus_ms(steps * len))
             }
         }
     }

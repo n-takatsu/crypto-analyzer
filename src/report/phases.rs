@@ -62,7 +62,12 @@ pub struct Postponement {
 impl Postponement {
     /// 延期の日数（延期を始めた時刻から、切替か集計時点までの経過）。
     pub fn days(&self) -> Decimal {
-        (Decimal::from(self.end.ms() - self.since.ms()) / Decimal::from(DAY_MS)).round_dp(1)
+        ms_to_days(self.elapsed_ms())
+    }
+
+    /// 延期の経過時間（ミリ秒、丸める前）。
+    pub fn elapsed_ms(&self) -> i64 {
+        self.end.ms() - self.since.ms()
     }
 }
 
@@ -86,9 +91,18 @@ impl PhaseReport {
         self.postponements.iter().map(|p| p.count).sum()
     }
 
+    /// 延期の日数の合計（経過時間を合計してから丸める）。
     pub fn postponed_days(&self) -> Decimal {
-        self.postponements.iter().map(Postponement::days).sum()
+        total_days(&self.postponements)
     }
+}
+
+fn ms_to_days(ms: i64) -> Decimal {
+    (Decimal::from(ms) / Decimal::from(DAY_MS)).round_dp(1)
+}
+
+fn total_days(ps: &[Postponement]) -> Decimal {
+    ms_to_days(ps.iter().map(Postponement::elapsed_ms).sum())
 }
 
 struct EventRow {
@@ -138,7 +152,7 @@ fn snapshots(conn: &Connection, run_id: i64, as_of: Option<i64>) -> Result<Vec<S
     Ok(out)
 }
 
-/// JST の日ごとの最後の記録で、含み損益が負だった日の数と、記録のある日の数。
+/// JST の日ごとの最後の記録で、含み損益が負だった日の数と、記録のある日の数（記録がなければ両方 0）。
 pub fn loss_days(conn: &Connection, run_id: i64, as_of: Option<i64>) -> Result<(u64, u64)> {
     let snaps = snapshots(conn, run_id, as_of)?;
     let (mut loss, mut days) = (0u64, 0u64);
@@ -157,13 +171,7 @@ pub fn loss_days(conn: &Connection, run_id: i64, as_of: Option<i64>) -> Result<(
     Ok((loss, days))
 }
 
-/// 段階の切替を持つ実行の集計。段階の記録（`phase_events`）がなければ `None`。
-/// `as_of`（UTC ms）を指定すると、その時刻までの記録で集計する。
-pub fn phase_report(
-    conn: &Connection,
-    run_id: i64,
-    as_of: Option<i64>,
-) -> Result<Option<PhaseReport>> {
+fn load_events(conn: &Connection, run_id: i64, as_of: Option<i64>) -> Result<Vec<EventRow>> {
     let mut stmt = conn.prepare(
         "SELECT ts, kind, phase_index, strategy, scheduled_at, holdings_cost_jpy, holdings_value_jpy,
                 postponed_until
@@ -196,6 +204,73 @@ pub fn phase_report(
             until: until.map(Timestamp),
         });
     }
+    Ok(events)
+}
+
+/// 延期した切替を移り先の段階ごとにまとめる（延期中の含み損益の最低値はまだ求めない）。
+/// `last_ts` は集計対象の最後の評価額の記録の時刻（未切替の延期の終わり）。
+fn postponements_of(events: &[EventRow], last_ts: Option<Timestamp>) -> Vec<Postponement> {
+    let mut postponements: Vec<Postponement> = Vec::new();
+    for e in events.iter().filter(|e| e.kind == "postpone") {
+        // 段階への切替は 1 回だけなので、移り先の段階ごとにまとめる
+        match postponements.iter_mut().find(|p| p.to_index == e.index) {
+            Some(p) => {
+                p.count += 1;
+                p.indefinite = e.until.is_none();
+                p.until = e.until;
+            }
+            None => postponements.push(Postponement {
+                to_index: e.index,
+                strategy: e.strategy.clone(),
+                scheduled_at: e.scheduled_at.unwrap_or(e.ts),
+                count: 1,
+                since: e.ts,
+                switched_at: None,
+                indefinite: e.until.is_none(),
+                until: e.until,
+                unrealized_at_start_jpy: e.value - e.cost,
+                worst_unrealized_jpy: None,
+                end: e.ts,
+            }),
+        }
+    }
+    for p in &mut postponements {
+        p.switched_at = events
+            .iter()
+            .find(|x| x.kind == "switch" && x.index == p.to_index && x.ts >= p.since)
+            .map(|x| x.ts);
+        p.end = p.switched_at.or(last_ts).unwrap_or(p.since).max(p.since);
+    }
+    postponements
+}
+
+/// 延期の回数と日数だけを求める（`risk` 用。段階ごとの成績は求めない）。段階の記録がなければ `None`。
+pub fn postpone_totals(
+    conn: &Connection,
+    run_id: i64,
+    as_of: Option<i64>,
+) -> Result<Option<(u32, Decimal)>> {
+    let events = load_events(conn, run_id, as_of)?;
+    if events.is_empty() {
+        return Ok(None);
+    }
+    let last: Option<i64> = conn.query_row(
+        "SELECT MAX(ts) FROM equity_snapshots WHERE run_id = ?1 AND (?2 IS NULL OR ts <= ?2)",
+        rusqlite::params![run_id, as_of],
+        |r| r.get(0),
+    )?;
+    let ps = postponements_of(&events, last.map(Timestamp));
+    Ok(Some((ps.iter().map(|p| p.count).sum(), total_days(&ps))))
+}
+
+/// 段階の切替を持つ実行の集計。段階の記録（`phase_events`）がなければ `None`。
+/// `as_of`（UTC ms）を指定すると、その時刻までの記録で集計する。
+pub fn phase_report(
+    conn: &Connection,
+    run_id: i64,
+    as_of: Option<i64>,
+) -> Result<Option<PhaseReport>> {
+    let events = load_events(conn, run_id, as_of)?;
     if events.is_empty() {
         return Ok(None);
     }
@@ -245,40 +320,18 @@ pub fn phase_report(
         });
     }
 
-    // 延期（移り先の段階ごと）
-    let mut postponements: Vec<Postponement> = Vec::new();
-    for e in events.iter().filter(|e| e.kind == "postpone") {
-        // 段階への切替は 1 回だけなので、移り先の段階ごとにまとめる
-        match postponements.iter_mut().find(|p| p.to_index == e.index) {
-            Some(p) => {
-                p.count += 1;
-                p.indefinite = e.until.is_none();
-                p.until = e.until;
-            }
-            None => postponements.push(Postponement {
-                to_index: e.index,
-                strategy: e.strategy.clone(),
-                scheduled_at: e.scheduled_at.unwrap_or(e.ts),
-                count: 1,
-                since: e.ts,
-                switched_at: None,
-                indefinite: e.until.is_none(),
-                until: e.until,
-                unrealized_at_start_jpy: e.value - e.cost,
-                worst_unrealized_jpy: None,
-                end: e.ts,
-            }),
-        }
-    }
+    // 延期（移り先の段階ごと）。延期中の最低値は切替の判断時刻の記録（新しい段階の売買の後）を含めない
+    let mut postponements = postponements_of(&events, last_ts);
     for p in &mut postponements {
-        p.switched_at = events
-            .iter()
-            .find(|x| x.kind == "switch" && x.index == p.to_index && x.ts >= p.since)
-            .map(|x| x.ts);
-        p.end = p.switched_at.or(last_ts).unwrap_or(p.since).max(p.since);
         p.worst_unrealized_jpy = snaps
             .iter()
-            .filter(|s| s.ts >= p.since && s.ts <= p.end)
+            .filter(|s| {
+                s.ts >= p.since
+                    && match p.switched_at {
+                        Some(sw) => s.ts < sw,
+                        None => s.ts <= p.end,
+                    }
+            })
             .map(|s| s.unrealized)
             .min();
     }
