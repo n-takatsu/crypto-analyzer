@@ -1,6 +1,7 @@
 //! 実行結果の要約と CSV 出力。
 
 pub mod book;
+pub mod events;
 pub mod tax;
 
 use std::io::Write;
@@ -98,6 +99,14 @@ pub struct RunMetrics {
     pub lending_income_jpy: Decimal,
     /// 利回りサービス中のため売却・乗り換えできなかった判断の回数（`decisions.action = 'blocked'`）。
     pub blocked: u64,
+    /// 予定イベントのルール（`runs.event_rule_json`）。使っていなければ None。
+    pub event_rule_json: Option<String>,
+    /// 異常な値動きの検出ルール（`runs.anomaly_rule_json`）。使っていなければ None。
+    pub anomaly_rule_json: Option<String>,
+    /// 予定イベントのルールで見送った判断の回数（`skipped_event`）。
+    pub skipped_event: u64,
+    /// 異常な値動きの検出で見送った判断の回数（`skipped_anomaly`）。
+    pub skipped_anomaly: u64,
 }
 
 impl RunMetrics {
@@ -128,7 +137,7 @@ pub fn metrics(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
 fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
     let row = conn.query_row(
         "SELECT mode, exchange, strategy, params_json, fee_mode, COALESCE(fee_exchange, exchange), initial_jpy, split_role,
-                json_extract(sweep_json, '$.destination')
+                json_extract(sweep_json, '$.destination'), event_rule_json, anomaly_rule_json
          FROM runs WHERE run_id = ?1",
         [run_id],
         |r| {
@@ -142,6 +151,8 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
                 r.get::<_, String>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
             ))
         },
     );
@@ -155,6 +166,8 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
         init,
         split_role,
         sweep_destination,
+        event_rule_json,
+        anomaly_rule_json,
     ) = match row {
         Ok(r) => r,
         Err(rusqlite::Error::QueryReturnedNoRows) => {
@@ -233,11 +246,17 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
             _ => lending_income_jpy += parse_dec(&v)?,
         }
     }
-    let blocked: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM decisions WHERE run_id = ?1 AND action = 'blocked'",
-        [run_id],
-        |r| r.get(0),
-    )?;
+    let count_action = |action: &str| -> Result<u64> {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM decisions WHERE run_id = ?1 AND action = ?2",
+            rusqlite::params![run_id, action],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    };
+    let blocked = count_action("blocked")?;
+    let skipped_event = count_action("skipped_event")?;
+    let skipped_anomaly = count_action("skipped_anomaly")?;
 
     Ok(RunMetrics {
         run_id,
@@ -264,7 +283,11 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
         final_unprotected_jpy: last_unprotected,
         staking_income_jpy,
         lending_income_jpy,
-        blocked: blocked as u64,
+        blocked,
+        event_rule_json,
+        anomaly_rule_json,
+        skipped_event,
+        skipped_anomaly,
     })
 }
 
@@ -314,6 +337,27 @@ impl CompareRow {
             "fixed" => "固定料率".to_string(),
             _ if m.fee_exchange != m.exchange => format!("{} の体系", m.fee_exchange),
             _ => "履歴".to_string(),
+        }
+    }
+
+    /// 予定イベント・異常な値動きのルールの表示（使っていなければ "-"）。
+    pub fn rule_label(&self) -> String {
+        let m = &self.metrics;
+        let mut parts = Vec::new();
+        if let Some(j) = &m.event_rule_json {
+            let mode = serde_json::from_str::<serde_json::Value>(j)
+                .ok()
+                .and_then(|v| v.get("mode").and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            parts.push(format!("予定イベント（{mode}）"));
+        }
+        if m.anomaly_rule_json.is_some() {
+            parts.push("異常な値動き".to_string());
+        }
+        if parts.is_empty() {
+            "-".to_string()
+        } else {
+            parts.join("＋")
         }
     }
 }
@@ -367,6 +411,38 @@ pub fn exchange_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
            AND p.initial_jpy = b.initial_jpy
            AND p.sweep_json IS b.sweep_json AND p.yield_json IS b.yield_json
            AND p.scenario_json IS b.scenario_json
+           AND p.event_rule_json IS b.event_rule_json AND p.anomaly_rule_json IS b.anomaly_rule_json
+           AND p.mode = b.mode AND p.strategy NOT LIKE 'grid:%'
+         ORDER BY p.run_id",
+    )?;
+    let ids = stmt
+        .query_map([run_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(ids)
+}
+
+/// 予定イベント・異常な値動きのルールだけが異なる実行を探す（基準の実行を含め、実行 ID の順）。
+/// 取引所・手数料の当て方・約定モデル・銘柄リスト・戦略・パラメータ・期間・元手・移送と利回りサービスの設定が
+/// 同じ実行を並べる（docs/architecture.md §13.2、§13.3）。総当たりの親の実行は含めない。
+pub fn rule_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
+    let found: Option<i64> = conn
+        .query_row("SELECT run_id FROM runs WHERE run_id = ?1", [run_id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if found.is_none() {
+        return Err(Error::NotFound(format!("実行 {run_id}")));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT p.run_id FROM runs p JOIN runs b ON b.run_id = ?1
+         WHERE p.exchange = b.exchange AND p.fee_mode = b.fee_mode
+           AND p.fee_exchange IS b.fee_exchange AND p.fee_override_json IS b.fee_override_json
+           AND p.exec_model_json = b.exec_model_json AND p.watchlist_id IS b.watchlist_id
+           AND p.strategy = b.strategy AND p.params_json = b.params_json
+           AND p.data_from IS b.data_from AND p.data_to IS b.data_to
+           AND p.initial_jpy = b.initial_jpy
+           AND p.sweep_json IS b.sweep_json AND p.yield_json IS b.yield_json
+           AND p.scenario_json IS b.scenario_json
            AND p.mode = b.mode AND p.strategy NOT LIKE 'grid:%'
          ORDER BY p.run_id",
     )?;
@@ -384,7 +460,7 @@ pub fn compare_table(
 ) -> Result<String> {
     let rows = compare_rows(conn, run_ids, haircut)?;
     let mut s = String::from(
-        "実行 | 状態 | 取引所 | 手数料 | 戦略 | 移し先 | 最終評価額 | 損益率 | BTC保有との差 | 最大DD | 約定 | 手数料合計 | 滑り | うち移送済み | うち保全されない分 | 報酬・貸借料 | 動けなかった判断",
+        "実行 | 状態 | 取引所 | 手数料 | 戦略 | 移し先 | ルール | 最終評価額 | 損益率 | BTC保有との差 | 最大DD | 約定 | 手数料合計 | 滑り | うち移送済み | うち保全されない分 | 報酬・貸借料 | 動けなかった判断 | ルールで見送り",
     );
     if let Some(h) = haircut {
         s.push_str(&format!(
@@ -398,13 +474,14 @@ pub fn compare_table(
     for r in &rows {
         let m = &r.metrics;
         s.push_str(&format!(
-            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
             m.run_id,
             r.status,
             m.exchange,
             r.fee_label(),
             m.strategy,
             m.sweep_destination.as_deref().unwrap_or("-"),
+            r.rule_label(),
             opt(m.final_total_jpy),
             m.total_return.map(pct).unwrap_or_else(|| "-".into()),
             m.diff_vs("hold:BTC")
@@ -417,7 +494,8 @@ pub fn compare_table(
             opt(r.cold_jpy),
             opt(m.final_unprotected_jpy),
             yen(m.staking_income_jpy + m.lending_income_jpy),
-            m.blocked
+            m.blocked,
+            m.skipped_event + m.skipped_anomaly
         ));
         if haircut.is_some() {
             s.push_str(&format!(" | {}", opt(r.after_failure_jpy)));
@@ -466,6 +544,10 @@ pub fn compare_csv<W: Write>(
         "lending_income_jpy",
         "blocked",
         "after_exchange_failure_jpy",
+        "event_rule_json",
+        "anomaly_rule_json",
+        "skipped_event",
+        "skipped_anomaly",
     ])?;
     let d = |v: Option<Decimal>| v.map(|x| x.normalize().to_string()).unwrap_or_default();
     for r in &rows {
@@ -494,6 +576,10 @@ pub fn compare_csv<W: Write>(
             d(Some(m.lending_income_jpy)),
             m.blocked.to_string(),
             d(r.after_failure_jpy),
+            m.event_rule_json.clone().unwrap_or_default(),
+            m.anomaly_rule_json.clone().unwrap_or_default(),
+            m.skipped_event.to_string(),
+            m.skipped_anomaly.to_string(),
         ])?;
     }
     w.flush()?;
@@ -568,6 +654,18 @@ pub fn summary(conn: &Connection, run_id: i64) -> Result<String> {
             m.blocked
         ));
     }
+    if let Some(r) = &m.event_rule_json {
+        s.push_str(&format!(
+            "予定イベントのルール {r}: 見送り {} 回\n",
+            m.skipped_event
+        ));
+    }
+    if let Some(r) = &m.anomaly_rule_json {
+        s.push_str(&format!(
+            "異常な値動きのルール {r}: 見送り {} 回\n",
+            m.skipped_anomaly
+        ));
+    }
     s.push_str("比較基準との差（最終評価額 − 比較基準）:\n");
     for (b, v) in &m.benchmarks {
         match (v, m.final_total_jpy) {
@@ -577,6 +675,23 @@ pub fn summary(conn: &Connection, run_id: i64) -> Result<String> {
                 signed_yen(fin - v)
             )),
             _ => s.push_str(&format!("  {b}: 記録なし\n")),
+        }
+    }
+    if let Some(split) = events::event_split(conn, run_id)? {
+        s.push_str("イベント期間との切り分け（参考。上の成績からは除外していない）:\n");
+        for (label, b) in [
+            ("イベント期間を含む日", &split.event_days),
+            ("含まない日", &split.other_days),
+        ] {
+            let opt = |v: Option<Decimal>| v.map(signed_yen).unwrap_or_else(|| "-".into());
+            s.push_str(&format!(
+                "  {label}: {} 日  損益 {}  1 日平均 {}  最悪の日 {}  最良の日 {}\n",
+                b.days,
+                signed_yen(b.pnl_jpy),
+                opt(b.avg_jpy().map(|v| v.round_dp(0))),
+                opt(b.worst_day_jpy),
+                opt(b.best_day_jpy)
+            ));
         }
     }
     s.push_str("※ 本ツールは投資助言を行いません。結果は検証用の参考値です。\n");

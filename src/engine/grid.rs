@@ -69,6 +69,8 @@ pub fn run_grid(
             exec_model_json: base.exec_model.to_json().to_string(),
             sweep_json: base.sweep.as_ref().map(|s| s.to_json().to_string()),
             yield_json: base.yield_cfg.as_ref().map(|y| y.to_json().to_string()),
+            event_rule_json: base.event_rule.as_ref().map(|r| r.to_json().to_string()),
+            anomaly_rule_json: base.anomaly_rule.as_ref().map(|r| r.to_json().to_string()),
             initial_jpy: base.initial_jpy,
             code_version: base.code_version.as_deref(),
             data_from: spec.train.from,

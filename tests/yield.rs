@@ -170,6 +170,8 @@ fn config(initial: &str, to_day: i64) -> RunConfig {
         code_version: None,
         unsupported: vec![],
         parent_run_id: None,
+        event_rule: None,
+        anomaly_rule: None,
     }
 }
 

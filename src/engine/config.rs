@@ -135,6 +135,106 @@ impl YieldConfig {
     }
 }
 
+/// 予定イベントのルールの動作（docs/architecture.md §13.2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventRuleMode {
+    /// イベントの前後に入る判断時刻では売買を見送る（`skipped_event`）。
+    NoTrade,
+    /// 売買は行うが、イベントの前後に重なる足を戦略の指標の計算から外す。
+    ExcludeFromSignal,
+}
+
+impl EventRuleMode {
+    pub fn parse(s: &str) -> crate::Result<Self> {
+        match s {
+            "no_trade" => Ok(EventRuleMode::NoTrade),
+            "exclude_from_signal" => Ok(EventRuleMode::ExcludeFromSignal),
+            other => Err(crate::Error::Invalid(format!(
+                "event_rule.mode は no_trade か exclude_from_signal です: {other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EventRuleMode::NoTrade => "no_trade",
+            EventRuleMode::ExcludeFromSignal => "exclude_from_signal",
+        }
+    }
+}
+
+/// 予定イベントのルール（`runs.event_rule_json`、docs/architecture.md §13.2）。
+/// 使うのは日程が判断時刻までに公表された予定イベント（`Catalog::scheduled_events_known_at`）だけ。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventRule {
+    /// 対象のカテゴリ（`market_events.category`）。1 つ以上。
+    pub categories: Vec<String>,
+    /// イベントの時刻の何時間前から対象にするか。
+    pub pre_hours: u32,
+    /// イベントの時刻の何時間後まで対象にするか。
+    pub post_hours: u32,
+    pub mode: EventRuleMode,
+}
+
+impl EventRule {
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.categories.is_empty() || self.categories.iter().any(|c| c.trim().is_empty()) {
+            return Err(crate::Error::Invalid(
+                "event_rule.categories に対象のカテゴリを 1 つ以上指定してください".into(),
+            ));
+        }
+        if self.pre_hours == 0 && self.post_hours == 0 {
+            return Err(crate::Error::Invalid(
+                "event_rule.pre_hours と post_hours の少なくとも一方を 1 以上にしてください".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        json!({
+            "categories": self.categories,
+            "pre_hours": self.pre_hours,
+            "post_hours": self.post_hours,
+            "mode": self.mode.as_str(),
+        })
+    }
+}
+
+/// 異常な値動きの検出ルール（`runs.anomaly_rule_json`、docs/architecture.md §13.3）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnomalyRule {
+    /// 比べる過去の変化率の本数。
+    pub lookback: usize,
+    /// 直前の足の変化率の絶対値が、過去 `lookback` 本の平均のこの倍数を超えたら異常とする。
+    pub multiplier: Decimal,
+}
+
+impl AnomalyRule {
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.lookback == 0 {
+            return Err(crate::Error::Invalid(
+                "anomaly_rule.lookback は 1 以上にしてください".into(),
+            ));
+        }
+        if self.multiplier <= Decimal::ZERO {
+            return Err(crate::Error::Invalid(format!(
+                "anomaly_rule.multiplier は 0 より大きくしてください（{}）",
+                self.multiplier
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        json!({
+            "lookback": self.lookback,
+            "multiplier": fmt_dec(self.multiplier),
+            "action": "skip_once",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunConfig {
     pub exchange: String,
@@ -157,4 +257,8 @@ pub struct RunConfig {
     pub unsupported: Vec<String>,
     /// パラメータ総当たりの親の実行（`runs.parent_run_id`）。
     pub parent_run_id: Option<i64>,
+    /// 予定イベントのルール。`None` なら使わない。
+    pub event_rule: Option<EventRule>,
+    /// 異常な値動きの検出ルール。`None` なら使わない。
+    pub anomaly_rule: Option<AnomalyRule>,
 }

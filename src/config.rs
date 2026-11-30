@@ -10,7 +10,10 @@ use rust_decimal::Decimal;
 
 use crate::catalog::YieldKind;
 use crate::domain::{Interval, TimeRange, Timestamp, parse_dec};
-use crate::engine::{ExecModel, FeeMode, OnExit, RunConfig, SweepConfig, YieldConfig};
+use crate::engine::{
+    AnomalyRule, EventRule, EventRuleMode, ExecModel, FeeMode, OnExit, RunConfig, SweepConfig,
+    YieldConfig,
+};
 use crate::execution::PriceModel;
 use crate::strategy::Strategy;
 use crate::strategy::hold::HoldStrategy;
@@ -30,10 +33,32 @@ pub struct RunFile {
     pub split: Option<SplitSection>,
     #[serde(rename = "yield")]
     pub yield_: Option<YieldSection>,
+    /// 予定イベントのルール（docs/architecture.md §13.2）
+    pub event_rule: Option<EventRuleSection>,
+    /// 異常な値動きの検出（docs/architecture.md §13.3）
+    pub anomaly_rule: Option<AnomalyRuleSection>,
     /// 以下は未実装。指定するとエラーになる。
     pub scenario: Option<toml::Value>,
-    pub event_rule: Option<toml::Value>,
-    pub anomaly_rule: Option<toml::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventRuleSection {
+    pub categories: Vec<String>,
+    pub pre_hours: u32,
+    pub post_hours: u32,
+    /// `no_trade`（既定）または `exclude_from_signal`
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnomalyRuleSection {
+    pub lookback: usize,
+    /// 倍数（10 進文字列。例: "3.0"）
+    pub multiplier: String,
+    /// `skip_once`（既定。現在はこれだけ）
+    pub action: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,12 +246,40 @@ impl RunFile {
         if self.scenario.is_some() {
             unsupported.push("scenario（ストレスシナリオ）".to_string());
         }
-        if self.event_rule.is_some() {
-            unsupported.push("event_rule（予定イベントのルール）".to_string());
-        }
-        if self.anomaly_rule.is_some() {
-            unsupported.push("anomaly_rule（異常な値動きの検出）".to_string());
-        }
+        let event_rule = self
+            .event_rule
+            .as_ref()
+            .map(|e| -> Result<EventRule> {
+                let rule = EventRule {
+                    categories: e.categories.clone(),
+                    pre_hours: e.pre_hours,
+                    post_hours: e.post_hours,
+                    mode: EventRuleMode::parse(e.mode.as_deref().unwrap_or("no_trade"))?,
+                };
+                rule.validate()?;
+                Ok(rule)
+            })
+            .transpose()?;
+        let anomaly_rule = self
+            .anomaly_rule
+            .as_ref()
+            .map(|a| -> Result<AnomalyRule> {
+                match a.action.as_deref().unwrap_or("skip_once") {
+                    "skip_once" => {}
+                    other => {
+                        return Err(Error::Invalid(format!(
+                            "anomaly_rule.action は skip_once だけに対応しています: {other}"
+                        )));
+                    }
+                }
+                let rule = AnomalyRule {
+                    lookback: a.lookback,
+                    multiplier: parse_dec(&a.multiplier)?,
+                };
+                rule.validate()?;
+                Ok(rule)
+            })
+            .transpose()?;
         Ok(RunConfig {
             exchange: r.exchange.clone(),
             interval: Interval::parse(&r.interval)?,
@@ -243,6 +296,8 @@ impl RunFile {
             code_version,
             unsupported,
             parent_run_id: None,
+            event_rule,
+            anomaly_rule,
         })
     }
 
@@ -543,5 +598,42 @@ delist_slippage_rate = "0.02"
         assert!(RunFile::parse(&bad).unwrap().to_run_config(None).is_err());
         let unknown = format!("{BASE}\n[yield]\nkind = \"lending\"\n");
         assert!(RunFile::parse(&unknown).is_err());
+    }
+
+    #[test]
+    fn event_and_anomaly_rules_are_parsed_and_validated() {
+        let y = format!(
+            "{BASE}\n[event_rule]\ncategories = [\"fomc\", \"us_nfp\"]\npre_hours = 12\npost_hours = 6\nmode = \"exclude_from_signal\"\n\n[anomaly_rule]\nlookback = 30\nmultiplier = \"3.0\"\n"
+        );
+        let cfg = RunFile::parse(&y).unwrap().to_run_config(None).unwrap();
+        let e = cfg.event_rule.unwrap();
+        assert_eq!(e.categories, vec!["fomc".to_string(), "us_nfp".to_string()]);
+        assert_eq!((e.pre_hours, e.post_hours), (12, 6));
+        assert_eq!(e.mode, EventRuleMode::ExcludeFromSignal);
+        let a = cfg.anomaly_rule.unwrap();
+        assert_eq!((a.lookback, a.multiplier), (30, crate::domain::dec("3.0")));
+        assert!(cfg.unsupported.is_empty());
+
+        // mode の既定は no_trade
+        let y = format!(
+            "{BASE}\n[event_rule]\ncategories = [\"fomc\"]\npre_hours = 1\npost_hours = 0\n"
+        );
+        let cfg = RunFile::parse(&y).unwrap().to_run_config(None).unwrap();
+        assert_eq!(cfg.event_rule.unwrap().mode, EventRuleMode::NoTrade);
+
+        for bad in [
+            "[event_rule]\ncategories = []\npre_hours = 1\npost_hours = 1\n",
+            "[event_rule]\ncategories = [\"fomc\"]\npre_hours = 0\npost_hours = 0\n",
+            "[event_rule]\ncategories = [\"fomc\"]\npre_hours = 1\npost_hours = 1\nmode = \"pause\"\n",
+            "[anomaly_rule]\nlookback = 0\nmultiplier = \"3\"\n",
+            "[anomaly_rule]\nlookback = 10\nmultiplier = \"0\"\n",
+            "[anomaly_rule]\nlookback = 10\nmultiplier = \"3\"\naction = \"skip_day\"\n",
+        ] {
+            let y = format!("{BASE}\n{bad}");
+            assert!(
+                RunFile::parse(&y).unwrap().to_run_config(None).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

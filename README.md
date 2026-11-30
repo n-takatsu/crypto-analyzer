@@ -53,6 +53,13 @@ target/release/crypto-analyzer compare --peers-of 1 --out compare.csv
 # 8. デモ運用（実時間で判断し、公開 API の板で約定を模擬する。API キー不要、Ctrl+C で中断）
 target/release/crypto-analyzer paper --config examples/run.hold_btc.example.toml
 target/release/crypto-analyzer book-stats --exchange bitbank --pair btc_jpy --notional 50000
+
+# 9. 市場イベントを登録して、成績を切り分ける・売買ルールの有無を比べる
+target/release/crypto-analyzer catalog import catalog/market_events.toml   # examples/market_events.template.toml を記入して
+target/release/crypto-analyzer backtest --config run.local.toml            # [event_rule]・[anomaly_rule] なし
+target/release/crypto-analyzer backtest --config run.rules.local.toml      # 同じ設定に [event_rule] などを加えたもの
+target/release/crypto-analyzer report --run 2                              # 見送りの回数と、イベント期間との切り分けを表示
+target/release/crypto-analyzer compare --rule-peers-of 1
 ```
 
 データベースの既定の場所は `data/crypto-analyzer.db`（`--db` で変更可）。閲覧ツール（Datasette など）では読み取り専用で開くこと。
@@ -64,4 +71,5 @@ target/release/crypto-analyzer book-stats --exchange bitbank --pair btc_jpy --no
 - 実装済み（#5）: 利回りサービス（ステーキング・貸出）の条件の取り込み、ロック期間・解除待ち・途中解約、報酬・貸借料の付与と年別の所得、利確分の移し先としての貸出、取引所破綻時に保全されない評価額の記録、実行の比較（`compare`）
 - 実装済み（#6）: GMOコイン公開 API からのローソク足取得、取引所ごとの条件ファイルのひな形、取引所・手数料体系だけを変えた実行の比較（`compare --peers-of`、CSV 出力）
 - 実装済み（#12）: 板を使ったデモ運用（`paper`。公開 API の板で約定を模擬し、約定時の板を記録）、記録した板の集計（`book-stats`）
-- 予定: 市場イベントの切り分け、ストレスシナリオ
+- 実装済み（#14）: 市場イベントの登録と成績の切り分け（`report`）、予定イベントの前後の売買の見送り・指標からの除外（`[event_rule]`）、異常な値動きの検出による見送り（`[anomaly_rule]`）、ルールの有無だけを変えた実行の比較（`compare --rule-peers-of`）
+- 予定: ストレスシナリオ（#15）、閲覧ツールの選定と接続（#16）、デモ運用の長期稼働（#17）

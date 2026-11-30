@@ -25,6 +25,10 @@ pub struct RunRecord<'a> {
     pub exec_model_json: String,
     pub sweep_json: Option<String>,
     pub yield_json: Option<String>,
+    /// 予定イベントのルール（`runs.event_rule_json`）。
+    pub event_rule_json: Option<String>,
+    /// 異常な値動きの検出ルール（`runs.anomaly_rule_json`）。
+    pub anomaly_rule_json: Option<String>,
     pub initial_jpy: Decimal,
     pub code_version: Option<&'a str>,
     pub data_from: Timestamp,
@@ -38,8 +42,10 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
     conn.execute(
         "INSERT INTO runs (mode, exchange, watchlist_id, strategy, params_json, fee_mode, fee_exchange,
                            fee_override_json, exec_model_json, sweep_json, initial_jpy, code_version,
-                           data_from, data_to, split_role, parent_run_id, started_at, status, note, yield_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18, ?19)",
+                           data_from, data_to, split_role, parent_run_id, started_at, status, note, yield_json,
+                           event_rule_json, anomaly_rule_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18, ?19,
+                 ?20, ?21)",
         params![
             r.mode,
             r.exchange,
@@ -60,6 +66,8 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
             chrono::Utc::now().timestamp_millis(),
             r.note,
             r.yield_json,
+            r.event_rule_json,
+            r.anomaly_rule_json,
         ],
     )?;
     Ok(conn.last_insert_rowid())

@@ -6,6 +6,7 @@
 pub mod clock;
 pub mod config;
 pub mod grid;
+pub mod rules;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -38,7 +39,10 @@ use crate::strategy::{CostView, HoldingView, MarketView, Strategy, Target};
 use crate::{Error, Result};
 
 pub use clock::{Clock, HistoricalClock, RealtimeClock};
-pub use config::{ExecModel, FeeMode, OnExit, RunConfig, SweepConfig, YieldConfig};
+pub use config::{
+    AnomalyRule, EventRule, EventRuleMode, ExecModel, FeeMode, OnExit, RunConfig, SweepConfig,
+    YieldConfig,
+};
 
 const BTC: &str = "BTC";
 
@@ -181,6 +185,13 @@ impl BookSource for NoBooks {
     fn order_book(&self, pair: &str) -> Result<crate::market_data::book::OrderBook> {
         Err(Error::Invalid(format!("{pair} の板の取得元がありません")))
     }
+}
+
+/// ルールで判断を見送るときに記録する内容。
+struct RuleSkip {
+    action: &'static str,
+    scores: serde_json::Value,
+    reason: String,
 }
 
 /// デモで判断時刻の足を待った結果。
@@ -471,6 +482,16 @@ impl<'a> Runner<'a> {
                 exec_model_json: self.cfg.exec_model.to_json().to_string(),
                 sweep_json: self.cfg.sweep.as_ref().map(|s| s.to_json().to_string()),
                 yield_json: self.cfg.yield_cfg.as_ref().map(|y| y.to_json().to_string()),
+                event_rule_json: self
+                    .cfg
+                    .event_rule
+                    .as_ref()
+                    .map(|r| r.to_json().to_string()),
+                anomaly_rule_json: self
+                    .cfg
+                    .anomaly_rule
+                    .as_ref()
+                    .map(|r| r.to_json().to_string()),
                 initial_jpy: self.cfg.initial_jpy,
                 code_version: self.cfg.code_version.as_deref(),
                 data_from: self.cfg.range.from,
@@ -908,6 +929,7 @@ impl<'a> Runner<'a> {
 
     fn tick(&mut self, t: Timestamp) -> Result<()> {
         let prices = self.prices(t);
+        let mut skipped_by_rule = false;
 
         // 0. 利回りサービス: 報酬・貸借料の付与、満期返還、解除完了。
         self.process_yield(t, &prices)?;
@@ -1010,14 +1032,27 @@ impl<'a> Runner<'a> {
                 None,
                 "保有銘柄が取引停止中",
             )?;
+        } else if let Some(skip) = self.rule_skip(t, &sellable)? {
+            // 4a. 予定イベント・異常な値動きのルールで見送る（戦略も注文の組み立ても呼ばない、§13）。
+            self.decision(
+                t,
+                primary.as_deref(),
+                &[],
+                &skip.scores,
+                skip.action,
+                None,
+                &skip.reason,
+            )?;
+            skipped_by_rule = true;
         } else {
             // 4. 通常の判断。
             self.normal_decision(t, &prices, &sellable)?;
         }
 
-        // 5. 利確分の移送。
+        // 5. 利確分の移送。ルールで見送った判断時刻は、保有中の BTC の移送だけを行い、
+        //    移送のための買い（注文）は出さない（§6、§13）。
         if self.cfg.sweep.is_some() {
-            self.sweep(t)?;
+            self.sweep(t, !skipped_by_rule)?;
         }
 
         // 6. 比較基準。
@@ -1405,6 +1440,78 @@ impl<'a> Runner<'a> {
         )
     }
 
+    /// 予定イベント（`no_trade`）・異常な値動きのルールで、この判断時刻の売買を見送るか（§13.2、§13.3）。
+    /// 予定イベントを先に調べる。見送るなら、記録する action・指標・理由を返す。
+    fn rule_skip(&self, t: Timestamp, sellable: &[Asset]) -> Result<Option<RuleSkip>> {
+        if let Some(r) = &self.cfg.event_rule
+            && r.mode == EventRuleMode::NoTrade
+        {
+            let hits = rules::events_around(self.catalog, r, t);
+            if !hits.is_empty() {
+                let events: Vec<serde_json::Value> = hits
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "market_event_id": e.id,
+                            "category": e.category,
+                            "title": e.title,
+                            "ts": e.ts.ms(),
+                        })
+                    })
+                    .collect();
+                let names: Vec<String> = hits
+                    .iter()
+                    .map(|e| format!("{}（{}）", e.title, e.ts.to_jst_string()))
+                    .collect();
+                return Ok(Some(RuleSkip {
+                    action: "skipped_event",
+                    scores: json!({ "events": events }),
+                    reason: format!(
+                        "予定イベント {} の前 {} 時間〜後 {} 時間のため見送り",
+                        names.join("、"),
+                        r.pre_hours,
+                        r.post_hours
+                    ),
+                }));
+            }
+        }
+        if let Some(r) = &self.cfg.anomaly_rule {
+            // 購入対象の銘柄と、売却可能な保有銘柄の値動きを調べる（銘柄名順）
+            let mut assets: BTreeSet<Asset> = self.universe(t)?.into_iter().collect();
+            assets.extend(sellable.iter().cloned());
+            let mut found = serde_json::Map::new();
+            for a in &assets {
+                let Some(s) = self.series.get(a) else {
+                    continue;
+                };
+                if let Some(x) = rules::detect_anomaly(&s.candles[..s.visible(t)], r) {
+                    found.insert(
+                        a.clone(),
+                        json!({
+                            "change": fmt_dec(x.change.round_dp(8)),
+                            "avg_abs_change": fmt_dec(x.avg_abs_change.round_dp(8)),
+                        }),
+                    );
+                }
+            }
+            if !found.is_empty() {
+                let names: Vec<&str> = found.keys().map(|k| k.as_str()).collect();
+                let reason = format!(
+                    "{} の直前の足の変化率が、過去 {} 本の平均の {} 倍を超えたため見送り",
+                    names.join("、"),
+                    r.lookback,
+                    r.multiplier
+                );
+                return Ok(Some(RuleSkip {
+                    action: "skipped_anomaly",
+                    scores: json!({ "anomalies": found }),
+                    reason,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     fn normal_decision(
         &mut self,
         t: Timestamp,
@@ -1448,13 +1555,49 @@ impl<'a> Runner<'a> {
             asset: primary.clone(),
             locked_until,
         };
-        let visible: HashMap<&str, &[Candle]> = self
-            .series
-            .iter()
-            .map(|(a, s)| (a.as_str(), &s.candles[..s.visible(t)]))
-            .collect();
+        // 予定イベントの前後に重なる足を指標の計算から外す（exclude_from_signal、§13.2）。
+        // 戦略が使うのは最新の warmup_bars 本までなので、範囲外の足がその本数そろうまでを渡す。
+        let windows = match &self.cfg.event_rule {
+            Some(r) if r.mode == EventRuleMode::ExcludeFromSignal => {
+                rules::exclusion_windows(self.catalog, r, t)
+            }
+            _ => Vec::new(),
+        };
+        let need = self.strategy.warmup_bars().max(1);
+        let iv = self.cfg.interval;
+        let filtered: HashMap<&str, (Vec<Candle>, usize)> = if windows.is_empty() {
+            HashMap::new()
+        } else {
+            self.series
+                .iter()
+                .map(|(a, s)| {
+                    (
+                        a.as_str(),
+                        rules::signal_tail(&s.candles[..s.visible(t)], iv, &windows, need),
+                    )
+                })
+                .collect()
+        };
+        let visible: HashMap<&str, &[Candle]> = if windows.is_empty() {
+            self.series
+                .iter()
+                .map(|(a, s)| (a.as_str(), &s.candles[..s.visible(t)]))
+                .collect()
+        } else {
+            filtered
+                .iter()
+                .map(|(a, (c, _))| (*a, c.as_slice()))
+                .collect()
+        };
+        let excluded_bars = filtered.get(BTC).map(|(_, n)| *n).unwrap_or_default();
         let view = MarketView::new(t, &universe, visible);
-        let decision = self.strategy.decide(&view, &holding, &costs);
+        let mut decision = self.strategy.decide(&view, &holding, &costs);
+        if excluded_bars > 0 {
+            decision.reason = format!(
+                "{}（予定イベントの前後に重なる足 {excluded_bars} 本を指標から除外）",
+                decision.reason
+            );
+        }
 
         // 購入対象にない銘柄は買わない（戦略の誤りから守る）。
         let target = match &decision.target {
@@ -1636,7 +1779,8 @@ impl<'a> Runner<'a> {
     /// 移し先が `lending` の場合は送金せず、BTC の貸出に回す（送金手数料なし）。貸し出した分は
     /// 取引所内の評価額に含めるが、元手との比較からは外す（次の移送の判定で二重に数えない）。
     /// その時点で使える BTC の貸出の条件がなければ見送る。
-    fn sweep(&mut self, t: Timestamp) -> Result<()> {
+    /// `allow_order` が false なら、注文を伴う経路（JPY 待機中に BTC を買って移送する）は行わない。
+    fn sweep(&mut self, t: Timestamp, allow_order: bool) -> Result<()> {
         let Some(cfg) = self.cfg.sweep.clone() else {
             return Ok(());
         };
@@ -1699,6 +1843,9 @@ impl<'a> Runner<'a> {
 
         let did = if sellable.is_empty() {
             // JPY 待機中: 超過分で BTC を買ってから移送する。買う前に移送できる数量を見積もる。
+            if !allow_order {
+                return Ok(());
+            }
             let budget = excess.min(self.portfolio.jpy);
             let model = self.cfg.exec_model.for_pair(self.pair(BTC)?);
             let ctx = self.exec_ctx(BTC, t, model)?;
@@ -1997,6 +2144,8 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
             code_version: None,
             unsupported: vec![],
             parent_run_id: None,
+            event_rule: None,
+            anomaly_rule: None,
         };
         let mut strategy = HoldStrategy::new("NONE");
         let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
@@ -2014,6 +2163,8 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
                 exec_model_json: "{}".into(),
                 sweep_json: None,
                 yield_json: None,
+                event_rule_json: None,
+                anomaly_rule_json: None,
                 initial_jpy: dec("20000"),
                 code_version: None,
                 data_from: cfg.range.from,
@@ -2044,7 +2195,13 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
             "端数は売却対象外"
         );
 
-        runner.sweep(t).unwrap();
+        // ルールで見送った判断時刻（注文を出さない）では、買ってから移送する経路は使わない
+        runner.sweep(t, false).unwrap();
+        let count = |sql: &str| -> i64 { db.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM transfers"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM orders"), 0);
+
+        runner.sweep(t, true).unwrap();
 
         let transfers: i64 = db
             .conn()
@@ -2146,6 +2303,8 @@ members = [
             code_version: None,
             unsupported: vec![],
             parent_run_id: None,
+            event_rule: None,
+            anomaly_rule: None,
         };
         let mut strategy = HoldStrategy::new("BTC");
         let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
@@ -2163,6 +2322,8 @@ members = [
                 exec_model_json: "{}".into(),
                 sweep_json: None,
                 yield_json: None,
+                event_rule_json: None,
+                anomaly_rule_json: None,
                 initial_jpy: dec("10000"),
                 code_version: None,
                 data_from: cfg.range.from,

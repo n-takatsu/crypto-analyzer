@@ -1,0 +1,38 @@
+# 市場イベント（経済指標の発表・政策・要人の発言など）の条件ファイルのひな形。
+#
+# 日時は必ず公式の発表（各国の統計機関・中央銀行の公表日程など）で確認して記入すること。
+# 「要確認」のまま取り込むとエラーになる。本ツールはイベントの日程を持たない。
+#
+# 取り込み:
+#   crypto-analyzer catalog import catalog/market_events.toml
+#
+# 使い方（docs/architecture.md §13）:
+# - 成績の切り分け（report の「イベント期間との切り分け」）: 予定・予定外の両方を使う。
+#   window_from〜window_to を「イベント期間」とみなす。
+# - 売買ルール（実行設定の [event_rule]）: schedule_type = "scheduled" で、known_at（日程が公表された時刻）が
+#   判断時刻以前のものだけを使う。known_at を省くと売買ルールには使わない。
+# - 予定外のイベント（unscheduled）は発生後に登録するため、成績の切り分けにだけ使う。
+#
+# 時刻は "2024-01-31T19:00:00Z"（UTC）や "2024-02-01"（JST の 0 時）の形で書く。
+
+# 予定イベントの例（米国の金融政策の発表など）
+[[market_events]]
+ts = "要確認"                 # 発表の時刻
+schedule_type = "scheduled"
+category = "fomc"             # 実行設定の event_rule.categories で指定する名前
+title = "要確認"
+region = "US"
+known_at = "要確認"           # 日程が公表された時刻（売買ルールはこの時刻以降の判断でだけ使う）
+window_from = "要確認"        # 成績の切り分けでイベント期間とみなす範囲 [window_from, window_to)
+window_to = "要確認"
+source_url = "要確認"
+
+# 予定外のイベントの例（発生後に登録する。売買ルールには使わない）
+[[market_events]]
+ts = "要確認"
+schedule_type = "unscheduled"
+category = "executive_order"
+title = "要確認"
+region = "US"
+window_from = "要確認"
+window_to = "要確認"

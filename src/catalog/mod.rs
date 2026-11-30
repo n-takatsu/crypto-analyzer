@@ -151,8 +151,23 @@ struct WatchMember {
 }
 
 /// 条件の読み取り口。
+/// 市場イベント（`market_events`）のうち、売買ルールに使う項目。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarketEvent {
+    pub id: i64,
+    /// 発表・発生時刻。
+    pub ts: Timestamp,
+    /// 予定イベントなら true。
+    pub scheduled: bool,
+    pub category: String,
+    pub title: String,
+    /// 日程が公表された時刻（予定イベントのみ）。
+    pub known_at: Option<Timestamp>,
+}
+
 #[derive(Debug, Default)]
 pub struct Catalog {
+    market_events: Vec<MarketEvent>,
     instruments: HashMap<(ExchangeId, Asset), InstrumentInfo>,
     fees: HashMap<ExchangeId, Vec<Period<FeeRow>>>,
     withdrawal_fees: HashMap<(ExchangeId, Asset), Vec<Period<WithdrawalFee>>>,
@@ -363,6 +378,24 @@ impl Catalog {
                 });
             }
         }
+        let mut stmt = conn.prepare(
+            "SELECT market_event_id, ts, schedule_type, category, title, known_at
+             FROM market_events ORDER BY ts, market_event_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MarketEvent {
+                id: r.get(0)?,
+                ts: Timestamp(r.get(1)?),
+                scheduled: r.get::<_, String>(2)? == "scheduled",
+                category: r.get(3)?,
+                title: r.get(4)?,
+                known_at: r.get::<_, Option<i64>>(5)?.map(Timestamp),
+            })
+        })?;
+        for row in rows {
+            c.market_events.push(row?);
+        }
+
         Ok(c)
     }
 
@@ -514,6 +547,15 @@ impl Catalog {
 
     pub fn watchlist_id(&self, name: &str) -> Option<i64> {
         self.watchlists.get(name).map(|(id, _)| *id)
+    }
+
+    /// 判断時刻 t の売買ルールに使える市場イベント: 予定イベント（`scheduled`）のうち、
+    /// 日程が t までに公表されたもの（`known_at <= t`）。予定外のイベントと、日程の公表時刻が
+    /// 未登録のイベントは含めない（判断時点より後の情報を使わないため、docs/architecture.md §13.2）。
+    pub fn scheduled_events_known_at(&self, t: Timestamp) -> impl Iterator<Item = &MarketEvent> {
+        self.market_events
+            .iter()
+            .filter(move |e| e.scheduled && e.known_at.is_some_and(|k| k <= t))
     }
 
     /// 時刻 t に銘柄リストに含まれている銘柄（重複なし、名前順）。

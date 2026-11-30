@@ -228,6 +228,8 @@ fn config() -> RunConfig {
         code_version: None,
         unsupported: vec![],
         parent_run_id: None,
+        event_rule: None,
+        anomaly_rule: None,
     }
 }
 
