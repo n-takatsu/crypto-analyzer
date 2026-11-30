@@ -93,6 +93,17 @@ impl Phased {
                 ));
             }
             prev = Some(from);
+            // 入金をやめた後に「続ける」段階を置いても、入金の予定は戻らない（やめた時点で捨てる）
+            if p.deposits == DepositsAfter::Continue
+                && phases[1..i]
+                    .iter()
+                    .any(|q| q.deposits == DepositsAfter::Stop)
+            {
+                return Err(Error::Invalid(format!(
+                    "{} 番目の段階に deposits = \"continue\" は使えません（前の段階で入金をやめています。続ける場合は前の段階も continue にしてください）",
+                    i + 1
+                )));
+            }
             if p.strategy.deposit_plan().is_some() {
                 return Err(Error::Invalid(format!(
                     "{} 番目の段階に積立は使えません（積立は最初の段階だけ）",
@@ -268,6 +279,27 @@ mod tests {
             },
         });
         assert!(Phased::new(vec![phase(None), bad]).is_err());
+        // 入金をやめた後に続ける段階は置けない（続けてからやめるのはよい）
+        let with = |d: DepositsAfter, from: &str| Phase {
+            deposits: d,
+            ..phase(Some(from))
+        };
+        let e = Phased::new(vec![
+            phase(None),
+            with(DepositsAfter::Stop, "2024-02-01"),
+            with(DepositsAfter::Continue, "2024-03-01"),
+        ])
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("\"continue\" は使えません"), "{e}");
+        assert!(
+            Phased::new(vec![
+                phase(None),
+                with(DepositsAfter::Continue, "2024-02-01"),
+                with(DepositsAfter::Stop, "2024-03-01"),
+            ])
+            .is_ok()
+        );
 
         let mut p = Phased::new(vec![
             phase(None),

@@ -332,6 +332,33 @@ fn postpone_until_a_date_switches_there_without_recheck() {
     let pp = &p.postponements[0];
     assert!(pp.unrealized_at_start_jpy < Decimal::ZERO);
     assert!(pp.worst_unrealized_jpy.unwrap() <= pp.unrealized_at_start_jpy);
+    // 延期を始めた判断時刻の後の記録に含み損が残らない場合（元の段階が売った場合など）も、
+    // 延期を始めた時点の含み損益を最低値に含める
+    db.conn()
+        .execute(
+            "UPDATE equity_snapshots SET unrealized_pnl_jpy = '0' WHERE run_id = ?1",
+            [r.run_id],
+        )
+        .unwrap();
+    let p2 = report::phases::phase_report(db.conn(), r.run_id, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        p2.postponements[0].worst_unrealized_jpy,
+        Some(pp.unrealized_at_start_jpy)
+    );
+    // 途中で止まった実行は、途中までの記録であることを示す
+    db.conn()
+        .execute(
+            "UPDATE runs SET status = 'aborted' WHERE run_id = ?1",
+            [r.run_id],
+        )
+        .unwrap();
+    let summary = report::summary(db.conn(), r.run_id).unwrap();
+    assert!(
+        summary.contains("実行は aborted で終わっています"),
+        "{summary}"
+    );
     let summary = report::summary(db.conn(), r.run_id).unwrap();
     assert!(
         summary

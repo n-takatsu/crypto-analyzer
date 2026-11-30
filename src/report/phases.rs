@@ -84,6 +84,8 @@ pub struct PhaseReport {
     pub segments: Vec<Segment>,
     pub postponements: Vec<Postponement>,
     pub unswitched: Vec<Unswitched>,
+    /// 実行の状態（`runs.status`）。`finished` 以外なら途中までの記録。
+    pub status: String,
 }
 
 impl PhaseReport {
@@ -333,6 +335,8 @@ pub fn phase_report(
                     }
             })
             .map(|s| s.unrealized)
+            // 延期を始めた判断時刻に元の段階が売ると、その後の記録には含み損が残らないため、開始時点の値も比べる
+            .chain(std::iter::once(p.unrealized_at_start_jpy))
             .min();
     }
 
@@ -360,10 +364,15 @@ pub fn phase_report(
             });
         }
     }
+    let status: String =
+        conn.query_row("SELECT status FROM runs WHERE run_id = ?1", [run_id], |r| {
+            r.get(0)
+        })?;
     Ok(Some(PhaseReport {
         segments,
         postponements,
         unswitched,
+        status,
     }))
 }
 
@@ -384,6 +393,12 @@ fn signed_yen(v: Decimal) -> String {
 pub fn summary_lines(r: &PhaseReport) -> String {
     let mut s =
         String::from("段階ごとの成績（入金を除いた時間加重の損益率。切替の判断時刻で区切る）:\n");
+    if r.status != "finished" {
+        s.push_str(&format!(
+            "  ※ 実行は {} で終わっています（途中までの記録です。「延期中」「期間内に切り替えなし」は中断した時点までの状態です）\n",
+            r.status
+        ));
+    }
     for g in &r.segments {
         s.push_str(&format!(
             "  段階 {}（{}）: {} から{}  損益率 {}  入金 {}  損益 {}\n",
