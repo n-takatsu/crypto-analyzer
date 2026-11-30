@@ -170,7 +170,8 @@ pub struct MarketEvent {
 
 /// 市場イベントの写しの要約値（`runs.market_events_digest`）。イベントがなければ `None`。
 ///
-/// 全項目を決まった順（ID 順）に並べた文字列の FNV-1a（64 ビット）。改ざんの検出ではなく、
+/// 全項目を決まった順（ID 順）に JSON の配列にした文字列の FNV-1a（64 ビット）。JSON にすることで、
+/// 文字列に区切り文字が含まれても項目の境界が一意に決まる。改ざんの検出ではなく、
 /// 実行どうしで同じ版のイベントを使ったかを比べるためのもの。
 pub fn market_events_digest(events: &[MarketEvent]) -> Option<String> {
     if events.is_empty() {
@@ -178,23 +179,26 @@ pub fn market_events_digest(events: &[MarketEvent]) -> Option<String> {
     }
     let mut sorted: Vec<&MarketEvent> = events.iter().collect();
     sorted.sort_by_key(|e| e.id);
+    let rows: Vec<serde_json::Value> = sorted
+        .iter()
+        .map(|e| {
+            serde_json::json!([
+                e.id,
+                e.ts.ms(),
+                e.scheduled,
+                e.category,
+                e.title,
+                e.known_at.map(|k| k.ms()),
+                e.window_from.ms(),
+                e.window_to.ms()
+            ])
+        })
+        .collect();
+    let text = serde_json::Value::Array(rows).to_string();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for e in sorted {
-        let line = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}\n",
-            e.id,
-            e.ts.ms(),
-            e.scheduled,
-            e.category,
-            e.title,
-            e.known_at.map(|k| k.ms().to_string()).unwrap_or_default(),
-            e.window_from.ms(),
-            e.window_to.ms()
-        );
-        for b in line.bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+    for b in text.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     Some(format!("{h:016x}"))
 }
@@ -946,5 +950,29 @@ fee_currency = "BTC"
             c.withdrawal_fee_at("ex", "BTC", t("2024-05-01")).unwrap().0,
             dec("0.0006")
         );
+    }
+
+    #[test]
+    fn digest_keeps_field_boundaries() {
+        let ev = |category: &str, title: &str| MarketEvent {
+            id: 1,
+            ts: Timestamp(0),
+            scheduled: true,
+            category: category.into(),
+            title: title.into(),
+            known_at: None,
+            window_from: Timestamp(0),
+            window_to: Timestamp(1),
+        };
+        // 区切り文字を含む値でも、項目が違えば要約値も違う
+        assert_ne!(
+            market_events_digest(&[ev("fomc", "x|y")]),
+            market_events_digest(&[ev("fomc|x", "y")])
+        );
+        assert_eq!(
+            market_events_digest(&[ev("fomc", "x")]),
+            market_events_digest(&[ev("fomc", "x")])
+        );
+        assert_eq!(market_events_digest(&[]), None);
     }
 }

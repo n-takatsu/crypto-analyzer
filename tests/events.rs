@@ -719,3 +719,33 @@ fn editing_market_events_later_does_not_change_recorded_runs() {
     // 使ったイベントの版が違う実行は、ルールの比較に並べない
     assert_eq!(report::rule_peers(db.conn(), first).unwrap(), vec![first]);
 }
+
+#[test]
+fn benchmarks_ignore_the_event_rule() {
+    // 期間全体が予定イベントの前の範囲に入り、指標から外すと本体は判断に使える足が 1 本もない
+    let long = r#"
+[[market_events]]
+ts = "2024-02-04"
+schedule_type = "scheduled"
+category = "fomc"
+title = "L"
+known_at = "2023-12-01"
+window_from = "2024-02-04"
+window_to = "2024-02-05"
+"#;
+    let (db, catalog) = setup(long, None);
+    let cfg = config(
+        Some(fomc_rule(24 * 60, 24, EventRuleMode::ExcludeFromSignal)),
+        None,
+    );
+    let (run_id, _) = run(&db, &catalog, "BTC", 3, &cfg);
+    // 本体は BTC を購入対象にできず、約定しない
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM fills WHERE run_id = ?1", run_id),
+        0
+    );
+    // 比較基準（BTC の保有）にはルールを当てず、最初の判断時刻に買って値上がりを反映する
+    let m = report::metrics(db.conn(), run_id).unwrap();
+    let hold_btc = m.benchmark("hold:BTC").unwrap();
+    assert!(hold_btc > dec("60000"), "{hold_btc}");
+}

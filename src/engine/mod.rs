@@ -937,16 +937,32 @@ impl<'a> Runner<'a> {
     fn bar_deficits(&self, s: &Series, t: Timestamp) -> (usize, usize) {
         let windows = signal_windows(self.cfg, self.catalog, t);
         let need = history_need(self.cfg, self.strategy.warmup_bars(), &windows);
-        need.deficits(&s.candles, self.cfg.interval, t)
+        // t までに確定した足だけを渡す（バックテストでは期間の終わりまでの足を持っているため）
+        need.deficits(&s.candles[..s.visible(t)], self.cfg.interval, t)
     }
 
     /// 銘柄リスト以外の購入可否の条件（本体と比較基準で共通）: ローソク足があり、
     /// 判断に必要な本数が確定済みで、上場状態が取引可能（廃止発表・停止・廃止でない）。
+    ///
+    /// 本体は、戦略の必要本数を指標から外す足を除いた本数で数える（市場イベントのルール）。
+    /// 比較基準にはルールを当てないので、確定済みの本数で数える（`tradable_for_benchmark`）。
     fn tradable(&self, asset: &str, t: Timestamp) -> bool {
+        self.tradable_with(asset, t, true)
+    }
+
+    fn tradable_for_benchmark(&self, asset: &str, t: Timestamp) -> bool {
+        self.tradable_with(asset, t, false)
+    }
+
+    fn tradable_with(&self, asset: &str, t: Timestamp, apply_rules: bool) -> bool {
         self.series.get(asset).is_some_and(|s| {
-            // 戦略の必要本数（指標から外す足を除いた本数）がそろっていること（ルールがなければ確定済みの本数）。
+            let enough = if apply_rules {
+                self.bar_deficits(s, t).1 == 0
+            } else {
+                s.visible(t) >= self.strategy.warmup_bars().max(1)
+            };
             // デモでは、判断時刻に確定した最新の足がない（取得に失敗した）銘柄は古い足で判断しない
-            self.bar_deficits(s, t).1 == 0 && (!self.paper || s.close_times.last() == Some(&t))
+            enough && (!self.paper || s.close_times.last() == Some(&t))
         }) && self.listing(asset, t) == ListingStatus::Active
     }
 
@@ -1637,6 +1653,10 @@ impl<'a> Runner<'a> {
                 let Some(s) = self.series.get(a) else {
                     continue;
                 };
+                // デモで判断時刻の足を取得できなかった銘柄（古い足のまま）は、古い値動きで見送らない
+                if self.paper && s.close_times.last() != Some(&t) {
+                    continue;
+                }
                 if let Some(x) = rules::detect_anomaly(&s.candles[..s.visible(t)], r) {
                     found.insert(
                         a.clone(),
@@ -2163,8 +2183,9 @@ impl<'a> Runner<'a> {
                         }
                         _ => {}
                     }
-                    // 本体と同じ購入可否の判定。一時的に買えない（停止中・上場前・足が足りない）なら次の tick に持ち越す。
-                    if !self.tradable(&a, t) {
+                    // 本体と同じ購入可否の判定（市場イベントのルールは当てない）。一時的に買えない
+                    // （停止中・上場前・足が足りない）なら次の tick に持ち越す。
+                    if !self.tradable_for_benchmark(&a, t) {
                         b.pending.push(a);
                         continue;
                     }
