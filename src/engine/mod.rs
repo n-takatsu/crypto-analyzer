@@ -845,11 +845,12 @@ impl<'a> Runner<'a> {
             }
             match self.refresh(opts.candles, t) {
                 Ok(()) => {
-                    // BTC の判断時刻の足に加えて、戦略の必要本数（指標から外す足を除いた本数）と
-                    // 異常な値動きの検出の必要本数がそろうこと。足りないまま判断せず、最後まで
-                    // そろわなければ見送る（取得を広げても長い欠けの先の足に届かない場合を含む）
+                    // 判断時刻の BTC の足と、戦略の必要本数の足が届いていること。指標から外す足を除いた本数や
+                    // 異常な値動きの検出の本数が足りないだけなら判断時刻の処理は進め、通常の判断だけを
+                    // 見送る（廃止に伴う売却は行う。`rule_skip` の skipped_data）
+                    let need = self.strategy.warmup_bars().max(1);
                     let ready = self.series.get(BTC).is_some_and(|s| {
-                        s.close_times.last() == Some(&t) && self.bar_deficits(s, t) == (0, 0)
+                        s.close_times.last() == Some(&t) && s.candles.len() >= need
                     });
                     if ready {
                         return Ok(DataStatus::Ready);
@@ -1576,7 +1577,8 @@ impl<'a> Runner<'a> {
     }
 
     /// 予定イベント（`no_trade`）・異常な値動きのルールで、この判断時刻の売買を見送るか（§13.2、§13.3）。
-    /// 予定イベントを先に調べる。見送るなら、記録する action・指標・理由を返す。
+    /// デモで判断に必要な足が足りない場合も見送る（`skipped_data`）。
+    /// 予定イベント、足の不足、異常な値動きの順に調べる。見送るなら、記録する action・指標・理由を返す。
     fn rule_skip(&self, t: Timestamp, sellable: &[Asset]) -> Result<Option<RuleSkip>> {
         if let Some(r) = &self.cfg.event_rule
             && r.mode == EventRuleMode::NoTrade
@@ -1606,6 +1608,22 @@ impl<'a> Runner<'a> {
                         names.join("、"),
                         r.pre_hours,
                         r.post_hours
+                    ),
+                }));
+            }
+        }
+        // デモで、取得を広げても判断に必要な足が足りない（長い欠けなど）なら、足りないまま判断せずに見送る
+        if self.paper
+            && let Some(s) = self.series.get(BTC)
+        {
+            let (plain, kept) = self.bar_deficits(s, t);
+            if plain > 0 || kept > 0 {
+                return Ok(Some(RuleSkip {
+                    action: "skipped_data",
+                    scores: json!({ "missing_bars": plain.max(kept) }),
+                    reason: format!(
+                        "判断に必要な BTC の足が {} 本足りないため見送り（足の欠けなど）",
+                        plain.max(kept)
                     ),
                 }));
             }

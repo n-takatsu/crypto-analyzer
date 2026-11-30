@@ -303,7 +303,8 @@ CREATE TABLE IF NOT EXISTS decisions (
                         'yield_start',          -- ステーキング・貸出の開始
                         'yield_exit',           -- 解除申請・途中解約
                         'skipped_event',        -- 予定イベント前後のため見送り
-                        'skipped_anomaly'       -- 異常な値動きを検出したため見送り
+                        'skipped_anomaly',      -- 異常な値動きを検出したため見送り
+                        'skipped_data'          -- デモで判断に必要な足が足りないため見送り
                     )),
     target_asset    TEXT,
     reason          TEXT,

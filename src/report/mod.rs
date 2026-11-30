@@ -108,6 +108,8 @@ pub struct RunMetrics {
     pub skipped_event: u64,
     /// 異常な値動きの検出で見送った判断の回数（`skipped_anomaly`）。
     pub skipped_anomaly: u64,
+    /// デモで判断に必要な足が足りず見送った判断の回数（`skipped_data`）。
+    pub skipped_data: u64,
 }
 
 impl RunMetrics {
@@ -258,6 +260,7 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
     let blocked = count_action("blocked")?;
     let skipped_event = count_action("skipped_event")?;
     let skipped_anomaly = count_action("skipped_anomaly")?;
+    let skipped_data = count_action("skipped_data")?;
 
     Ok(RunMetrics {
         run_id,
@@ -289,6 +292,7 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
         anomaly_rule_json,
         skipped_event,
         skipped_anomaly,
+        skipped_data,
     })
 }
 
@@ -550,6 +554,7 @@ pub fn compare_csv<W: Write>(
         "anomaly_rule_json",
         "skipped_event",
         "skipped_anomaly",
+        "skipped_data",
     ])?;
     let d = |v: Option<Decimal>| v.map(|x| x.normalize().to_string()).unwrap_or_default();
     for r in &rows {
@@ -582,6 +587,7 @@ pub fn compare_csv<W: Write>(
             m.anomaly_rule_json.clone().unwrap_or_default(),
             m.skipped_event.to_string(),
             m.skipped_anomaly.to_string(),
+            m.skipped_data.to_string(),
         ])?;
     }
     w.flush()?;
@@ -670,6 +676,12 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
         s.push_str(&format!(
             "予定イベントのルール {r}: 見送り {} 回\n",
             m.skipped_event
+        ));
+    }
+    if m.skipped_data > 0 {
+        s.push_str(&format!(
+            "判断に必要な足が足りず見送った判断 {} 回\n",
+            m.skipped_data
         ));
     }
     if let Some(r) = &m.anomaly_rule_json {
