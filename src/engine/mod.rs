@@ -383,6 +383,10 @@ impl<'a> Runner<'a> {
                         // 起動時の取得も、通信の失敗は再試行する
                         let mut attempt = 0;
                         loop {
+                            // 取得を始める前にも中断の合図を確かめる（起動前に中断された場合は取得しない）
+                            if opts.stop.load(Ordering::SeqCst) {
+                                return Err(Error::Invalid("起動中に中断しました".into()));
+                            }
                             match self.refresh(opts.candles, now) {
                                 Ok(()) => break,
                                 Err(e) if is_retryable(&e) && attempt < opts.retries => {

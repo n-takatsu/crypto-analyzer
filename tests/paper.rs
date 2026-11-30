@@ -249,6 +249,8 @@ struct Opts {
     max_ticks: Option<usize>,
     snapshot_levels: usize,
     books_exchange: &'static str,
+    /// 時刻源を渡さず、実時間の時刻源を使う（起動時の取得を通す）。
+    realtime: bool,
 }
 
 impl Opts {
@@ -262,6 +264,7 @@ impl Opts {
             max_ticks: None,
             snapshot_levels: 5,
             books_exchange: "ex",
+            realtime: false,
         }
     }
 }
@@ -312,7 +315,11 @@ fn try_run_with(
         PaperOptions {
             candles: &candles,
             books: Box::new(Renamed(o.books_exchange, books)),
-            clock: Some(Box::new(clock)),
+            clock: if o.realtime {
+                None
+            } else {
+                Some(Box::new(clock))
+            },
             stop: f.stop.clone(),
             settle: Duration::ZERO,
             retries: o.retries,
@@ -603,5 +610,26 @@ fn invalid_options_are_rejected() {
     ] {
         assert!(try_run_with(&f, &mut s, o).is_err());
     }
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM runs"), 0);
+}
+
+#[test]
+fn stop_before_startup_fetch_does_not_fetch() {
+    let f = fixture();
+    f.stop.store(true, Ordering::SeqCst);
+    let mut s = HoldStrategy::new("BTC");
+    let e = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            realtime: true,
+            retries: 3,
+            ..Opts::new(vec![])
+        },
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("中断"), "{e}");
+    // 取得していないので足は保存されず、実行も登録されない
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM candles"), 0);
     assert_eq!(count(&f.db, "SELECT COUNT(*) FROM runs"), 0);
 }
