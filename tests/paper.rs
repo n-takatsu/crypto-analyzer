@@ -305,6 +305,9 @@ struct Opts {
     /// 取得元が返さない足（`FakeCandles::gaps`）と、それを当てる最初の判断時刻。
     gaps: Vec<i64>,
     gaps_from: Option<Timestamp>,
+    /// 比較基準と期間の終わりを置き換える（再開のテスト用）。
+    benchmarks: Option<Vec<String>>,
+    range_to: Option<Timestamp>,
 }
 
 impl Opts {
@@ -324,6 +327,8 @@ impl Opts {
             event_rule: None,
             gaps: vec![],
             gaps_from: None,
+            benchmarks: None,
+            range_to: None,
         }
     }
 }
@@ -400,10 +405,13 @@ fn try_run_inner(
         locked: f.locked.clone(),
         stop_on_book: o.stop_on_book.map(|n| (n, f.stop.clone())),
     };
+    let base = config();
     let cfg = RunConfig {
         anomaly_rule: o.anomaly.clone(),
         event_rule: o.event_rule.clone(),
-        ..config()
+        benchmarks: o.benchmarks.clone().unwrap_or(base.benchmarks.clone()),
+        range: TimeRange::new(base.range.from, o.range_to.unwrap_or(base.range.to)).unwrap(),
+        ..base
     };
     let opts = PaperOptions {
         candles: &candles,
@@ -2001,16 +2009,137 @@ fn only_one_process_can_claim_a_resume() {
     .unwrap();
     assert_eq!(r.status, "aborted");
     let c = f.db.conn();
+    // 読んだ後に写しが書き換わっていれば（別のプロセスが先に再開して進めた）、切り替えない
+    assert!(!resume_run(c, r.run_id, tick(100), false, tick(1)).unwrap());
     // 1 つ目が切り替えると、2 つ目（running を受け付けない）は切り替えられない
-    assert!(resume_run(c, r.run_id, tick(100), false).unwrap());
-    assert!(!resume_run(c, r.run_id, tick(100), false).unwrap());
+    assert!(resume_run(c, r.run_id, tick(100), false, tick(14)).unwrap());
+    assert!(!resume_run(c, r.run_id, tick(100), false, tick(14)).unwrap());
     // running を受け付ける指定なら切り替えられる（利用者が二重に動いていないことを確かめた場合）
-    assert!(resume_run(c, r.run_id, tick(100), true).unwrap());
+    assert!(resume_run(c, r.run_id, tick(100), true, tick(14)).unwrap());
     // 終わった実行は切り替えない
     c.execute(
         "UPDATE runs SET status = 'finished' WHERE run_id = ?1",
         [r.run_id],
     )
     .unwrap();
-    assert!(!resume_run(c, r.run_id, tick(100), true).unwrap());
+    assert!(!resume_run(c, r.run_id, tick(100), true, tick(14)).unwrap());
+}
+
+/// 再開した実行は、写しを取った判断時刻以前の時刻を処理しない（記録済みの判断を繰り返さない、#17）。
+#[test]
+fn resume_skips_ticks_up_to_the_checkpoint() {
+    let f = fixture();
+    let r = try_run_with(
+        &f,
+        &mut resume_acc("20000"),
+        Opts {
+            stop_after: Some(2),
+            ..Opts::new(vec![tick(1), tick(14), tick(15)])
+        },
+    )
+    .unwrap();
+    f.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    // 時刻源が写しの時刻（tick(14)）とそれより前を返しても処理しない
+    let r2 = try_resume_with(
+        &f,
+        &mut resume_acc("20000"),
+        Opts::new(vec![tick(1), tick(14), tick(15)]),
+        r.run_id,
+        false,
+    )
+    .unwrap();
+    assert_eq!((r2.ticks, r2.missed), (1, 0));
+    // tick(14) の判断は 1 回だけ（再開で繰り返さない）
+    assert_eq!(
+        count(
+            &f.db,
+            &format!(
+                "SELECT COUNT(*) FROM decisions WHERE run_id = {} AND ts = {}",
+                r.run_id,
+                tick(14).ms()
+            )
+        ),
+        1
+    );
+    assert_eq!(
+        rows(
+            &f.db,
+            "SELECT ts FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts",
+            r.run_id
+        ),
+        vec![tick(1).ms(), tick(14).ms(), tick(15).ms()]
+    );
+}
+
+/// 移送済みの BTC・入金の累計が最後の残高の記録と違えば再開しない。lump: のある実行は期間の終わりを変えて再開しない。
+#[test]
+fn resume_checks_deposits_and_the_range_end_for_lump() {
+    let f = fixture();
+    let lump = Some(vec!["cash".to_string(), "lump:BTC".to_string()]);
+    let r = try_run_with(
+        &f,
+        &mut resume_acc("20000"),
+        Opts {
+            stop_after: Some(2),
+            benchmarks: lump.clone(),
+            ..Opts::new(vec![tick(1), tick(14), tick(15)])
+        },
+    )
+    .unwrap();
+    f.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    let resume = |o: Opts| {
+        try_resume_with(&f, &mut resume_acc("20000"), o, r.run_id, false)
+            .err()
+            .map(|e| e.to_string())
+    };
+    // 期間の終わりを変えると拒否する
+    let e = resume(Opts {
+        benchmarks: lump.clone(),
+        range_to: Some(tick(200)),
+        ..Opts::new(vec![tick(15)])
+    })
+    .unwrap();
+    assert!(e.contains("期間の終わり"), "{e}");
+    // 入金の累計が記録と違う
+    for (col, val) in [("deposited_jpy", "1"), ("cold_btc", "0.5")] {
+        let before: String =
+            f.db.conn()
+                .query_row(
+                    &format!("SELECT {col} FROM equity_snapshots WHERE run_id = ?1 AND ts = ?2"),
+                    rusqlite::params![r.run_id, tick(14).ms()],
+                    |x| x.get(0),
+                )
+                .unwrap();
+        let set = |v: &str| {
+            f.db.conn()
+                .execute(
+                    &format!(
+                        "UPDATE equity_snapshots SET {col} = ?3 WHERE run_id = ?1 AND ts = ?2"
+                    ),
+                    rusqlite::params![r.run_id, tick(14).ms(), v],
+                )
+                .unwrap();
+        };
+        set(val);
+        let e = resume(Opts {
+            benchmarks: lump.clone(),
+            ..Opts::new(vec![tick(15)])
+        })
+        .unwrap();
+        assert!(e.contains("一致しません"), "{col}: {e}");
+        set(&before);
+    }
+    // 元の期間の終わりのままなら再開できる
+    let r2 = try_resume_with(
+        &f,
+        &mut resume_acc("20000"),
+        Opts {
+            benchmarks: lump,
+            ..Opts::new(vec![tick(15)])
+        },
+        r.run_id,
+        false,
+    )
+    .unwrap();
+    assert_eq!(r2.status, "finished");
 }

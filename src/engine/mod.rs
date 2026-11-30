@@ -771,6 +771,7 @@ impl<'a> Runner<'a> {
                     self.run_id,
                     self.cfg.range.to,
                     self.resume_force,
+                    self.resumed_from.unwrap_or(Timestamp(i64::MIN)),
                 )? {
                     return Err(Error::Invalid(format!(
                         "実行 {} の状態が変わったため再開できません（別のプロセスが先に再開した可能性があります）",
@@ -790,7 +791,11 @@ impl<'a> Runner<'a> {
             if stopped(&paper) {
                 break;
             }
-            // 再開した実行: 中断していた間の判断時刻は後から埋めず、数だけ示す（#17）
+            // 再開した実行: 写しを取った判断時刻以前は処理しない（記録済みの判断を繰り返さない）
+            if self.resumed_from.is_some_and(|from| t <= from) {
+                continue;
+            }
+            // 中断していた間の判断時刻は後から埋めず、数だけ示す（#17）
             if std::mem::take(&mut first)
                 && let Some(from) = self.resumed_from
             {
@@ -1620,7 +1625,7 @@ impl<'a> Runner<'a> {
         let row = self.conn.query_row(
             "SELECT mode, status, parent_run_id, exchange, watchlist_id, strategy, params_json, fee_mode,
                     fee_exchange, fee_override_json, exec_model_json, sweep_json, yield_json, event_rule_json,
-                    anomaly_rule_json, market_events_digest, tax_json, initial_jpy, interval
+                    anomaly_rule_json, market_events_digest, tax_json, initial_jpy, interval, data_to
              FROM runs WHERE run_id = ?1",
             [id],
             |r| {
@@ -1646,11 +1651,11 @@ impl<'a> Runner<'a> {
                         r.get::<_, Option<String>>(16)?,
                     ],
                     r.get::<_, String>(17)?,
-                    r.get::<_, String>(18)?,
+                    (r.get::<_, String>(18)?, r.get::<_, Option<i64>>(19)?),
                 ))
             },
         );
-        let ([mode, status], parent, head, opt, initial, interval) = match row {
+        let ([mode, status], parent, head, opt, initial, (interval, data_to)) = match row {
             Ok(r) => r,
             Err(rusqlite::Error::QueryReturnedNoRows) => {
                 return Err(Error::NotFound(format!("実行 {id}")));
@@ -1754,6 +1759,13 @@ impl<'a> Runner<'a> {
         };
         let names: BTreeSet<String> = self.benches.iter().map(|b| b.name.clone()).collect();
         check("比較基準", stored == names);
+        // 一括購入の比較基準は、元の期間の終わりまでの入金の予定で始めているため、期間の終わりを変えない
+        if names.iter().any(|b| b.starts_with("lump:")) && data_to != Some(self.cfg.range.to.ms()) {
+            diffs.push(
+                "期間の終わり（比較基準 lump: は元の期間の入金の予定で始めているため、--until を変えて再開できません）"
+                    .to_string(),
+            );
+        }
         if !diffs.is_empty() {
             return Err(Error::Invalid(format!(
                 "実行 {id} と設定が違うため再開できません（違う項目: {}）",
@@ -1762,22 +1774,37 @@ impl<'a> Runner<'a> {
         }
 
         // 写しが最後の残高の記録と一致するか
-        let last: Option<(i64, String, String, String)> = self
+        type Last = (i64, String, String, String, String, String);
+        let last: Option<Last> = self
             .conn
             .query_row(
-                "SELECT ts, jpy_balance, holdings_json, locked_json FROM equity_snapshots
-                 WHERE run_id = ?1 ORDER BY ts DESC LIMIT 1",
+                "SELECT ts, jpy_balance, holdings_json, locked_json, cold_btc, deposited_jpy
+                 FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts DESC LIMIT 1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
         let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).ok();
-        let matches = last.as_ref().is_some_and(|(lts, jpy, holdings, locked)| {
-            *lts == ts
-                && crate::domain::parse_dec(jpy).ok() == Some(cp.portfolio.jpy)
-                && parse(holdings) == Some(cp.portfolio.holdings_json())
-                && parse(locked) == Some(cp.portfolio.locked_json())
-        });
+        let dec = |s: &str| crate::domain::parse_dec(s).ok();
+        let matches = last
+            .as_ref()
+            .is_some_and(|(lts, jpy, holdings, locked, cold, deposited)| {
+                *lts == ts
+                    && dec(jpy) == Some(cp.portfolio.jpy)
+                    && parse(holdings) == Some(cp.portfolio.holdings_json())
+                    && parse(locked) == Some(cp.portfolio.locked_json())
+                    && dec(cold) == Some(cp.portfolio.cold_qty(BTC))
+                    && dec(deposited) == Some(cp.deposited_jpy)
+            });
         if !matches {
             return Err(Error::Invalid(format!(
                 "実行 {id} の状態の写しが、最後の残高の記録と一致しません（再開できません）"

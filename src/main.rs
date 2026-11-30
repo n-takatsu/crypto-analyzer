@@ -22,6 +22,7 @@ use crypto_analyzer::market_data;
 use crypto_analyzer::report;
 use crypto_analyzer::storage::{Db, candles::upsert_candles};
 use crypto_analyzer::strategy::Strategy;
+use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
 
 #[derive(Parser)]
@@ -247,24 +248,27 @@ fn init_logging(path: Option<&PathBuf>) -> Result<()> {
         None => None,
     };
     struct Tee(Option<Arc<Mutex<File>>>);
-    impl Write for Tee {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            io::stderr().write_all(buf)?;
-            if let Some(f) = &self.0 {
-                f.lock()
-                    .map_err(|_| io::Error::other("ログファイルのロックに失敗しました"))?
-                    .write_all(buf)?;
+    impl Tee {
+        fn with_file(&self, op: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+            match &self.0 {
+                None => Ok(()),
+                Some(f) => op(&mut *f
+                    .lock()
+                    .map_err(|_| io::Error::other("ログファイルのロックに失敗しました"))?),
             }
-            Ok(buf.len())
+        }
+    }
+    impl Write for Tee {
+        // 片方が失敗しても、もう片方には書く（標準エラー出力が閉じても、ログファイルには残す）
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let err = io::stderr().write_all(buf);
+            let file = self.with_file(|f| f.write_all(buf));
+            err.and(file).map(|()| buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
-            io::stderr().flush()?;
-            if let Some(f) = &self.0 {
-                f.lock()
-                    .map_err(|_| io::Error::other("ログファイルのロックに失敗しました"))?
-                    .flush()?;
-            }
-            Ok(())
+            let err = io::stderr().flush();
+            let file = self.with_file(|f| f.flush());
+            err.and(file)
         }
     }
     let ansi = file.is_none();
@@ -395,10 +399,21 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
             let now = Timestamp(chrono::Utc::now().timestamp_millis());
-            let to = match until.as_deref() {
-                Some(u) => Timestamp::parse(u)?,
+            let to = match (until.as_deref(), resume) {
+                (Some(u), _) => Timestamp::parse(u)?,
+                // 再開で --until がなければ、元の実行の期間の終わりをそのまま使う
+                (None, Some(id)) => {
+                    let to: Option<i64> = db
+                        .conn()
+                        .query_row("SELECT data_to FROM runs WHERE run_id = ?1", [id], |r| {
+                            r.get(0)
+                        })
+                        .optional()?
+                        .flatten();
+                    Timestamp(to.with_context(|| format!("実行 {id} が見つかりません"))?)
+                }
                 // 期限なし（中断するまで）
-                None => now.plus_ms(100 * 366 * 86_400_000),
+                (None, None) => now.plus_ms(100 * 366 * 86_400_000),
             };
             let range = TimeRange::new(now, to)
                 .context("--until には現在より後の時刻を指定してください")?;

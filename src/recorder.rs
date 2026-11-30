@@ -133,17 +133,21 @@ pub fn finish_run(conn: &Connection, run_id: i64, status: &str) -> Result<()> {
 /// 中断した実行を再開する（#17）。デモの実行が `aborted`・`failed`（`allow_running` なら `running` も）のときだけ、
 /// 状態を `running` に戻し、期間の終わりを置き換える。確認と更新を 1 つの文で行うので、同じ実行を 2 つのプロセスが
 /// ほぼ同時に再開しようとしても、先に更新した方だけが `true` になる。
+/// `checkpoint_ts` は再開の前に読んだ状態の写しの時刻。写しがその後に書き換わっていれば（別のプロセスが先に
+/// 再開して進めた場合）、更新せずに `false` を返す。
 pub fn resume_run(
     conn: &Connection,
     run_id: i64,
     data_to: Timestamp,
     allow_running: bool,
+    checkpoint_ts: Timestamp,
 ) -> Result<bool> {
     let n = conn.execute(
         "UPDATE runs SET status = 'running', finished_at = NULL, data_to = ?2
          WHERE run_id = ?1 AND mode = 'paper'
-           AND (status IN ('aborted', 'failed') OR (?3 AND status = 'running'))",
-        params![run_id, data_to.ms(), allow_running],
+           AND (status IN ('aborted', 'failed') OR (?3 AND status = 'running'))
+           AND EXISTS (SELECT 1 FROM run_checkpoints c WHERE c.run_id = ?1 AND c.ts = ?4)",
+        params![run_id, data_to.ms(), allow_running, checkpoint_ts.ms()],
     )?;
     Ok(n == 1)
 }
