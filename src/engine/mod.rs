@@ -849,20 +849,26 @@ impl<'a> Runner<'a> {
                 self.portfolio.lot_mut(id)?.available_at = Some(lot.lock_until);
                 let returned = self.release(t, None, id)?;
                 if returned.purpose == LotPurpose::Sweep {
-                    let name = self
-                        .cfg
-                        .yield_cfg
-                        .as_ref()
-                        .and_then(|y| y.sweep_program.clone());
-                    if let Some(p) = self.catalog.yield_program_at(
-                        &self.cfg.exchange,
-                        &returned.asset,
-                        YieldKind::Lending,
-                        name.as_deref(),
-                        t,
-                    )? {
-                        let p = p.clone();
-                        self.start_lot(t, None, &p, returned.qty, LotPurpose::Sweep)?;
+                    // 返還された口と同じ名前・種類の条件で貸し直す。その時点で一意に決まらなければ
+                    // （条件がない、または名前なしで複数ある）貸し直さず、売却可能な BTC に戻す。
+                    let renewal = self
+                        .catalog
+                        .yield_program_at(
+                            &self.cfg.exchange,
+                            &returned.asset,
+                            YieldKind::Lending,
+                            returned.program.name.as_deref(),
+                            t,
+                        )
+                        .ok()
+                        .flatten()
+                        .cloned();
+                    if let Some(p) = renewal {
+                        // 初回の移送と同じく、条件の最小数量（なければ最小注文数量）に満たなければ貸し直さない
+                        let floor = p.min_qty.or(self.min_qty(&returned.asset));
+                        if floor.is_none_or(|m| returned.qty >= m) {
+                            self.start_lot(t, None, &p, returned.qty, LotPurpose::Sweep)?;
+                        }
                     }
                 }
             } else if lot.available_at.is_some_and(|a| a <= t) {

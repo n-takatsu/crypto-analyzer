@@ -758,3 +758,100 @@ effective_at = "2024-03-31"
         vec![(day(7).ms(), dec("1.0007"))]
     );
 }
+
+#[test]
+fn sweep_renewal_uses_the_same_program_even_if_others_appear() {
+    let (db, _) = setup();
+    // 満期（30 日目）の時点では、別名の BTC 貸出も有効になっている
+    import::import_str(
+        db.conn(),
+        r#"
+[[yield_programs]]
+exchange = "ex"
+asset = "BTC"
+kind = "lending"
+name = "btc-lend-2"
+effective_from = "2024-01-10"
+annual_rate = "0.1"
+lock_days = 365
+payout_interval_days = 365
+protected_on_default = false
+"#,
+    )
+    .unwrap();
+    let catalog = Catalog::load(db.conn()).unwrap();
+    let mut s = HoldStrategy::new("BTC");
+    let r = run_backtest(&db, &catalog, &mut s, &sweep_cfg("lending")).unwrap();
+    // 名前の指定がなくても、返還された口と同じ条件（btc-lend）で貸し直す
+    let names: Vec<String> = {
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT p.name FROM yield_events e
+                 JOIN yield_programs p ON p.yield_program_id = e.yield_program_id
+                 WHERE e.run_id = ?1 AND e.kind = 'start' ORDER BY e.yield_event_id",
+            )
+            .unwrap();
+        stmt.query_map([r.run_id], |x| x.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    assert_eq!(names, vec!["btc-lend", "btc-lend"]);
+}
+
+#[test]
+fn sweep_renewal_respects_the_minimum_quantity_at_maturity() {
+    let (db, _) = setup();
+    // 20 日目に btc-lend の条件が改定され、最小数量の記載がなくなる。
+    // 代わりに使う最小注文数量（0.006 BTC）は、貸出中の 0.005 BTC を上回る
+    import::import_str(
+        db.conn(),
+        r#"
+[[instruments]]
+exchange = "ex"
+pair = "btc_jpy"
+base = "BTC"
+min_order_qty = "0.006"
+qty_step = "0.0001"
+
+[[yield_programs]]
+exchange = "ex"
+asset = "BTC"
+kind = "lending"
+name = "btc-lend"
+effective_from = "2023-01-01"
+effective_to = "2024-01-20"
+annual_rate = "0.0365"
+lock_days = 30
+payout_interval_days = 30
+min_qty = "0.001"
+protected_on_default = false
+
+[[yield_programs]]
+exchange = "ex"
+asset = "BTC"
+kind = "lending"
+name = "btc-lend"
+effective_from = "2024-01-20"
+annual_rate = "0.0365"
+lock_days = 30
+payout_interval_days = 30
+protected_on_default = false
+"#,
+    )
+    .unwrap();
+    let catalog = Catalog::load(db.conn()).unwrap();
+    let mut s = HoldStrategy::new("BTC");
+    let r = run_backtest(&db, &catalog, &mut s, &sweep_cfg("lending")).unwrap();
+    // 満期で返還された BTC は貸し直さず、売却可能な保有に戻る
+    let ev = yield_events(&db, r.run_id);
+    assert_eq!(
+        ev.iter().map(|e| (e.0, e.1.as_str())).collect::<Vec<_>>(),
+        vec![(day(0).ms(), "start"), (day(30).ms(), "exit_complete")]
+    );
+    let m = report::metrics(db.conn(), r.run_id).unwrap();
+    assert_eq!(m.final_unprotected_jpy, Some(Decimal::ZERO));
+    let table = report::compare_table(db.conn(), &[r.run_id], None).unwrap();
+    assert!(table.contains("| finished |"), "{table}");
+}

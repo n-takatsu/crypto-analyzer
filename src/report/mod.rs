@@ -301,7 +301,7 @@ pub fn compare_table(
     haircut: Option<FailureHaircut>,
 ) -> Result<String> {
     let mut s = String::from(
-        "実行 | 戦略 | 移し先 | 最終評価額 | 損益率 | 最大DD | うち移送済み | うち保全されない分 | 報酬・貸借料 | 手数料 | 動けなかった判断",
+        "実行 | 状態 | 戦略 | 移し先 | 最終評価額 | 損益率 | 最大DD | うち移送済み | うち保全されない分 | 報酬・貸借料 | 手数料 | 動けなかった判断",
     );
     if let Some(h) = haircut {
         s.push_str(&format!(
@@ -314,13 +314,19 @@ pub fn compare_table(
     let opt = |v: Option<Decimal>| v.map(yen).unwrap_or_else(|| "-".into());
     for &id in run_ids {
         let m = metrics(conn, id)?;
+        // 正常に終わっていない実行は、最後に記録した評価額を最終値として並べてしまわないよう状態を示す
+        let status: String =
+            conn.query_row("SELECT status FROM runs WHERE run_id = ?1", [id], |r| {
+                r.get(0)
+            })?;
         let cold = match (m.final_total_jpy, m.final_hot_jpy) {
             (Some(t), Some(h)) => Some(t - h),
             _ => None,
         };
         s.push_str(&format!(
-            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
             m.run_id,
+            status,
             m.strategy,
             m.sweep_destination.as_deref().unwrap_or("-"),
             opt(m.final_total_jpy),
@@ -340,6 +346,7 @@ pub fn compare_table(
         }
         s.push('\n');
     }
+    s.push_str("※ 状態が finished 以外の実行は、途中で止まった時点の評価額です。\n");
     s.push_str("※ 破綻を仮定した評価額は、最終時点の内訳に損失率を当てた参考値です。\n");
     s.push_str("※ 本ツールは投資助言を行いません。結果は検証用の参考値です。\n");
     Ok(s)
