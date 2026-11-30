@@ -6,6 +6,10 @@
 //! - 板の厚みが足りない分は約定させない（約定した分だけを記録する）。
 //! - 約定価格は消化した段の加重平均。`ref_price` は最良気配、`slippage_jpy` は最良気配との差 × 数量。
 //! - 約定の根拠にした板の上位 `snapshot_levels` 段を `take_book_snapshot` で engine に渡す。
+//! - engine は判断時刻ごとに、書き込みトランザクションの前に `prefetch_books` で板を取得させる。
+//!   その後の `submit`・`preview` は取得済みの板だけを使い、通信しない（取得できなかったペアの注文は約定させない）。
+
+use std::collections::HashMap;
 
 use rust_decimal::Decimal;
 
@@ -19,8 +23,10 @@ pub struct PaperExecutor {
     books: Box<dyn BookSource>,
     pub snapshot_levels: usize,
     last: Option<OrderBook>,
-    /// `preview` で取得した板。直後の同じペアの `submit` で使う。
+    /// `preview` で取得した板。直後の同じペアの `submit` で使う（`prefetch_books` を使わない場合）。
     cached: Option<OrderBook>,
+    /// `prefetch_books` で取得した板（ペアごと。取得に失敗したペアはその理由）。
+    prefetched: Option<HashMap<String, std::result::Result<OrderBook, String>>>,
 }
 
 impl PaperExecutor {
@@ -30,7 +36,19 @@ impl PaperExecutor {
             snapshot_levels: 50,
             last: None,
             cached: None,
+            prefetched: None,
         }
+    }
+
+    /// 取得済みの板。`prefetch_books` を使っていなければ `None`（その都度取得する）。
+    /// 取得できなかったペアは、注文を約定させない理由を返す。
+    fn prefetched_book(&self, pair: &str) -> Option<std::result::Result<OrderBook, String>> {
+        let books = self.prefetched.as_ref()?;
+        Some(match books.get(pair) {
+            Some(Ok(b)) => Ok(b.clone()),
+            Some(Err(e)) => Err(format!("{pair} の板を取得できませんでした（{e}）")),
+            None => Err(format!("{pair} の板をこの判断時刻に取得していません")),
+        })
     }
 }
 
@@ -101,9 +119,13 @@ impl Executor for PaperExecutor {
     fn submit(&mut self, order: &OrderRequest, ctx: &ExecContext) -> Result<ExecOutcome> {
         // 取得に失敗したときに前の注文の板を返さないよう、先に空にする
         self.last = None;
-        let book = match self.cached.take() {
-            Some(b) if b.pair == order.pair => b,
-            _ => self.books.order_book(&order.pair)?,
+        let book = match self.prefetched_book(&order.pair) {
+            Some(Ok(b)) => b,
+            Some(Err(reason)) => return Ok(ExecOutcome::Rejected(reason)),
+            None => match self.cached.take() {
+                Some(b) if b.pair == order.pair => b,
+                _ => self.books.order_book(&order.pair)?,
+            },
         };
         let outcome = fill_on_book(&book, order, ctx);
         self.last = Some(book.top(self.snapshot_levels));
@@ -111,11 +133,34 @@ impl Executor for PaperExecutor {
     }
 
     fn preview(&mut self, order: &OrderRequest, ctx: &ExecContext) -> Result<ExecOutcome> {
+        // 取得済みの板があれば、それで見積もる（直後の submit も同じ板を使う）
+        match self.prefetched_book(&order.pair) {
+            Some(Ok(b)) => return Ok(fill_on_book(&b, order, ctx)),
+            Some(Err(reason)) => return Ok(ExecOutcome::Rejected(reason)),
+            None => {}
+        }
         self.cached = None;
         let book = self.books.order_book(&order.pair)?;
         let outcome = fill_on_book(&book, order, ctx);
         self.cached = Some(book);
         Ok(outcome)
+    }
+
+    fn prefetch_books(&mut self, pairs: &[String]) {
+        self.cached = None;
+        let books = pairs
+            .iter()
+            .map(|pair| {
+                let book = self.books.order_book(pair).map_err(|e| {
+                    eprintln!(
+                        "{pair} の板の取得に失敗しました（{e}）。この判断時刻では約定させません"
+                    );
+                    e.to_string()
+                });
+                (pair.clone(), book)
+            })
+            .collect();
+        self.prefetched = Some(books);
     }
 
     fn take_book_snapshot(&mut self) -> Option<OrderBook> {

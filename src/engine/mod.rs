@@ -32,7 +32,7 @@ use crate::portfolio::{LotPurpose, Portfolio, YieldLot};
 use crate::recorder::{self, CostRefs, DecisionRecord, EquityRecord, RunRecord, YieldEventRecord};
 use crate::storage::{
     Db,
-    candles::{load_candles, upsert_candles},
+    candles::{load_candles, store_refreshed_candles},
 };
 use crate::strategy::{CostView, HoldingView, MarketView, Strategy, Target};
 use crate::{Error, Result};
@@ -494,6 +494,12 @@ impl<'a> Runner<'a> {
             }
             // 開始・処理・コミットのどれが失敗しても同じ失敗処理に進む。
             // トランザクションはこのブロックの中で解放（失敗時はロールバック）される。
+            // デモでは、売買しうるペアの板を書き込みトランザクションの外で先に取得しておく
+            // （取引所の応答を待つ間、DB の書き込みロックを持たない。docs/architecture.md §6.1）
+            if paper.is_some() {
+                let pairs = self.book_pairs(t);
+                self.executor.prefetch_books(&pairs);
+            }
             let result = (|| -> Result<()> {
                 let tx = conn.unchecked_transaction()?;
                 self.tick(t)?;
@@ -568,6 +574,10 @@ impl<'a> Runner<'a> {
     /// 取得するのは、その時点で足が必要な銘柄だけ（`needed_assets`）。BTC 以外の取得の失敗は
     /// 警告にとどめ、その銘柄は古い足のまま（最新の足がないので購入対象にならない）とする。
     /// BTC の取得の失敗と、DB の保存・読込のエラーは呼び出し元に返す。
+    ///
+    /// 全銘柄を取得し終えてから、1 つのトランザクションでまとめて保存する（途中で失敗すれば何も保存しない）。
+    /// 保存元が違う確定済みの行（`import-csv` で取り込んだ足など）は上書きしない
+    /// （`store_refreshed_candles`、docs/architecture.md §6.1）。
     fn refresh(&mut self, src: &dyn CandleSource, t: Timestamp) -> Result<()> {
         let iv = self.cfg.interval;
         let warmup = self.strategy.warmup_bars().max(1) as i64;
@@ -579,6 +589,7 @@ impl<'a> Runner<'a> {
             .into_iter()
             .filter_map(|a| self.series.get(&a).map(|s| (a, s.pair.clone())))
             .collect();
+        let mut fetched: Vec<(Asset, String, Vec<Candle>)> = Vec::new();
         for (asset, pair) in pairs {
             let mut candles = match src.fetch(&pair, iv, range) {
                 Ok(c) => c,
@@ -591,15 +602,21 @@ impl<'a> Runner<'a> {
                 Err(e) => return Err(e),
             };
             candles.retain(|c| c.close_time(iv) <= t);
-            upsert_candles(
-                self.conn,
-                &self.cfg.exchange,
-                &pair,
-                iv,
-                &candles,
-                &source,
-                fetched_at,
-            )?;
+            fetched.push((asset, pair, candles));
+        }
+        let batch: Vec<(String, Vec<Candle>)> = fetched
+            .iter()
+            .map(|(_, pair, candles)| (pair.clone(), candles.clone()))
+            .collect();
+        store_refreshed_candles(
+            self.conn,
+            &self.cfg.exchange,
+            iv,
+            &batch,
+            &source,
+            fetched_at,
+        )?;
+        for (asset, pair, _) in fetched {
             // DB に以前から形成中の足（CSV の末尾など）があっても、判断時刻より後に確定する足は使わない
             // 保存済みの値を解釈できないのは取得元の問題ではないので、再試行しないエラーにする
             let mut candles = load_candles(self.conn, &self.cfg.exchange, &pair, iv, range)
@@ -617,6 +634,22 @@ impl<'a> Runner<'a> {
             }
         }
         Ok(())
+    }
+
+    /// 判断時刻 t に売買しうる銘柄のペア（板を事前に取得する対象）: BTC（利確分の移送）、
+    /// その時点の銘柄リスト、保有中（利回りサービス中を含む）の銘柄。
+    fn book_pairs(&self, t: Timestamp) -> Vec<String> {
+        let mut assets: BTreeSet<Asset> = BTreeSet::new();
+        assets.insert(BTC.to_string());
+        if let Ok(w) = self.catalog.watchlist_at(&self.cfg.watchlist, t) {
+            assets.extend(w);
+        }
+        assets.extend(self.portfolio.positions.keys().cloned());
+        assets.extend(self.portfolio.lots.iter().map(|l| l.asset.clone()));
+        assets
+            .into_iter()
+            .filter_map(|a| self.series.get(&a).map(|s| s.pair.clone()))
+            .collect()
     }
 
     /// 判断時刻 t に確定する BTC の足と、戦略が判断に必要とする本数が揃うまで取り直す。

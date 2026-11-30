@@ -49,6 +49,11 @@ pub trait Executor {
         self.submit(order, ctx)
     }
 
+    /// 判断時刻の処理（書き込みトランザクション）を始める前に、売買しうるペアの板を取得しておく。
+    /// 板を使う執行は、次にこれが呼ばれるまで、`submit`・`preview` でこの板だけを使う。
+    /// 既定は何もしない（板を使わない執行向け）。
+    fn prefetch_books(&mut self, _pairs: &[String]) {}
+
     /// 直前の `submit` で約定価格の根拠にした板（上位の段）。板を使わない執行では `None`。
     /// engine が `book_snapshots` に記録する。
     fn take_book_snapshot(&mut self) -> Option<crate::market_data::book::OrderBook> {

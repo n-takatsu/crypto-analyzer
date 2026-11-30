@@ -130,6 +130,12 @@ impl CandleSource for FakeCandles {
 struct FakeBooks {
     calls: Rc<Cell<usize>>,
     bid_qty: Rc<Cell<Decimal>>,
+    /// 板の取得を失敗させる。
+    fail: Rc<Cell<bool>>,
+    /// 同じ DB ファイルへの別の接続。取得のたびに書き込みを始められるか（ロックがないか）を確かめる。
+    probe: Rc<RefCell<Option<rusqlite::Connection>>>,
+    /// 取得中に DB の書き込みロックが取られていた回数。
+    locked: Rc<Cell<usize>>,
 }
 
 impl BookSource for FakeBooks {
@@ -138,6 +144,14 @@ impl BookSource for FakeBooks {
     }
     fn order_book(&self, pair: &str) -> Result<OrderBook> {
         self.calls.set(self.calls.get() + 1);
+        if let Some(c) = self.probe.borrow().as_ref()
+            && c.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_err()
+        {
+            self.locked.set(self.locked.get() + 1);
+        }
+        if self.fail.get() {
+            return Err(Error::Fetch(format!("{pair} の板の取得の失敗（テスト）")));
+        }
         let lv = |p: i64, q: Decimal| BookLevel {
             price: Decimal::from(p),
             qty: q,
@@ -219,11 +233,17 @@ struct Fixture {
     fail_pair: Rc<RefCell<Option<String>>>,
     calls: Rc<Cell<usize>>,
     bid_qty: Rc<Cell<Decimal>>,
+    fail_books: Rc<Cell<bool>>,
+    probe: Rc<RefCell<Option<rusqlite::Connection>>>,
+    locked: Rc<Cell<usize>>,
     stop: Arc<AtomicBool>,
 }
 
 fn fixture() -> Fixture {
-    let db = Db::open_in_memory().unwrap();
+    fixture_with(Db::open_in_memory().unwrap())
+}
+
+fn fixture_with(db: Db) -> Fixture {
     import::import_str(db.conn(), CATALOG).unwrap();
     let catalog = Catalog::load(db.conn()).unwrap();
     Fixture {
@@ -235,6 +255,9 @@ fn fixture() -> Fixture {
         fail_pair: Rc::new(RefCell::new(None)),
         calls: Rc::new(Cell::new(0)),
         bid_qty: Rc::new(Cell::new(dec("0.002"))),
+        fail_books: Rc::new(Cell::new(false)),
+        probe: Rc::new(RefCell::new(None)),
+        locked: Rc::new(Cell::new(0)),
         stop: Arc::new(AtomicBool::new(false)),
     }
 }
@@ -306,6 +329,9 @@ fn try_run_with(
     let books = FakeBooks {
         calls: f.calls.clone(),
         bid_qty: f.bid_qty.clone(),
+        fail: f.fail_books.clone(),
+        probe: f.probe.clone(),
+        locked: f.locked.clone(),
     };
     run_paper(
         &f.db,
@@ -423,7 +449,8 @@ fn paper_run_fills_on_the_book_and_records_snapshots() {
             .query_row("SELECT asks_json FROM book_snapshots", [], |x| x.get(0))
             .unwrap();
     assert_eq!(OrderBook::levels_from_json(&asks).unwrap().len(), 5);
-    assert_eq!(f.calls.get(), 1);
+    // 板は判断時刻ごとに、売買しうるペア（BTC・ETH）の分を先に取得する: 3 回 × 2 ペア
+    assert_eq!(f.calls.get(), 6);
 
     // 判断時刻ごとに残高を記録し、形成中の足は保存しない
     assert_eq!(count(&f.db, "SELECT COUNT(*) FROM equity_snapshots"), 3);
@@ -662,4 +689,101 @@ fn unreadable_stored_candle_fails_the_run_instead_of_skipping() {
             .query_row("SELECT status FROM runs", [], |x| x.get(0))
             .unwrap();
     assert_eq!(status, "failed");
+}
+
+fn candle_at(open_time: Timestamp, price: &str) -> Candle {
+    Candle {
+        open_time,
+        open: dec(price),
+        high: dec(price),
+        low: dec(price),
+        close: dec(price),
+        volume: dec("1"),
+    }
+}
+
+fn stored(db: &Db, pair: &str, open_time: Timestamp) -> (String, String) {
+    db.conn()
+        .query_row(
+            "SELECT close, source FROM candles WHERE pair = ?1 AND open_time = ?2",
+            rusqlite::params![pair, open_time.ms()],
+            |x| Ok((x.get(0)?, x.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn refresh_keeps_imported_closed_candles_but_replaces_forming_ones() {
+    use crypto_analyzer::storage::candles::upsert_candles;
+    let f = fixture();
+    // BTC: 確定後に CSV で取り込んだ足（tick(1) に確定、取り込みは tick(5)）
+    upsert_candles(
+        f.db.conn(),
+        "ex",
+        "btc_jpy",
+        Interval::Hour1,
+        &[candle_at(tick(0), "12345")],
+        "csv",
+        tick(5),
+    )
+    .unwrap();
+    // ETH: 形成中に CSV で取り込んだ足（tick(1) に確定、取り込みは確定前）
+    upsert_candles(
+        f.db.conn(),
+        "ex",
+        "eth_jpy",
+        Interval::Hour1,
+        &[candle_at(tick(0), "1")],
+        "csv",
+        tick(0).plus_ms(HOUR / 2),
+    )
+    .unwrap();
+    let r = run(&f, vec![tick(1)], None, None, 0);
+    assert_eq!((r.ticks, r.skipped), (1, 0));
+    // 確定済みの取り込み値は残し、形成中だった値は取引所の確定値で置き換える
+    assert_eq!(
+        stored(&f.db, "btc_jpy", tick(0)),
+        ("12345".into(), "csv".into())
+    );
+    assert_eq!(
+        stored(&f.db, "eth_jpy", tick(0)),
+        ("10000000".into(), "ex_public".into())
+    );
+}
+
+#[test]
+fn books_are_fetched_outside_the_write_transaction() {
+    let path = std::env::temp_dir().join(format!(
+        "crypto-analyzer-paper-lock-{}.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let f = fixture_with(Db::open(&path).unwrap());
+    let probe = rusqlite::Connection::open(&path).unwrap();
+    probe.busy_timeout(Duration::ZERO).unwrap();
+    *f.probe.borrow_mut() = Some(probe);
+    let r = run(&f, vec![tick(1), tick(2)], None, None, 0);
+    assert_eq!((r.ticks, r.status), (2, "finished"));
+    assert!(f.calls.get() > 0);
+    // 板の取得中に、DB の書き込みロックを持っていない
+    assert_eq!(f.locked.get(), 0);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM fills"), 1);
+    f.probe.borrow_mut().take();
+    drop(f);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn failed_book_fetch_rejects_the_order_without_failing_the_run() {
+    let f = fixture();
+    f.fail_books.set(true);
+    let r = run(&f, vec![tick(1)], None, None, 0);
+    assert_eq!((r.ticks, r.status), (1, "finished"));
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM fills"), 0);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM book_snapshots"), 0);
+    let reason: String =
+        f.db.conn()
+            .query_row("SELECT reject_reason FROM orders", [], |x| x.get(0))
+            .unwrap();
+    assert!(reason.contains("板を取得できませんでした"), "{reason}");
 }
