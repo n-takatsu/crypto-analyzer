@@ -121,6 +121,8 @@ fn config(exchange: &str, fee: FeeMode, initial: &str) -> RunConfig {
         code_version: None,
         unsupported: vec![],
         parent_run_id: None,
+        event_rule: None,
+        anomaly_rule: None,
     }
 }
 
@@ -153,6 +155,14 @@ fn runs_that_differ_only_by_exchange_or_fee_schedule_are_compared() {
     assert_eq!(peers, vec![a, b, a_with_b_fee]);
     assert!(!peers.contains(&other));
     assert_eq!(report::exchange_peers(db.conn(), b).unwrap(), peers);
+    // 足の間隔が違う実行は並べない
+    db.conn()
+        .execute("UPDATE runs SET interval = '1hour' WHERE run_id = ?1", [b])
+        .unwrap();
+    assert!(!report::exchange_peers(db.conn(), a).unwrap().contains(&b));
+    db.conn()
+        .execute("UPDATE runs SET interval = '1day' WHERE run_id = ?1", [b])
+        .unwrap();
     assert!(report::exchange_peers(db.conn(), 9999).is_err());
 
     let rows = report::compare_rows(db.conn(), &peers, None).unwrap();

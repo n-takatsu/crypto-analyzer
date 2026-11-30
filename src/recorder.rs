@@ -25,10 +25,18 @@ pub struct RunRecord<'a> {
     pub exec_model_json: String,
     pub sweep_json: Option<String>,
     pub yield_json: Option<String>,
+    /// 予定イベントのルール（`runs.event_rule_json`）。
+    pub event_rule_json: Option<String>,
+    /// 異常な値動きの検出ルール（`runs.anomaly_rule_json`）。
+    pub anomaly_rule_json: Option<String>,
+    /// 実行で使った市場イベントの写しの要約値（`runs.market_events_digest`）。
+    pub market_events_digest: Option<String>,
     pub initial_jpy: Decimal,
     pub code_version: Option<&'a str>,
     pub data_from: Timestamp,
     pub data_to: Timestamp,
+    /// ローソク足の間隔（`runs.interval`）。
+    pub interval: &'a str,
     pub split_role: Option<&'a str>,
     pub parent_run_id: Option<i64>,
     pub note: Option<&'a str>,
@@ -38,8 +46,10 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
     conn.execute(
         "INSERT INTO runs (mode, exchange, watchlist_id, strategy, params_json, fee_mode, fee_exchange,
                            fee_override_json, exec_model_json, sweep_json, initial_jpy, code_version,
-                           data_from, data_to, split_role, parent_run_id, started_at, status, note, yield_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18, ?19)",
+                           data_from, data_to, split_role, parent_run_id, started_at, status, note, yield_json,
+                           event_rule_json, anomaly_rule_json, interval, market_events_digest)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18, ?19,
+                 ?20, ?21, ?22, ?23)",
         params![
             r.mode,
             r.exchange,
@@ -60,9 +70,44 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
             chrono::Utc::now().timestamp_millis(),
             r.note,
             r.yield_json,
+            r.event_rule_json,
+            r.anomaly_rule_json,
+            r.interval,
+            r.market_events_digest,
         ],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// 実行で使う市場イベントの写しを保存する（`run_market_events`、#14）。
+pub fn insert_run_market_events(
+    conn: &Connection,
+    run_id: i64,
+    events: &[crate::catalog::MarketEvent],
+) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "INSERT INTO run_market_events (run_id, market_event_id, ts, schedule_type, category, title, known_at,
+                                        window_from, window_to)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?;
+    for e in events {
+        stmt.execute(params![
+            run_id,
+            e.id,
+            e.ts.ms(),
+            if e.scheduled {
+                "scheduled"
+            } else {
+                "unscheduled"
+            },
+            e.category,
+            e.title,
+            e.known_at.map(|k| k.ms()),
+            e.window_from.ms(),
+            e.window_to.ms(),
+        ])?;
+    }
+    Ok(())
 }
 
 pub fn finish_run(conn: &Connection, run_id: i64, status: &str) -> Result<()> {

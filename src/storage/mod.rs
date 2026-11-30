@@ -24,6 +24,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "withdrawal_fees",
     "yield_programs",
     "market_events",
+    "run_market_events",
     "watchlists",
     "watchlist_members",
     "candles",
@@ -155,13 +156,24 @@ fn verify_tables(conn: &Connection) -> Result<()> {
             missing.push(*t);
         }
     }
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::Invalid(format!(
+    if !missing.is_empty() {
+        return Err(Error::Invalid(format!(
             "スキーマが不完全です。欠けているテーブル: {}",
             missing.join(", ")
-        )))
+        )));
+    }
+    // v1 に後から加えた列（#14 で runs.interval・market_events_digest を追加。移行は用意しない、§10.1）
+    let added: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('interval', 'market_events_digest')",
+        [],
+        |r| r.get(0),
+    )?;
+    if added == 2 {
+        Ok(())
+    } else {
+        Err(Error::Invalid(
+            "データベースのスキーマが古い版です（runs.interval などがありません）。データベースを作り直してください".into(),
+        ))
     }
 }
 
@@ -213,5 +225,22 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         assert_eq!(schema_version(&conn).unwrap(), None);
+    }
+
+    /// runs.interval のない（#14 より前の）v1 のデータベースは、作り直しを求めるエラーにする。
+    #[test]
+    fn old_v1_without_runs_interval_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("ca-test-old-{}", std::process::id()));
+        let path = dir.join("old.db");
+        let _ = std::fs::remove_file(&path);
+        Db::open(&path).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("ALTER TABLE runs DROP COLUMN interval")
+                .unwrap();
+        }
+        let e = Db::open(&path).err().unwrap();
+        assert!(e.to_string().contains("作り直して"), "{e}");
+        let _ = std::fs::remove_file(&path);
     }
 }

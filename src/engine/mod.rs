@@ -6,6 +6,7 @@
 pub mod clock;
 pub mod config;
 pub mod grid;
+pub mod rules;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -32,13 +33,16 @@ use crate::portfolio::{LotPurpose, Portfolio, YieldLot};
 use crate::recorder::{self, CostRefs, DecisionRecord, EquityRecord, RunRecord, YieldEventRecord};
 use crate::storage::{
     Db,
-    candles::{load_candles, store_refreshed_candles},
+    candles::{load_candles, load_candles_before, store_refreshed_candles},
 };
 use crate::strategy::{CostView, HoldingView, MarketView, Strategy, Target};
 use crate::{Error, Result};
 
 pub use clock::{Clock, HistoricalClock, RealtimeClock};
-pub use config::{ExecModel, FeeMode, OnExit, RunConfig, SweepConfig, YieldConfig};
+pub use config::{
+    AnomalyRule, EventRule, EventRuleMode, ExecModel, FeeMode, OnExit, RunConfig, SweepConfig,
+    YieldConfig,
+};
 
 const BTC: &str = "BTC";
 
@@ -183,6 +187,77 @@ impl BookSource for NoBooks {
     }
 }
 
+/// 判断時刻 t の判断に使う足を、どの時刻から読み込むか（開始時刻）。
+///
+/// 戦略が必要とする本数（`warmup_bars`）と、異常な値動きの検出に必要な本数（`lookback + 2`）の多い方に、
+/// `margin` 本の余裕を足す。`exclude_from_signal` なら、`known_at` までに日程が分かる予定イベントの前後の足を
+/// 除いても戦略の必要本数がそろう時刻まで遡る（§13）。ルールがなければ従来どおり `warmup_bars + margin` 本。
+fn history_from(
+    cfg: &RunConfig,
+    catalog: &Catalog,
+    warmup: usize,
+    t: Timestamp,
+    known_at: Timestamp,
+    margin: i64,
+) -> Timestamp {
+    let iv = cfg.interval;
+    let warmup = warmup.max(1);
+    let mut need = warmup;
+    if let Some(a) = &cfg.anomaly_rule {
+        need = need.max(a.lookback + 2);
+    }
+    let mut from = t.plus_ms(-(need as i64 + margin) * iv.duration_ms());
+    if let Some(r) = &cfg.event_rule
+        && r.mode == EventRuleMode::ExcludeFromSignal
+    {
+        let windows = rules::exclusion_windows(catalog, r, known_at);
+        let start = rules::history_start(t, iv, &windows, warmup);
+        from = from.min(start.plus_ms(-margin * iv.duration_ms()));
+    }
+    from
+}
+
+/// 判断に必要な足の本数を数えるときに外す範囲（`exclude_from_signal` のときだけ）。
+/// `known_at` までに日程が分かる予定イベントの前後。
+fn signal_windows(
+    cfg: &RunConfig,
+    catalog: &Catalog,
+    known_at: Timestamp,
+) -> Vec<(Timestamp, Timestamp)> {
+    match &cfg.event_rule {
+        Some(r) if r.mode == EventRuleMode::ExcludeFromSignal => {
+            rules::exclusion_windows(catalog, r, known_at)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// 判断に必要な足の本数: 範囲で外さずに数える本数（戦略の必要本数と異常な値動きの検出の `lookback + 2`
+/// の多い方）と、範囲に重ならない足の本数（戦略の必要本数）。
+fn history_need<'w>(
+    cfg: &RunConfig,
+    warmup: usize,
+    windows: &'w [(Timestamp, Timestamp)],
+) -> rules::HistoryNeed<'w> {
+    let warmup = warmup.max(1);
+    let anomaly = cfg.anomaly_rule.as_ref().map_or(0, |a| a.lookback + 2);
+    rules::HistoryNeed {
+        plain: warmup.max(anomaly),
+        kept: warmup,
+        windows,
+    }
+}
+
+/// 足の欠けを補うために遡って読む古い足の上限（本数）。
+const MAX_EXTRA_BARS: usize = 100_000;
+
+/// ルールで判断を見送るときに記録する内容。
+struct RuleSkip {
+    action: &'static str,
+    scores: serde_json::Value,
+    reason: String,
+}
+
 /// デモで判断時刻の足を待った結果。
 enum DataStatus {
     Ready,
@@ -308,11 +383,21 @@ impl<'a> Runner<'a> {
         }
 
         let iv = cfg.interval;
-        let warmup = strategy.warmup_bars().max(1) as i64;
+        // 期間の最初の判断に必要な足から読む。範囲を除外する予定イベントは、期間の終わりまでに
+        // 日程が分かるものを使う（多めに読むだけで、判断には各時点で分かっていたものだけを使う）
         let load_range = TimeRange::new(
-            cfg.range.from.plus_ms(-(warmup + 1) * iv.duration_ms()),
+            history_from(
+                cfg,
+                catalog,
+                strategy.warmup_bars(),
+                cfg.range.from,
+                cfg.range.to,
+                1,
+            ),
             cfg.range.to.plus_ms(1),
         )?;
+        let windows = signal_windows(cfg, catalog, cfg.range.to);
+        let need = history_need(cfg, strategy.warmup_bars(), &windows);
         let mut series = HashMap::new();
         for a in &assets {
             let Some(inst) = catalog.instrument(&cfg.exchange, a) else {
@@ -324,7 +409,23 @@ impl<'a> Runner<'a> {
                 }
                 continue; // その取引所で扱っていない銘柄は対象外
             };
-            let candles = load_candles(conn, &cfg.exchange, &inst.pair, iv, load_range)?;
+            let mut candles = load_candles(conn, &cfg.exchange, &inst.pair, iv, load_range)?;
+            // 足の欠けなどで期間の最初の判断に必要な本数がそろわなければ、DB にある古い足を遡って足す
+            // （時刻から求めた読み込み範囲は、足が欠けなく並ぶことを前提にしているため）
+            let (plain, kept) = need.deficits(&candles, iv, cfg.range.from);
+            if plain > 0 || kept > 0 {
+                let older = load_candles_before(
+                    conn,
+                    &cfg.exchange,
+                    &inst.pair,
+                    iv,
+                    load_range.from,
+                    MAX_EXTRA_BARS,
+                )?;
+                let mut extra = need.fill_from(&candles, iv, cfg.range.from, older);
+                extra.append(&mut candles);
+                candles = extra;
+            }
             let close_times = candles.iter().map(|c| c.close_time(iv)).collect();
             series.insert(
                 a.clone(),
@@ -471,10 +572,24 @@ impl<'a> Runner<'a> {
                 exec_model_json: self.cfg.exec_model.to_json().to_string(),
                 sweep_json: self.cfg.sweep.as_ref().map(|s| s.to_json().to_string()),
                 yield_json: self.cfg.yield_cfg.as_ref().map(|y| y.to_json().to_string()),
+                event_rule_json: self
+                    .cfg
+                    .event_rule
+                    .as_ref()
+                    .map(|r| r.to_json().to_string()),
+                anomaly_rule_json: self
+                    .cfg
+                    .anomaly_rule
+                    .as_ref()
+                    .map(|r| r.to_json().to_string()),
+                market_events_digest: crate::catalog::market_events_digest(
+                    self.catalog.market_events(),
+                ),
                 initial_jpy: self.cfg.initial_jpy,
                 code_version: self.cfg.code_version.as_deref(),
                 data_from: self.cfg.range.from,
                 data_to: self.cfg.range.to,
+                interval: self.cfg.interval.as_str(),
                 split_role: self.cfg.split_role.as_deref(),
                 parent_run_id: self.cfg.parent_run_id,
                 note: self.cfg.note.as_deref(),
@@ -483,6 +598,8 @@ impl<'a> Runner<'a> {
         for b in &self.benches {
             recorder::insert_benchmark(&tx, self.run_id, &b.name, &json!({ "spec": b.name }))?;
         }
+        // 判断と切り分けに使う市場イベントの写し（後から market_events を直しても、この実行は変わらない）
+        recorder::insert_run_market_events(&tx, self.run_id, self.catalog.market_events())?;
         tx.commit()?;
 
         let conn = self.conn;
@@ -614,8 +731,9 @@ impl<'a> Runner<'a> {
     /// （`store_refreshed_candles`、docs/architecture.md §6.1）。
     fn refresh(&mut self, src: &dyn CandleSource, t: Timestamp) -> Result<()> {
         let iv = self.cfg.interval;
-        let warmup = self.strategy.warmup_bars().max(1) as i64;
-        let range = TimeRange::new(t.plus_ms(-(warmup + 2) * iv.duration_ms()), t.plus_ms(1))?;
+        let from = history_from(self.cfg, self.catalog, self.strategy.warmup_bars(), t, t, 2);
+        let windows = signal_windows(self.cfg, self.catalog, t);
+        let need = history_need(self.cfg, self.strategy.warmup_bars(), &windows);
         let fetched_at = Timestamp(chrono::Utc::now().timestamp_millis());
         // `fetch` コマンド（`<取引所>_public`）とは別の保存元にし、`fetch` で保存した確定足を上書きしない
         let source = format!("{}_paper", self.cfg.exchange);
@@ -624,9 +742,10 @@ impl<'a> Runner<'a> {
             .into_iter()
             .filter_map(|a| self.series.get(&a).map(|s| (a, s.pair.clone())))
             .collect();
-        let mut fetched: Vec<(Asset, String, Vec<Candle>)> = Vec::new();
+        let mut fetched: Vec<(Asset, String, Vec<Candle>, Timestamp)> = Vec::new();
         for (asset, pair) in pairs {
-            let mut candles = match src.fetch(&pair, iv, range) {
+            let mut from = from;
+            let mut candles = match src.fetch(&pair, iv, TimeRange::new(from, t.plus_ms(1))?) {
                 Ok(c) => c,
                 Err(e) if asset != BTC && is_retryable(&e) => {
                     eprintln!(
@@ -637,11 +756,36 @@ impl<'a> Runner<'a> {
                 Err(e) => return Err(e),
             };
             candles.retain(|c| c.close_time(iv) <= t);
-            fetched.push((asset, pair, candles));
+            // 足の欠けなどで必要な本数がそろわなければ、取得する範囲を倍ずつ広げて取り直す（3 回まで）。
+            // 広げても古い足が増えなければ、それ以上の履歴はないものとしてやめる
+            for _ in 0..3 {
+                let (plain, kept) = need.deficits(&candles, iv, t);
+                if plain == 0 && kept == 0 {
+                    break;
+                }
+                let wider = t.plus_ms(-2 * (t.ms() - from.ms()));
+                let mut more = match src.fetch(&pair, iv, TimeRange::new(wider, t.plus_ms(1))?) {
+                    Ok(c) => c,
+                    Err(e) if is_retryable(&e) => {
+                        eprintln!(
+                            "{asset} の古い足の取得に失敗しました（{e}）。取得できた分で判断します"
+                        );
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                more.retain(|c| c.close_time(iv) <= t);
+                if more.len() <= candles.len() {
+                    break;
+                }
+                candles = more;
+                from = wider;
+            }
+            fetched.push((asset, pair, candles, from));
         }
         let batch: Vec<(String, Vec<Candle>)> = fetched
             .iter()
-            .map(|(_, pair, candles)| (pair.clone(), candles.clone()))
+            .map(|(_, pair, candles, _)| (pair.clone(), candles.clone()))
             .collect();
         store_refreshed_candles(
             self.conn,
@@ -651,9 +795,10 @@ impl<'a> Runner<'a> {
             &source,
             fetched_at,
         )?;
-        for (asset, pair, _) in fetched {
+        for (asset, pair, _, from) in fetched {
             // DB に以前から形成中の足（CSV の末尾など）があっても、判断時刻より後に確定する足は使わない
             // 保存済みの値を解釈できないのは取得元の問題ではないので、再試行しないエラーにする
+            let range = TimeRange::new(from, t.plus_ms(1))?;
             let mut candles = load_candles(self.conn, &self.cfg.exchange, &pair, iv, range)
                 .map_err(|e| match e {
                     Error::Parse(m) => {
@@ -691,7 +836,6 @@ impl<'a> Runner<'a> {
     /// 通信の失敗も再試行し、最後まで揃わなければ `Missing`（見送り）。DB のエラーは呼び出し元に返す。
     /// 待っている間に中断の合図があれば `Stopped`。
     fn wait_for_data(&mut self, opts: &PaperOptions<'a>, t: Timestamp) -> Result<DataStatus> {
-        let need = self.strategy.warmup_bars().max(1);
         for attempt in 0..=opts.retries {
             if attempt > 0 && !sleep_unless_stopped(opts.retry_wait, &opts.stop) {
                 return Ok(DataStatus::Stopped);
@@ -701,6 +845,10 @@ impl<'a> Runner<'a> {
             }
             match self.refresh(opts.candles, t) {
                 Ok(()) => {
+                    // 判断時刻の BTC の足と、戦略の必要本数の足が届いていること。指標から外す足を除いた本数や
+                    // 異常な値動きの検出の本数が足りないだけなら判断時刻の処理は進め、通常の判断だけを
+                    // 見送る（廃止に伴う売却は行う。`rule_skip` の skipped_data）
+                    let need = self.strategy.warmup_bars().max(1);
                     let ready = self.series.get(BTC).is_some_and(|s| {
                         s.close_times.last() == Some(&t) && s.candles.len() >= need
                     });
@@ -785,13 +933,36 @@ impl<'a> Runner<'a> {
             .collect())
     }
 
+    /// 判断時刻 t に、その銘柄の足が何本足りないか（範囲で外さずに数える本数、範囲に重ならない足の本数）。
+    fn bar_deficits(&self, s: &Series, t: Timestamp) -> (usize, usize) {
+        let windows = signal_windows(self.cfg, self.catalog, t);
+        let need = history_need(self.cfg, self.strategy.warmup_bars(), &windows);
+        // t までに確定した足だけを渡す（バックテストでは期間の終わりまでの足を持っているため）
+        need.deficits(&s.candles[..s.visible(t)], self.cfg.interval, t)
+    }
+
     /// 銘柄リスト以外の購入可否の条件（本体と比較基準で共通）: ローソク足があり、
     /// 判断に必要な本数が確定済みで、上場状態が取引可能（廃止発表・停止・廃止でない）。
+    ///
+    /// 本体は、戦略の必要本数を指標から外す足を除いた本数で数える（市場イベントのルール）。
+    /// 比較基準にはルールを当てないので、確定済みの本数で数える（`tradable_for_benchmark`）。
     fn tradable(&self, asset: &str, t: Timestamp) -> bool {
-        let need = self.strategy.warmup_bars().max(1);
+        self.tradable_with(asset, t, true)
+    }
+
+    fn tradable_for_benchmark(&self, asset: &str, t: Timestamp) -> bool {
+        self.tradable_with(asset, t, false)
+    }
+
+    fn tradable_with(&self, asset: &str, t: Timestamp, apply_rules: bool) -> bool {
         self.series.get(asset).is_some_and(|s| {
+            let enough = if apply_rules {
+                self.bar_deficits(s, t).1 == 0
+            } else {
+                s.visible(t) >= self.strategy.warmup_bars().max(1)
+            };
             // デモでは、判断時刻に確定した最新の足がない（取得に失敗した）銘柄は古い足で判断しない
-            s.visible(t) >= need && (!self.paper || s.close_times.last() == Some(&t))
+            enough && (!self.paper || s.close_times.last() == Some(&t))
         }) && self.listing(asset, t) == ListingStatus::Active
     }
 
@@ -944,6 +1115,10 @@ impl<'a> Runner<'a> {
 
         let sellable = self.portfolio.sellable(&prices, |a| self.sell_threshold(a));
         let (primary, _) = self.holding_primary(t, &sellable);
+        // 予定イベント・異常な値動きのルールに該当するか。どの経路でも、該当する判断時刻には
+        // 移送のための買い（注文）を出さない（廃止に伴う売却だけはルールより優先して行う、§6・§13）。
+        let mut rule_skip = self.rule_skip(t, &sellable)?;
+        let allow_sweep_order = rule_skip.is_none();
 
         // 2. 廃止発表済みの保有は売却する（見送りルール・通常の判断より優先）。
         //    利回りサービス中なら、途中解約できれば途中解約し、できなければ解除を申請する。
@@ -1010,14 +1185,26 @@ impl<'a> Runner<'a> {
                 None,
                 "保有銘柄が取引停止中",
             )?;
+        } else if let Some(skip) = rule_skip.take() {
+            // 4a. 予定イベント・異常な値動きのルールで見送る（戦略も注文の組み立ても呼ばない、§13）。
+            self.decision(
+                t,
+                primary.as_deref(),
+                &[],
+                &skip.scores,
+                skip.action,
+                None,
+                &skip.reason,
+            )?;
         } else {
             // 4. 通常の判断。
             self.normal_decision(t, &prices, &sellable)?;
         }
 
-        // 5. 利確分の移送。
+        // 5. 利確分の移送。ルールに該当する判断時刻は、保有中の BTC の移送だけを行い、
+        //    移送のための買い（注文）は出さない（廃止に伴う売却をした回も同じ、§6、§13）。
         if self.cfg.sweep.is_some() {
-            self.sweep(t)?;
+            self.sweep(t, allow_sweep_order)?;
         }
 
         // 6. 比較基準。
@@ -1405,6 +1592,99 @@ impl<'a> Runner<'a> {
         )
     }
 
+    /// 予定イベント（`no_trade`）・異常な値動きのルールで、この判断時刻の売買を見送るか（§13.2、§13.3）。
+    /// デモで判断に必要な足が足りない場合も見送る（`skipped_data`）。
+    /// 予定イベント、足の不足、異常な値動きの順に調べる。見送るなら、記録する action・指標・理由を返す。
+    fn rule_skip(&self, t: Timestamp, sellable: &[Asset]) -> Result<Option<RuleSkip>> {
+        if let Some(r) = &self.cfg.event_rule
+            && r.mode == EventRuleMode::NoTrade
+        {
+            let hits = rules::events_around(self.catalog, r, t);
+            if !hits.is_empty() {
+                let events: Vec<serde_json::Value> = hits
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "market_event_id": e.id,
+                            "category": e.category,
+                            "title": e.title,
+                            "ts": e.ts.ms(),
+                        })
+                    })
+                    .collect();
+                let names: Vec<String> = hits
+                    .iter()
+                    .map(|e| format!("{}（{}）", e.title, e.ts.to_jst_string()))
+                    .collect();
+                return Ok(Some(RuleSkip {
+                    action: "skipped_event",
+                    scores: json!({ "events": events }),
+                    reason: format!(
+                        "予定イベント {} の前 {} 時間〜後 {} 時間のため見送り",
+                        names.join("、"),
+                        r.pre_hours,
+                        r.post_hours
+                    ),
+                }));
+            }
+        }
+        // デモで、取得を広げても判断に必要な足が足りない（長い欠けなど）なら、足りないまま判断せずに見送る
+        if self.paper
+            && let Some(s) = self.series.get(BTC)
+        {
+            let (plain, kept) = self.bar_deficits(s, t);
+            if plain > 0 || kept > 0 {
+                return Ok(Some(RuleSkip {
+                    action: "skipped_data",
+                    scores: json!({ "missing_bars": plain.max(kept) }),
+                    reason: format!(
+                        "判断に必要な BTC の足が {} 本足りないため見送り（足の欠けなど）",
+                        plain.max(kept)
+                    ),
+                }));
+            }
+        }
+        if let Some(r) = &self.cfg.anomaly_rule {
+            // 購入対象の銘柄と、売却可能な保有銘柄の値動きを調べる（銘柄名順）
+            let mut assets: BTreeSet<Asset> = self.universe(t)?.into_iter().collect();
+            assets.extend(sellable.iter().cloned());
+            let mut found = serde_json::Map::new();
+            for a in &assets {
+                let Some(s) = self.series.get(a) else {
+                    continue;
+                };
+                // デモで判断時刻の足を取得できなかった銘柄（古い足のまま）は、古い値動きで見送らない
+                if self.paper && s.close_times.last() != Some(&t) {
+                    continue;
+                }
+                if let Some(x) = rules::detect_anomaly(&s.candles[..s.visible(t)], r) {
+                    found.insert(
+                        a.clone(),
+                        json!({
+                            "change": fmt_dec(x.change.round_dp(8)),
+                            "avg_abs_change": fmt_dec(x.avg_abs_change.round_dp(8)),
+                        }),
+                    );
+                }
+            }
+            if !found.is_empty() {
+                let names: Vec<&str> = found.keys().map(|k| k.as_str()).collect();
+                let reason = format!(
+                    "{} の直前の足の変化率が、過去 {} 本の平均の {} 倍を超えたため見送り",
+                    names.join("、"),
+                    r.lookback,
+                    r.multiplier
+                );
+                return Ok(Some(RuleSkip {
+                    action: "skipped_anomaly",
+                    scores: json!({ "anomalies": found }),
+                    reason,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     fn normal_decision(
         &mut self,
         t: Timestamp,
@@ -1448,13 +1728,49 @@ impl<'a> Runner<'a> {
             asset: primary.clone(),
             locked_until,
         };
-        let visible: HashMap<&str, &[Candle]> = self
-            .series
-            .iter()
-            .map(|(a, s)| (a.as_str(), &s.candles[..s.visible(t)]))
-            .collect();
+        // 予定イベントの前後に重なる足を指標の計算から外す（exclude_from_signal、§13.2）。
+        // 戦略が使うのは最新の warmup_bars 本までなので、範囲外の足がその本数そろうまでを渡す。
+        let windows = match &self.cfg.event_rule {
+            Some(r) if r.mode == EventRuleMode::ExcludeFromSignal => {
+                rules::exclusion_windows(self.catalog, r, t)
+            }
+            _ => Vec::new(),
+        };
+        let need = self.strategy.warmup_bars().max(1);
+        let iv = self.cfg.interval;
+        let filtered: HashMap<&str, (Vec<Candle>, usize)> = if windows.is_empty() {
+            HashMap::new()
+        } else {
+            self.series
+                .iter()
+                .map(|(a, s)| {
+                    (
+                        a.as_str(),
+                        rules::signal_tail(&s.candles[..s.visible(t)], iv, &windows, need),
+                    )
+                })
+                .collect()
+        };
+        let visible: HashMap<&str, &[Candle]> = if windows.is_empty() {
+            self.series
+                .iter()
+                .map(|(a, s)| (a.as_str(), &s.candles[..s.visible(t)]))
+                .collect()
+        } else {
+            filtered
+                .iter()
+                .map(|(a, (c, _))| (*a, c.as_slice()))
+                .collect()
+        };
+        let excluded_bars = filtered.get(BTC).map(|(_, n)| *n).unwrap_or_default();
         let view = MarketView::new(t, &universe, visible);
-        let decision = self.strategy.decide(&view, &holding, &costs);
+        let mut decision = self.strategy.decide(&view, &holding, &costs);
+        if excluded_bars > 0 {
+            decision.reason = format!(
+                "{}（予定イベントの前後に重なる足 {excluded_bars} 本を指標から除外）",
+                decision.reason
+            );
+        }
 
         // 購入対象にない銘柄は買わない（戦略の誤りから守る）。
         let target = match &decision.target {
@@ -1636,7 +1952,8 @@ impl<'a> Runner<'a> {
     /// 移し先が `lending` の場合は送金せず、BTC の貸出に回す（送金手数料なし）。貸し出した分は
     /// 取引所内の評価額に含めるが、元手との比較からは外す（次の移送の判定で二重に数えない）。
     /// その時点で使える BTC の貸出の条件がなければ見送る。
-    fn sweep(&mut self, t: Timestamp) -> Result<()> {
+    /// `allow_order` が false なら、注文を伴う経路（JPY 待機中に BTC を買って移送する）は行わない。
+    fn sweep(&mut self, t: Timestamp, allow_order: bool) -> Result<()> {
         let Some(cfg) = self.cfg.sweep.clone() else {
             return Ok(());
         };
@@ -1699,6 +2016,9 @@ impl<'a> Runner<'a> {
 
         let did = if sellable.is_empty() {
             // JPY 待機中: 超過分で BTC を買ってから移送する。買う前に移送できる数量を見積もる。
+            if !allow_order {
+                return Ok(());
+            }
             let budget = excess.min(self.portfolio.jpy);
             let model = self.cfg.exec_model.for_pair(self.pair(BTC)?);
             let ctx = self.exec_ctx(BTC, t, model)?;
@@ -1863,8 +2183,9 @@ impl<'a> Runner<'a> {
                         }
                         _ => {}
                     }
-                    // 本体と同じ購入可否の判定。一時的に買えない（停止中・上場前・足が足りない）なら次の tick に持ち越す。
-                    if !self.tradable(&a, t) {
+                    // 本体と同じ購入可否の判定（市場イベントのルールは当てない）。一時的に買えない
+                    // （停止中・上場前・足が足りない）なら次の tick に持ち越す。
+                    if !self.tradable_for_benchmark(&a, t) {
                         b.pending.push(a);
                         continue;
                     }
@@ -1997,6 +2318,8 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
             code_version: None,
             unsupported: vec![],
             parent_run_id: None,
+            event_rule: None,
+            anomaly_rule: None,
         };
         let mut strategy = HoldStrategy::new("NONE");
         let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
@@ -2014,10 +2337,14 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
                 exec_model_json: "{}".into(),
                 sweep_json: None,
                 yield_json: None,
+                event_rule_json: None,
+                anomaly_rule_json: None,
+                market_events_digest: None,
                 initial_jpy: dec("20000"),
                 code_version: None,
                 data_from: cfg.range.from,
                 data_to: cfg.range.to,
+                interval: cfg.interval.as_str(),
                 split_role: None,
                 parent_run_id: None,
                 note: None,
@@ -2044,7 +2371,13 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
             "端数は売却対象外"
         );
 
-        runner.sweep(t).unwrap();
+        // ルールで見送った判断時刻（注文を出さない）では、買ってから移送する経路は使わない
+        runner.sweep(t, false).unwrap();
+        let count = |sql: &str| -> i64 { db.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM transfers"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM orders"), 0);
+
+        runner.sweep(t, true).unwrap();
 
         let transfers: i64 = db
             .conn()
@@ -2146,6 +2479,8 @@ members = [
             code_version: None,
             unsupported: vec![],
             parent_run_id: None,
+            event_rule: None,
+            anomaly_rule: None,
         };
         let mut strategy = HoldStrategy::new("BTC");
         let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
@@ -2163,10 +2498,14 @@ members = [
                 exec_model_json: "{}".into(),
                 sweep_json: None,
                 yield_json: None,
+                event_rule_json: None,
+                anomaly_rule_json: None,
+                market_events_digest: None,
                 initial_jpy: dec("10000"),
                 code_version: None,
                 data_from: cfg.range.from,
                 data_to: cfg.range.to,
+                interval: cfg.interval.as_str(),
                 split_role: None,
                 parent_run_id: None,
                 note: None,

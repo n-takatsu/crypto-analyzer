@@ -27,3 +27,18 @@ mode = "historical"
 half_spread_rate = "0.0005"
 slippage_rate = "0.0005"
 delist_slippage_rate = "0.02"
+
+# 予定イベントのルール（docs/architecture.md §13.2）。使う場合はコメントを外す。
+# 市場イベントの条件ファイル（examples/market_events.template.toml）を取り込んでおくこと。
+# 同じ設定でルールの有無だけを変えた実行は `compare --rule-peers-of <実行ID>` で並べられる。
+# [event_rule]
+# categories = ["fomc", "us_nfp", "us_cpi"]   # market_events.category の名前
+# pre_hours = 12            # イベントの何時間前から
+# post_hours = 12           # イベントの何時間後まで
+# mode = "no_trade"         # no_trade: 売買を見送る / exclude_from_signal: 売買はするが、前後の足を指標から外す
+
+# 異常な値動きの検出（docs/architecture.md §13.3）。使う場合はコメントを外す。
+# [anomaly_rule]
+# lookback = 30             # 比べる過去の変化率の本数
+# multiplier = "3.0"        # 直前の足の変化率の絶対値が、過去の平均のこの倍数を超えたら見送る
+# action = "skip_once"      # その判断時刻の売買を見送る（現在はこれだけ）

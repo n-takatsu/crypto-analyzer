@@ -140,6 +140,9 @@ enum Command {
         /// 取引所または手数料の当て方だけが異なる実行も並べる
         #[arg(long)]
         peers_of: Option<i64>,
+        /// この実行と同じ条件で、予定イベント・異常な値動きのルールだけが異なる実行も並べる
+        #[arg(long)]
+        rule_peers_of: Option<i64>,
         /// 結果を CSV でも出力する
         #[arg(long)]
         out: Option<PathBuf>,
@@ -409,6 +412,7 @@ fn main() -> Result<()> {
         Command::Compare {
             mut runs,
             peers_of,
+            rule_peers_of,
             out,
             haircut,
             unprotected_haircut,
@@ -431,11 +435,16 @@ fn main() -> Result<()> {
             if let Some(base) = peers_of {
                 runs.extend(report::exchange_peers(db.conn(), base)?);
             }
+            if let Some(base) = rule_peers_of {
+                runs.extend(report::rule_peers(db.conn(), base)?);
+            }
             // 指定順を保ったまま重複を除く
             let mut seen = std::collections::HashSet::new();
             runs.retain(|r| seen.insert(*r));
             if runs.is_empty() {
-                bail!("--run か --peers-of で比較する実行を指定してください");
+                bail!(
+                    "--run・--peers-of・--rule-peers-of のいずれかで比較する実行を指定してください"
+                );
             }
             print!("{}", report::compare_table(db.conn(), &runs, h)?);
             if let Some(path) = out {

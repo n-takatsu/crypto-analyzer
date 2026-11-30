@@ -122,6 +122,48 @@ pub fn store_refreshed_candles(
     Ok(())
 }
 
+/// 開始時刻が `before` より前の足を、新しい順に最大 `limit` 本読み出す（足りない履歴を遡って探すため）。
+pub fn load_candles_before(
+    conn: &Connection,
+    exchange: &str,
+    pair: &str,
+    interval: Interval,
+    before: Timestamp,
+    limit: usize,
+) -> Result<Vec<Candle>> {
+    let mut stmt = conn.prepare(
+        "SELECT open_time, open, high, low, close, volume FROM candles
+         WHERE exchange = ?1 AND pair = ?2 AND interval = ?3 AND open_time < ?4
+         ORDER BY open_time DESC LIMIT ?5",
+    )?;
+    let rows = stmt.query_map(
+        params![exchange, pair, interval.as_str(), before.ms(), limit as i64],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        },
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (t, o, h, l, c, v) = row?;
+        out.push(Candle {
+            open_time: Timestamp(t),
+            open: parse_dec(&o)?,
+            high: parse_dec(&h)?,
+            low: parse_dec(&l)?,
+            close: parse_dec(&c)?,
+            volume: parse_dec(&v)?,
+        });
+    }
+    Ok(out)
+}
+
 /// 期間内（開始時刻が `[from, to)`）のローソク足を古い順に読み出す。
 pub fn load_candles(
     conn: &Connection,

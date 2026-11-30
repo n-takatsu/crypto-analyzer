@@ -13,7 +13,10 @@ use rust_decimal::Decimal;
 
 use crypto_analyzer::catalog::{Catalog, import};
 use crypto_analyzer::domain::{Candle, Interval, TimeRange, Timestamp, dec, parse_dec};
-use crypto_analyzer::engine::{Clock, ExecModel, FeeMode, PaperOptions, RunConfig, run_paper};
+use crypto_analyzer::engine::{
+    AnomalyRule, Clock, EventRule, EventRuleMode, ExecModel, FeeMode, PaperOptions, RunConfig,
+    run_paper,
+};
 use crypto_analyzer::execution::PriceModel;
 use crypto_analyzer::market_data::CandleSource;
 use crypto_analyzer::market_data::book::{BookLevel, BookSource, OrderBook};
@@ -83,6 +86,10 @@ struct FakeCandles {
     /// 取得の回数。`stop_on_fetch` 回目の取得で中断の合図を立てる。
     fetches: Rc<Cell<usize>>,
     stop_on_fetch: Option<(usize, Arc<AtomicBool>)>,
+    /// 返さない足（足の欠けを再現する）の、最新の確定済みの足から数えた位置（0 が最新）。
+    gaps: Vec<i64>,
+    /// `gaps` を当てる最初の判断時刻（None なら常に当てる）。
+    gaps_from: Option<Timestamp>,
 }
 
 impl CandleSource for FakeCandles {
@@ -107,6 +114,9 @@ impl CandleSource for FakeCandles {
         let last_open = self.available.get();
         let forming = self.now.get();
         Ok((-48..=0)
+            .filter(|i| {
+                self.gaps_from.is_some_and(|g| self.now.get() < g) || !self.gaps.contains(&-i)
+            })
             .map(|i| last_open.plus_ms(i * HOUR))
             .chain(std::iter::once(forming))
             .map(|open_time| {
@@ -228,6 +238,8 @@ fn config() -> RunConfig {
         code_version: None,
         unsupported: vec![],
         parent_run_id: None,
+        event_rule: None,
+        anomaly_rule: None,
     }
 }
 
@@ -282,6 +294,13 @@ struct Opts {
     books_exchange: &'static str,
     /// 時刻源を渡さず、実時間の時刻源を使う（起動時の取得を通す）。
     realtime: bool,
+    /// 異常な値動きの検出ルール。
+    anomaly: Option<AnomalyRule>,
+    /// 予定イベントのルール。
+    event_rule: Option<EventRule>,
+    /// 取得元が返さない足（`FakeCandles::gaps`）と、それを当てる最初の判断時刻。
+    gaps: Vec<i64>,
+    gaps_from: Option<Timestamp>,
 }
 
 impl Opts {
@@ -297,6 +316,10 @@ impl Opts {
             snapshot_levels: 5,
             books_exchange: "ex",
             realtime: false,
+            anomaly: None,
+            event_rule: None,
+            gaps: vec![],
+            gaps_from: None,
         }
     }
 }
@@ -325,6 +348,8 @@ fn try_run_with(
         fail_pair: f.fail_pair.clone(),
         fetches: Rc::new(Cell::new(0)),
         stop_on_fetch: o.stop_on_fetch.map(|n| (n, f.stop.clone())),
+        gaps: o.gaps.clone(),
+        gaps_from: o.gaps_from,
     };
     let clock = ScriptClock {
         ticks: o.ticks,
@@ -347,7 +372,11 @@ fn try_run_with(
         &f.db,
         &f.catalog,
         strategy,
-        &config(),
+        &RunConfig {
+            anomaly_rule: o.anomaly.clone(),
+            event_rule: o.event_rule.clone(),
+            ..config()
+        },
         PaperOptions {
             candles: &candles,
             books: Box::new(Renamed(o.books_exchange, books)),
@@ -676,13 +705,17 @@ fn unreadable_stored_candle_fails_the_run_instead_of_skipping() {
     let f = fixture();
     // 解釈できない値の行。実行の準備は期間の開始の 2 本前から読み、判断時刻 tick(0) の取り直しは
     // 3 本前から読むので、開始時刻 tick(-3) の行は取り直しでだけ読む。
-    // 保存元が違う確定済みの行（確定後に保存）なので、取得した足で上書きされない
+    // （準備で必要な 1 本は tick(-1) の正常な行でそろうので、準備では古い足を遡って読まない）
+    // どちらも保存元が違う確定済みの行（確定後に保存）なので、取得した足で上書きされない
     f.db.conn()
-        .execute(
+        .execute_batch(&format!(
             "INSERT INTO candles (exchange, pair, interval, open_time, open, high, low, close, volume, source, fetched_at)
-             VALUES ('ex', 'btc_jpy', '1hour', ?1, 'x', 'x', 'x', 'x', 'x', 'test', ?2)",
-            [tick(-3).ms(), tick(50).ms()],
-        )
+             VALUES ('ex', 'btc_jpy', '1hour', {bad}, 'x', 'x', 'x', 'x', 'x', 'test', {at}),
+                    ('ex', 'btc_jpy', '1hour', {ok}, '1', '1', '1', '1', '1', 'test', {at});",
+            bad = tick(-3).ms(),
+            ok = tick(-1).ms(),
+            at = tick(50).ms()
+        ))
         .unwrap();
     let mut s = HoldStrategy::new("BTC");
     let e = try_run_with(
@@ -883,4 +916,168 @@ fn stop_during_book_prefetch_does_not_process_the_tick() {
     assert_eq!((r.ticks, r.status), (0, "aborted"));
     assert_eq!(f.calls.get(), 1);
     assert_eq!(count(&f.db, "SELECT COUNT(*) FROM decisions"), 0);
+}
+
+#[test]
+fn refresh_fetches_enough_history_for_the_anomaly_rule() {
+    let f = fixture();
+    let mut s = HoldStrategy::new("BTC");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            anomaly: Some(AnomalyRule {
+                lookback: 30,
+                multiplier: dec("3"),
+            }),
+            ..Opts::new(vec![tick(1)])
+        },
+    )
+    .unwrap();
+    assert_eq!(r.ticks, 1);
+    // 異常な値動きの判定には直近 lookback + 2 = 32 本が要る。戦略（必要 1 本）の分だけでなく、
+    // その本数を取得して保存し、判断に使えるようにする
+    let n = count(
+        &f.db,
+        "SELECT COUNT(*) FROM candles WHERE pair = 'btc_jpy' AND source = 'ex_paper'",
+    );
+    assert!(n >= 32, "{n}");
+}
+
+#[test]
+fn refresh_widens_the_fetch_when_bars_are_missing() {
+    let f = fixture();
+    let mut s = HoldStrategy::new("BTC");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            anomaly: Some(AnomalyRule {
+                lookback: 30,
+                multiplier: dec("3"),
+            }),
+            // 直近の 34 本のうち 5 本が欠けている（時刻だけで決めた取得範囲では 32 本に届かない）
+            gaps: vec![3, 4, 10, 11, 20],
+            ..Opts::new(vec![tick(1)])
+        },
+    )
+    .unwrap();
+    assert_eq!(r.ticks, 1);
+    let n = count(
+        &f.db,
+        "SELECT COUNT(*) FROM candles WHERE pair = 'btc_jpy' AND source = 'ex_paper'",
+    );
+    assert!(n >= 32, "{n}");
+}
+
+#[test]
+fn too_few_bars_after_widening_skip_only_the_normal_decision() {
+    let f = fixture();
+    let mut s = HoldStrategy::new("BTC");
+    let anomaly = Some(AnomalyRule {
+        lookback: 30,
+        multiplier: dec("3"),
+    });
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            anomaly: anomaly.clone(),
+            // 最新の 5 本の前に長い欠けがあり、その先に 8 本だけある（広げて取り直しても 32 本に届かない）
+            gaps: (5..=40).collect(),
+            ..Opts::new(vec![tick(1)])
+        },
+    )
+    .unwrap();
+    // 判断時刻の処理は進め、足りないまま戦略に判断させず skipped_data として記録する（残高は記録、注文は出さない）
+    assert_eq!((r.ticks, r.skipped, r.status), (1, 0, "finished"));
+    let (action, reason): (String, String) =
+        f.db.conn()
+            .query_row("SELECT action, reason FROM decisions", [], |x| {
+                Ok((x.get(0)?, x.get(1)?))
+            })
+            .unwrap();
+    assert_eq!(action, "skipped_data");
+    assert!(reason.contains("足りない"), "{reason}");
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM equity_snapshots"), 1);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM fills"), 0);
+    let text = report::summary(f.db.conn(), r.run_id).unwrap();
+    assert!(text.contains("足りず見送った判断 1 回"), "{text}");
+
+    // 欠けがなく必要な本数がそろえば、通常どおり判断する
+    let f = fixture();
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            anomaly,
+            ..Opts::new(vec![tick(1)])
+        },
+    )
+    .unwrap();
+    assert_eq!((r.ticks, r.skipped), (1, 0));
+    let action: String =
+        f.db.conn()
+            .query_row("SELECT action FROM decisions", [], |x| x.get(0))
+            .unwrap();
+    assert_eq!(action, "enter");
+}
+
+#[test]
+fn forced_exit_runs_even_when_bars_for_the_decision_are_short() {
+    let mut f = fixture();
+    // tick(2) に ETH の取扱廃止が発表される。同じ tick(2) に日程が公表される予定イベントの前 100 時間に、
+    // 取得元が返すすべての足（48 時間分）が重なる（指標から外すと、判断に使える足が 1 本もない）
+    import::import_str(
+        f.db.conn(),
+        &format!(
+            "[[instrument_events]]\nexchange = \"ex\"\npair = \"eth_jpy\"\nts = \"{t2}\"\nkind = \"delist_announced\"\neffective_at = \"{t50}\"\n\n\
+             [[market_events]]\nts = \"{t2}\"\nschedule_type = \"scheduled\"\ncategory = \"fomc\"\ntitle = \"E\"\nknown_at = \"{t2}\"\nwindow_from = \"{t2}\"\nwindow_to = \"{t3}\"\n",
+            t2 = tick(2).to_utc().unwrap().to_rfc3339(),
+            t3 = tick(3).to_utc().unwrap().to_rfc3339(),
+            t50 = tick(50).to_utc().unwrap().to_rfc3339()
+        ),
+    )
+    .unwrap();
+    f.catalog = Catalog::load(f.db.conn()).unwrap();
+    let mut s = HoldStrategy::new("ETH");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            event_rule: Some(EventRule {
+                categories: vec!["fomc".into()],
+                pre_hours: 100,
+                post_hours: 1,
+                mode: EventRuleMode::ExcludeFromSignal,
+            }),
+            ..Opts::new(vec![tick(1), tick(2), tick(3)])
+        },
+    )
+    .unwrap();
+    assert_eq!(r.ticks, 3);
+    let action_at = |t: Timestamp| -> String {
+        f.db.conn()
+            .query_row(
+                "SELECT action FROM decisions WHERE ts = ?1",
+                [t.ms()],
+                |x| x.get(0),
+            )
+            .unwrap()
+    };
+    // tick(1) は足がそろって ETH を買う。tick(2) は指標から外した後の足が足りないが、廃止発表による売却は行う
+    assert_eq!(action_at(tick(1)), "enter");
+    assert_eq!(action_at(tick(2)), "forced_exit");
+    // tick(3) は売却するものがなく、足りないまま判断せずに見送る
+    assert_eq!(action_at(tick(3)), "skipped_data");
+    // 売却の約定は、forced_exit の判断に結び付く（約定時刻は板の取得時刻）
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT COUNT(*) FROM fills f JOIN orders o ON o.order_id = f.order_id
+             JOIN decisions d ON d.decision_id = o.decision_id
+             WHERE f.pair = 'eth_jpy' AND f.side = 'sell' AND d.action = 'forced_exit'"
+        ),
+        1
+    );
 }
