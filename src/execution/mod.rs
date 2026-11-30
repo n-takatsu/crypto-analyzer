@@ -39,6 +39,8 @@ pub struct ExecContext {
     pub min_order_qty: Option<Decimal>,
 }
 
+use std::sync::atomic::AtomicBool;
+
 pub trait Executor {
     fn submit(&mut self, order: &OrderRequest, ctx: &ExecContext) -> Result<ExecOutcome>;
 
@@ -51,8 +53,11 @@ pub trait Executor {
 
     /// 判断時刻の処理（書き込みトランザクション）を始める前に、売買しうるペアの板を取得しておく。
     /// 板を使う執行は、次にこれが呼ばれるまで、`submit`・`preview` でこの板だけを使う。
+    /// 各ペアの取得の前に `stop` を確かめ、中断の合図があれば残りを取得せずに false を返す。
     /// 既定は何もしない（板を使わない執行向け）。
-    fn prefetch_books(&mut self, _pairs: &[String]) {}
+    fn prefetch_books(&mut self, _pairs: &[String], _stop: &AtomicBool) -> bool {
+        true
+    }
 
     /// 直前の `submit` で約定価格の根拠にした板（上位の段）。板を使わない執行では `None`。
     /// engine が `book_snapshots` に記録する。

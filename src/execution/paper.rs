@@ -10,6 +10,7 @@
 //!   その後の `submit`・`preview` は取得済みの板だけを使い、通信しない（取得できなかったペアの注文は約定させない）。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rust_decimal::Decimal;
 
@@ -146,21 +147,22 @@ impl Executor for PaperExecutor {
         Ok(outcome)
     }
 
-    fn prefetch_books(&mut self, pairs: &[String]) {
+    fn prefetch_books(&mut self, pairs: &[String], stop: &AtomicBool) -> bool {
         self.cached = None;
-        let books = pairs
-            .iter()
-            .map(|pair| {
-                let book = self.books.order_book(pair).map_err(|e| {
-                    eprintln!(
-                        "{pair} の板の取得に失敗しました（{e}）。この判断時刻では約定させません"
-                    );
-                    e.to_string()
-                });
-                (pair.clone(), book)
-            })
-            .collect();
+        self.prefetched = None;
+        let mut books = HashMap::new();
+        for pair in pairs {
+            if stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            let book = self.books.order_book(pair).map_err(|e| {
+                eprintln!("{pair} の板の取得に失敗しました（{e}）。この判断時刻では約定させません");
+                e.to_string()
+            });
+            books.insert(pair.clone(), book);
+        }
         self.prefetched = Some(books);
+        true
     }
 
     fn take_book_snapshot(&mut self) -> Option<OrderBook> {

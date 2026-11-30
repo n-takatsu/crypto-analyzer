@@ -494,6 +494,16 @@ impl<'a> Runner<'a> {
             if stopped(&paper) {
                 break;
             }
+            // 設定の期間より後の判断時刻は扱わない（期間内の銘柄しか準備していないため）。
+            // 実時間の時刻源はこの時刻を返さない。外から渡された時刻源でも同じ扱いにする
+            if paper.is_some() && t > self.cfg.range.to {
+                eprintln!(
+                    "{} は設定の期間（{} まで）より後のため、ここで終えます",
+                    t.to_jst_string(),
+                    self.cfg.range.to.to_jst_string()
+                );
+                break;
+            }
             if let Some(opts) = paper.as_ref() {
                 match self.wait_for_data(opts, t) {
                     Ok(DataStatus::Ready) => {}
@@ -513,14 +523,17 @@ impl<'a> Runner<'a> {
                     break;
                 }
             }
+            // デモでは、売買しうるペアの板を書き込みトランザクションの外で先に取得しておく
+            // （取引所の応答を待つ間、DB の書き込みロックを持たない。docs/architecture.md §6.1）。
+            // 取得の途中や取得後に中断の合図があれば、この判断時刻を処理せずに中断する
+            if let Some(opts) = paper.as_ref() {
+                let pairs = self.book_pairs(t);
+                if !self.executor.prefetch_books(&pairs, &opts.stop) || stopped(&paper) {
+                    break;
+                }
+            }
             // 開始・処理・コミットのどれが失敗しても同じ失敗処理に進む。
             // トランザクションはこのブロックの中で解放（失敗時はロールバック）される。
-            // デモでは、売買しうるペアの板を書き込みトランザクションの外で先に取得しておく
-            // （取引所の応答を待つ間、DB の書き込みロックを持たない。docs/architecture.md §6.1）
-            if paper.is_some() {
-                let pairs = self.book_pairs(t);
-                self.executor.prefetch_books(&pairs);
-            }
             let result = (|| -> Result<()> {
                 let tx = conn.unchecked_transaction()?;
                 self.tick(t)?;
@@ -604,7 +617,8 @@ impl<'a> Runner<'a> {
         let warmup = self.strategy.warmup_bars().max(1) as i64;
         let range = TimeRange::new(t.plus_ms(-(warmup + 2) * iv.duration_ms()), t.plus_ms(1))?;
         let fetched_at = Timestamp(chrono::Utc::now().timestamp_millis());
-        let source = format!("{}_public", self.cfg.exchange);
+        // `fetch` コマンド（`<取引所>_public`）とは別の保存元にし、`fetch` で保存した確定足を上書きしない
+        let source = format!("{}_paper", self.cfg.exchange);
         let pairs: Vec<(Asset, String)> = self
             .needed_assets(t)
             .into_iter()
@@ -824,9 +838,12 @@ impl<'a> Runner<'a> {
             size,
         };
         let outcome = self.executor.submit(&order, &ctx)?;
+        // 板は約定した注文の分だけ記録する（約定に結び付かない板を book-stats の集計に混ぜない）
         let snapshot_id = match self.executor.take_book_snapshot() {
-            Some(book) => Some(recorder::insert_book_snapshot(self.conn, &book)?),
-            None => None,
+            Some(book) if matches!(outcome, ExecOutcome::Filled(_)) => {
+                Some(recorder::insert_book_snapshot(self.conn, &book)?)
+            }
+            _ => None,
         };
         let fill_id = recorder::insert_order_and_fill(
             self.conn,

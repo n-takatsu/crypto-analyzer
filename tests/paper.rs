@@ -136,6 +136,8 @@ struct FakeBooks {
     probe: Rc<RefCell<Option<rusqlite::Connection>>>,
     /// 取得中に DB の書き込みロックが取られていた回数。
     locked: Rc<Cell<usize>>,
+    /// この回数目の取得で中断の合図を立てる。
+    stop_on_book: Option<(usize, Arc<AtomicBool>)>,
 }
 
 impl BookSource for FakeBooks {
@@ -144,6 +146,11 @@ impl BookSource for FakeBooks {
     }
     fn order_book(&self, pair: &str) -> Result<OrderBook> {
         self.calls.set(self.calls.get() + 1);
+        if let Some((n, stop)) = &self.stop_on_book
+            && self.calls.get() >= *n
+        {
+            stop.store(true, Ordering::SeqCst);
+        }
         if let Some(c) = self.probe.borrow().as_ref()
             && c.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_err()
         {
@@ -268,6 +275,7 @@ struct Opts {
     hide: Option<Timestamp>,
     stop_after: Option<usize>,
     stop_on_fetch: Option<usize>,
+    stop_on_book: Option<usize>,
     retries: u32,
     max_ticks: Option<usize>,
     snapshot_levels: usize,
@@ -283,6 +291,7 @@ impl Opts {
             hide: None,
             stop_after: None,
             stop_on_fetch: None,
+            stop_on_book: None,
             retries: 0,
             max_ticks: None,
             snapshot_levels: 5,
@@ -332,6 +341,7 @@ fn try_run_with(
         fail: f.fail_books.clone(),
         probe: f.probe.clone(),
         locked: f.locked.clone(),
+        stop_on_book: o.stop_on_book.map(|n| (n, f.stop.clone())),
     };
     run_paper(
         &f.db,
@@ -664,13 +674,14 @@ fn stop_before_startup_fetch_does_not_fetch() {
 #[test]
 fn unreadable_stored_candle_fails_the_run_instead_of_skipping() {
     let f = fixture();
-    // 解釈できない値の行。実行の準備で読む範囲（設定の期間）の外で、判断時刻 tick(102) の取り直しでだけ読む
-    // （判断時刻に始まる行なので、取得した形成中の足は保存されず上書きされない）
+    // 解釈できない値の行。実行の準備は期間の開始の 2 本前から読み、判断時刻 tick(0) の取り直しは
+    // 3 本前から読むので、開始時刻 tick(-3) の行は取り直しでだけ読む。
+    // 保存元が違う確定済みの行（確定後に保存）なので、取得した足で上書きされない
     f.db.conn()
         .execute(
             "INSERT INTO candles (exchange, pair, interval, open_time, open, high, low, close, volume, source, fetched_at)
-             VALUES ('ex', 'btc_jpy', '1hour', ?1, 'x', 'x', 'x', 'x', 'x', 'test', 0)",
-            [tick(102).ms()],
+             VALUES ('ex', 'btc_jpy', '1hour', ?1, 'x', 'x', 'x', 'x', 'x', 'test', ?2)",
+            [tick(-3).ms(), tick(50).ms()],
         )
         .unwrap();
     let mut s = HoldStrategy::new("BTC");
@@ -679,7 +690,7 @@ fn unreadable_stored_candle_fails_the_run_instead_of_skipping() {
         &mut s,
         Opts {
             retries: 3,
-            ..Opts::new(vec![tick(102)])
+            ..Opts::new(vec![tick(0)])
         },
     )
     .unwrap_err();
@@ -747,7 +758,7 @@ fn refresh_keeps_imported_closed_candles_but_replaces_forming_ones() {
     );
     assert_eq!(
         stored(&f.db, "eth_jpy", tick(0)),
-        ("10000000".into(), "ex_public".into())
+        ("10000000".into(), "ex_paper".into())
     );
 }
 
@@ -786,4 +797,90 @@ fn failed_book_fetch_rejects_the_order_without_failing_the_run() {
             .query_row("SELECT reject_reason FROM orders", [], |x| x.get(0))
             .unwrap();
     assert!(reason.contains("板を取得できませんでした"), "{reason}");
+}
+
+#[test]
+fn ticks_after_the_configured_range_end_the_run() {
+    let f = fixture();
+    // 設定の期間は tick(100) まで。外から渡した時刻源が期間外の判断時刻を返しても扱わない
+    let r = run(&f, vec![tick(1), tick(101), tick(102)], None, None, 0);
+    assert_eq!((r.ticks, r.skipped, r.status), (1, 0, "finished"));
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM decisions"), 1);
+}
+
+#[test]
+fn refresh_does_not_overwrite_candles_saved_by_fetch() {
+    use crypto_analyzer::storage::candles::upsert_candles;
+    let f = fixture();
+    // `fetch` コマンドで保存した確定済みの足（保存元 ex_public、確定後に保存）
+    upsert_candles(
+        f.db.conn(),
+        "ex",
+        "btc_jpy",
+        Interval::Hour1,
+        &[candle_at(tick(0), "12345")],
+        "ex_public",
+        tick(5),
+    )
+    .unwrap();
+    let r = run(&f, vec![tick(1)], None, None, 0);
+    assert_eq!(r.ticks, 1);
+    assert_eq!(
+        stored(&f.db, "btc_jpy", tick(0)),
+        ("12345".into(), "ex_public".into())
+    );
+    // デモが保存した足は別の保存元になる
+    assert_eq!(stored(&f.db, "btc_jpy", tick(-1)).1, "ex_paper".to_string());
+}
+
+#[test]
+fn only_books_of_filled_orders_are_recorded_and_counted() {
+    let f = fixture();
+    // 買い気配がない: 1 回目の BTC の買いは約定し、2 回目の乗り換えの売りは約定しない
+    f.bid_qty.set(Decimal::ZERO);
+    let mut s = Switch { switch_at: tick(2) };
+    let r = try_run_with(&f, &mut s, Opts::new(vec![tick(1), tick(2)])).unwrap();
+    assert_eq!(r.ticks, 2);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM orders"), 2);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM fills"), 1);
+    // 約定しなかった売りの板は記録しない
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM book_snapshots"), 1);
+
+    // 約定に結び付かない板（以前の実行で記録されたものなど）は集計に含めない
+    let book = OrderBook::new(
+        "ex",
+        "btc_jpy",
+        Timestamp(0),
+        vec![BookLevel {
+            price: dec("20000000"),
+            qty: dec("1"),
+        }],
+        vec![BookLevel {
+            price: dec("1"),
+            qty: dec("1"),
+        }],
+    )
+    .unwrap();
+    crypto_analyzer::recorder::insert_book_snapshot(f.db.conn(), &book).unwrap();
+    let st = report::book::book_stats(f.db.conn(), "ex", "btc_jpy", dec("20000")).unwrap();
+    assert_eq!(st.snapshots, 1);
+}
+
+#[test]
+fn stop_during_book_prefetch_does_not_process_the_tick() {
+    let f = fixture();
+    let mut s = HoldStrategy::new("BTC");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            // 最初の板の取得中に中断の合図。残りのペアは取得せず、この判断時刻は処理しない
+            stop_on_book: Some(1),
+            ..Opts::new(vec![tick(1), tick(2)])
+        },
+    )
+    .unwrap();
+    assert_eq!((r.ticks, r.status), (0, "aborted"));
+    assert_eq!(f.calls.get(), 1);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM decisions"), 0);
 }
