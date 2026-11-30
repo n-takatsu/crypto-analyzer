@@ -1,0 +1,64 @@
+# 段階の切替（#23）の実行設定の例。初めは積立、予定日から逆張り（平均回帰）で売買する。
+# 保有は切替のために売らずに引き継ぎ、移り先の戦略が判断する。予定日に含み損が大きければ延期できる。
+#
+#   crypto-analyzer backtest --config examples/run.phases.example.toml
+#   crypto-analyzer report --run <実行 ID>     # 段階ごとの成績、延期の回数・期間・含み損、含み損の日数
+#
+# 切替の日付・延期の設定の違いや、積立を続ける・初めから売買する場合は、候補として並べて比べる
+# （候補は最初の段階の入金の予定をそろえる。比較は参考で、設定は自動で切り替えない）:
+#   crypto-analyzer backtest --config examples/run.phases.example.toml --config examples/run.accumulate.example.toml \
+#     --config my_other_date.local.toml
+#   crypto-analyzer risk --children-of <親の実行 ID>
+# 初めから売買する候補は、[[phases]] の from を [run] の from と同じ日にし、deposits = "continue" にする。
+#
+# 日付・予算・規則・延期の条件・税率は動作確認用の例であり、推奨値ではない（本ツールは投資助言を行わない）。
+
+[run]
+exchange = "bitbank"
+interval = "1day"
+from = "2024-01-01"
+to = "2025-01-01"
+watchlist = "main"
+initial_jpy = "0"
+# 入金をやめる段階（deposits = "stop"）がある実行では lump: は使えない（一括購入は入金の予定の全額で始めるため）
+benchmarks = ["dca:first_day", "cash"]
+
+# 最初の段階: 積立（入金の予定は最初の段階のものを使う）
+[strategy]
+name = "accumulate"
+period = "weekly"
+budget_jpy = "10000"
+asset = "BTC"
+lookback = 7
+
+# 次の段階: 2024-07-01（JST）以降の最初の判断時刻で逆張りに切り替える
+[[phases]]
+from = "2024-07-01"
+deposits = "stop"            # stop（既定。入金をやめる）または continue（積立の入金を続け、売買の資金にする）
+[phases.strategy]
+name = "mean_reversion"
+lookback = 20
+entry_drop = "0.1"
+max_hold_bars = 14           # 0 にすると、価格が平均まで戻らない限り売らない（下げ続けると保有したまま動かない）
+
+# 延期の条件（任意）。予定日の判断時刻に、保有の含み損の比率（含み損 ÷ 取得価額）がこの値以上なら延期する
+[phases.postpone]
+max_unrealized_loss = "0.1"
+mode = "until"               # until（日時指定）または indefinite（無期限。条件から外れた最初の判断時刻で切り替える）。省略できない
+until = "2024-08-01"         # mode = "until" のときの延期先
+recheck = true               # 延期先でも条件に当たれば、同じ長さ（1 か月）だけ延期を重ねる（省略で false: 延期先で切り替える）
+
+[fees]
+mode = "historical"
+
+[exec_model]
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"
+
+# 税額の見込み（任意）。税率の変更を見込む場合は期間ごとの税率を並べる（実現損益は売却の時点、含み益は最終時点の税率）
+[tax]
+rate = "0.2"
+# [[tax.periods]]
+# from = "2024-10-01"
+# rate = "0.2"

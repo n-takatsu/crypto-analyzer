@@ -495,6 +495,7 @@ CREATE TABLE IF NOT EXISTS equity_snapshots (
     max_weight      TEXT NOT NULL,              -- 取引所内で最大の1銘柄が占める比率（集中度）
     deposited_jpy   TEXT NOT NULL DEFAULT '0',  -- 元手と、その時点までの入金の累計（#22。入金のない実行では元手）
     pre_deposit_jpy TEXT,                       -- この判断時刻に入金した場合の、入金直前の評価額（時間加重の損益率の区間の終わり、#22）
+    unrealized_pnl_jpy TEXT NOT NULL DEFAULT '0', -- 保有の含み損益（評価額 − 取得価額。負なら含み損、#23）
     PRIMARY KEY (run_id, ts)
 ) WITHOUT ROWID;
 
@@ -508,6 +509,26 @@ CREATE TABLE IF NOT EXISTS deposits (
     deposited_after TEXT NOT NULL               -- 入金後の元手と入金の累計
 );
 CREATE INDEX IF NOT EXISTS idx_deposits_run_ts ON deposits (run_id, ts);
+
+-- 段階の切替と延期（#23）。段階の切替を持つ実行だけが記録する
+CREATE TABLE IF NOT EXISTS phase_events (
+    phase_event_id  INTEGER PRIMARY KEY,
+    run_id          INTEGER NOT NULL REFERENCES runs(run_id),
+    ts              INTEGER NOT NULL,           -- 判断時刻
+    kind            TEXT NOT NULL CHECK (kind IN (
+                        'start',                -- 最初の段階で始めた
+                        'switch',               -- 次の段階へ切り替えた
+                        'postpone'              -- 延期の条件に当たり、切替を延期した
+                    )),
+    phase_index     INTEGER NOT NULL CHECK (phase_index >= 0), -- start・switch はその後の段階、postpone は延期した切替の移り先（0 から）
+    strategy        TEXT NOT NULL,              -- phase_index の段階の戦略
+    scheduled_at    INTEGER,                    -- 切替の予定日（start では NULL）
+    holdings_cost_jpy  TEXT NOT NULL,           -- その時点の保有の取得価額
+    holdings_value_jpy TEXT NOT NULL,           -- その時点の保有の評価額
+    postponed_until INTEGER,                    -- postpone: 次に条件を見る日時。無期限なら NULL
+    reason          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_phase_events_run_ts ON phase_events (run_id, ts);
 
 -- 比較基準の評価額の推移
 CREATE TABLE IF NOT EXISTS benchmark_snapshots (

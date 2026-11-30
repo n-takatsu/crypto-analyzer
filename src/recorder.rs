@@ -345,14 +345,16 @@ pub struct EquityRecord {
     pub deposited_jpy: Decimal,
     /// この判断時刻に入金した場合の、入金直前の評価額（この判断時刻の価格）。入金がなければ `None`。
     pub pre_deposit_jpy: Option<Decimal>,
+    /// 保有の含み損益（評価額 − 取得価額、#23）。
+    pub unrealized_pnl_jpy: Decimal,
 }
 
 pub fn insert_equity(conn: &Connection, run_id: i64, e: &EquityRecord) -> Result<()> {
     conn.execute(
         "INSERT INTO equity_snapshots (run_id, ts, jpy_balance, holdings_json, locked_json, hot_jpy,
                                        unprotected_jpy, cold_btc, total_jpy, max_weight, deposited_jpy,
-                                       pre_deposit_jpy)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                       pre_deposit_jpy, unrealized_pnl_jpy)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             run_id,
             e.ts.ms(),
@@ -366,6 +368,7 @@ pub fn insert_equity(conn: &Connection, run_id: i64, e: &EquityRecord) -> Result
             d(e.max_weight.round_dp(6)),
             d(e.deposited_jpy),
             e.pre_deposit_jpy.map(d),
+            d(e.unrealized_pnl_jpy),
         ],
     )?;
     Ok(())
@@ -383,6 +386,41 @@ pub fn insert_deposit(
     conn.execute(
         "INSERT INTO deposits (run_id, ts, amount_jpy, periods, deposited_after) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![run_id, ts.ms(), d(amount), periods, d(deposited_after)],
+    )?;
+    Ok(())
+}
+
+/// 段階の切替・延期の記録（#23）。
+pub struct PhaseEventRecord<'a> {
+    pub ts: Timestamp,
+    /// `start` / `switch` / `postpone`
+    pub kind: &'a str,
+    pub phase_index: usize,
+    pub strategy: &'a str,
+    pub scheduled_at: Option<Timestamp>,
+    pub holdings_cost_jpy: Decimal,
+    pub holdings_value_jpy: Decimal,
+    pub postponed_until: Option<Timestamp>,
+    pub reason: &'a str,
+}
+
+pub fn insert_phase_event(conn: &Connection, run_id: i64, e: &PhaseEventRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO phase_events (run_id, ts, kind, phase_index, strategy, scheduled_at,
+                                   holdings_cost_jpy, holdings_value_jpy, postponed_until, reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            run_id,
+            e.ts.ms(),
+            e.kind,
+            e.phase_index as i64,
+            e.strategy,
+            e.scheduled_at.map(|t| t.ms()),
+            d(e.holdings_cost_jpy),
+            d(e.holdings_value_jpy),
+            e.postponed_until.map(|t| t.ms()),
+            e.reason,
+        ],
     )?;
     Ok(())
 }

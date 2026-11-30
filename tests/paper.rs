@@ -1570,3 +1570,91 @@ fn paper_set_aligns_deposit_origin_and_notes_lump_funding() {
     let s = report::summary(f.db.conn(), by("early").run_id.unwrap()).unwrap();
     assert!(s.contains("※ lump:BTC は元手と予定の入金の合計"), "{s}");
 }
+
+#[test]
+fn paper_switches_phases_at_the_scheduled_decision() {
+    use crypto_analyzer::strategy::accumulate::{Accumulate, AccumulateParams, Period};
+    use crypto_analyzer::strategy::phased::{DepositsAfter, Phase, Phased};
+    // 段階の切替（#23）: 積立（1 日ごと）から、予定日時 tick(14) 以降の最初の判断時刻で ETH の保有へ
+    let f = fixture();
+    let acc = Accumulate::new(
+        AccumulateParams {
+            period: Period::Days {
+                days: 1,
+                anchor_day: 0,
+            },
+            budget_jpy: dec("20000"),
+            targets: vec![("BTC".into(), Decimal::ONE)],
+            lookback: 2,
+            delay_rise: None,
+            buy_below_mean: false,
+        },
+        Interval::Hour1,
+        config().range.from,
+    )
+    .unwrap();
+    let mut s = Phased::new(vec![
+        Phase {
+            from: None,
+            strategy: Box::new(acc),
+            postpone: None,
+            deposits: DepositsAfter::Stop,
+        },
+        Phase {
+            from: Some(tick(13).plus_ms(1)),
+            strategy: Box::new(HoldStrategy::new("ETH")),
+            postpone: None,
+            deposits: DepositsAfter::Continue,
+        },
+    ])
+    .unwrap();
+    let r = try_run_with(&f, &mut s, Opts::new(vec![tick(1), tick(14), tick(15)])).unwrap();
+    assert_eq!((r.ticks, r.status), (3, "finished"));
+    let ev: Vec<(i64, String)> = {
+        let mut stmt =
+            f.db.conn()
+                .prepare("SELECT ts, kind FROM phase_events WHERE run_id = ?1 ORDER BY ts")
+                .unwrap();
+        stmt.query_map([r.run_id], |x| Ok((x.get(0)?, x.get(1)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        ev,
+        vec![
+            (tick(1).ms(), "start".to_string()),
+            (tick(14).ms(), "switch".to_string())
+        ]
+    );
+    // 切替の判断時刻から ETH の保有が判断する（積立の買いはしない）
+    assert_eq!(
+        count(
+            &f.db,
+            &format!(
+                "SELECT COUNT(*) FROM decisions WHERE run_id = {} AND action = 'accumulate'",
+                r.run_id
+            )
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            &format!(
+                "SELECT COUNT(*) FROM fills WHERE run_id = {} AND pair = 'eth_jpy' AND side = 'buy'",
+                r.run_id
+            )
+        ),
+        2,
+        "切替の判断時刻と、入金を続けた tick(15) に買う"
+    );
+    // 入金は続ける（6/1 と 6/2 の 2 回）
+    assert_eq!(
+        count(
+            &f.db,
+            &format!("SELECT COUNT(*) FROM deposits WHERE run_id = {}", r.run_id)
+        ),
+        2
+    );
+}

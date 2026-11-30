@@ -6,6 +6,7 @@ pub mod accumulate;
 pub mod hold;
 pub mod mean_reversion;
 pub mod momentum;
+pub mod phased;
 
 use std::collections::HashMap;
 
@@ -104,6 +105,11 @@ pub trait Strategy {
     fn warmup_bars(&self) -> usize {
         1
     }
+    /// いまの判断に必要な確定済みの足の本数。購入対象の判定・デモで待つ本数に使う
+    /// （データの読み込み範囲は `warmup_bars`）。段階の切替（#23）では、いまの段階の本数になる。
+    fn decision_bars(&self) -> usize {
+        self.warmup_bars()
+    }
     /// 期間ごとの入金の予定（積立だけが持つ）。`Some` なら engine が期間ごとに入金を記録する。
     fn deposit_plan(&self) -> Option<accumulate::DepositPlan> {
         None
@@ -114,6 +120,20 @@ pub trait Strategy {
     /// `Target::Accumulate` で指定した銘柄の買いで使った金額（手数料込み。約定しなければ 0）を知らせる
     /// （積立だけが使う）。
     fn on_buy_result(&mut self, _asset: &str, _spent_jpy: Decimal) {}
+    /// 段階の切替（#23）を持つ戦略だけが返す。いまの段階の番号（0 から）と戦略の名前。
+    fn current_phase(&self) -> Option<(usize, String)> {
+        None
+    }
+    /// 次の段階への切替の予定（段階の切替を持つ戦略だけが返す）。
+    fn next_switch(&self) -> Option<phased::SwitchRule> {
+        None
+    }
+    /// 次の段階へ切り替える（engine が予定日の後の判断時刻で、延期の条件を見てから呼ぶ）。
+    fn switch_phase(&mut self) {}
+    /// 段階の切替で入金をやめることがあるか（一括購入の比較基準は入金の予定の全額で始めるため、組み合わせない）。
+    fn deposits_may_stop(&self) -> bool {
+        false
+    }
     fn decide(&mut self, market: &MarketView, holding: &HoldingView, costs: &CostView) -> Decision;
 }
 

@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension};
 use rust_decimal::Decimal;
 
 use crate::domain::{Timestamp, parse_dec};
+use crate::engine::TaxConfig;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -132,11 +133,16 @@ pub fn yearly_income(conn: &Connection, run_id: i64) -> Result<Vec<YearlyIncome>
 }
 
 /// 税額の見込み（#22）。税率は実行設定の `[tax]`（`runs.tax_json`）で利用者が決めたもの。
+/// 税率の期間（#23）があれば、実現損益は売却の時点の税率、含み益は最終時点の税率で見込む。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaxEstimate {
+    /// 最終時点（含み益の見込みに使う）の税率。
     pub rate: Decimal,
     /// 売却済みの実現損益の合計（移動平均法、`cost_basis_events.realized_pnl_jpy`）。
     pub realized_pnl_jpy: Decimal,
+    /// 税率の期間ごとの実現損益（期間の開始時刻。最初の期間より前は `None`、税率、実現損益）。
+    /// 実現損益のある期間だけを古い順に並べる。
+    pub realized_by_rate: Vec<(Option<Timestamp>, Decimal, Decimal)>,
     /// 最終時点の保有の評価額（JPY を除く）。
     pub holdings_value_jpy: Decimal,
     /// 最終時点の保有の取得価額（移動平均法）。
@@ -149,8 +155,14 @@ impl TaxEstimate {
         self.holdings_value_jpy - self.holdings_cost_jpy
     }
 
+    /// 実現損益にかかる税額の見込み。税率の期間ごとに損益を合計し、利益の期間にその税率を当てる
+    /// （期間をまたぐ損益の通算はしない）。
     pub fn tax_on_realized_jpy(&self) -> Decimal {
-        (self.realized_pnl_jpy.max(Decimal::ZERO) * self.rate).round_dp(0)
+        self.realized_by_rate
+            .iter()
+            .map(|(_, rate, pnl)| (*pnl).max(Decimal::ZERO) * *rate)
+            .sum::<Decimal>()
+            .round_dp(0)
     }
 
     /// いま全部売った場合に含み益にかかる税額の見込み（含み損なら 0）。
@@ -174,27 +186,45 @@ pub fn estimate(conn: &Connection, run_id: i64) -> Result<Option<TaxEstimate>> {
     };
     let v: serde_json::Value = serde_json::from_str(&tax_json)
         .map_err(|e| Error::Invalid(format!("runs.tax_json を読めません: {e}")))?;
-    let rate = parse_dec(
-        v.get("rate")
-            .and_then(|r| r.as_str())
-            .ok_or_else(|| Error::Invalid("runs.tax_json に rate がありません".into()))?,
-    )?;
-    let last: Option<(String, String)> = conn
+    let cfg = TaxConfig::from_json(&v)?;
+    let last: Option<(i64, String, String)> = conn
         .query_row(
-            "SELECT total_jpy, jpy_balance FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts DESC LIMIT 1",
+            "SELECT ts, total_jpy, jpy_balance FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts DESC LIMIT 1",
             [run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((total, jpy)) = last else {
+    let Some((last_ts, total, jpy)) = last else {
         return Ok(None);
     };
     let mut realized = Decimal::ZERO;
+    // 税率の期間の番号（0 は最初の期間より前）ごとの実現損益
+    let mut by: BTreeMap<usize, Decimal> = BTreeMap::new();
     let mut stmt =
-        conn.prepare("SELECT realized_pnl_jpy FROM cost_basis_events WHERE run_id = ?1")?;
-    for r in stmt.query_map([run_id], |r| r.get::<_, String>(0))? {
-        realized += parse_dec(&r?)?;
+        conn.prepare("SELECT ts, realized_pnl_jpy FROM cost_basis_events WHERE run_id = ?1")?;
+    for r in stmt.query_map([run_id], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (ts, pnl) = r?;
+        let pnl = parse_dec(&pnl)?;
+        realized += pnl;
+        if pnl.is_zero() {
+            continue;
+        }
+        let k = cfg
+            .periods
+            .iter()
+            .take_while(|(from, _)| *from <= Timestamp(ts))
+            .count();
+        *by.entry(k).or_default() += pnl;
     }
+    let realized_by_rate = by
+        .into_iter()
+        .map(|(k, pnl)| match k {
+            0 => (None, cfg.rate, pnl),
+            k => (Some(cfg.periods[k - 1].0), cfg.periods[k - 1].1, pnl),
+        })
+        .collect();
     // 銘柄ごとの最後の記録の数量 × 移動平均の取得単価
     let mut stmt = conn.prepare(
         "SELECT qty_after, avg_cost_after FROM cost_basis_events e
@@ -210,8 +240,9 @@ pub fn estimate(conn: &Connection, run_id: i64) -> Result<Option<TaxEstimate>> {
         cost += parse_dec(&q)? * parse_dec(&c)?;
     }
     Ok(Some(TaxEstimate {
-        rate,
+        rate: cfg.rate_at(Timestamp(last_ts)),
         realized_pnl_jpy: realized,
+        realized_by_rate,
         holdings_value_jpy: parse_dec(&total)? - parse_dec(&jpy)?,
         holdings_cost_jpy: cost.round_dp(0),
     }))
