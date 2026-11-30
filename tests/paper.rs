@@ -1823,6 +1823,8 @@ fn resumed_run_continues_with_the_same_id_and_state() {
             .unwrap();
     assert_eq!(status, "finished");
     assert_eq!(count(&f.db, "SELECT COUNT(*) FROM runs"), 1);
+    // 処理しなかった判断時刻がなければ、中断した区間として記録しない
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM run_gaps"), 0);
 }
 
 #[test]
@@ -1869,6 +1871,34 @@ fn resume_counts_missed_ticks_and_keeps_the_phase_state() {
     .unwrap();
     // tick(2)〜tick(13) の 12 回は処理しない
     assert_eq!((r2.run_id, r2.missed, r2.ticks), (r.run_id, 12, 2));
+    // 中断した区間を記録し、稼働率（処理した 3 回 ÷ 15 回）と信頼性 Low の区間を示す
+    let g = report::gaps::gap_summary(f.db.conn(), r.run_id, None).unwrap();
+    assert_eq!(
+        g.gaps,
+        vec![report::gaps::Gap {
+            from: tick(1),
+            to: tick(14),
+            missed: 12
+        }]
+    );
+    assert_eq!(g.uptime(), Some(dec("3") / dec("15")));
+    assert_eq!(g.missed_days(), dec("0.5"));
+    let summary = report::summary(f.db.conn(), r.run_id).unwrap();
+    assert!(
+        summary.contains("中断 1 回（処理しなかった判断時刻 12 回"),
+        "{summary}"
+    );
+    assert!(summary.contains("信頼性 Low の区間"), "{summary}");
+    let table = report::risk::risk_table(
+        f.db.conn(),
+        &[r.run_id],
+        &report::risk::RiskOptions::default(),
+    )
+    .unwrap();
+    assert!(table.contains("1 回・約 0.5 日（20.00%）"), "{table}");
+    // 集計時点が再開より前なら、中断はまだない
+    let g = report::gaps::gap_summary(f.db.conn(), r.run_id, Some(tick(13).ms())).unwrap();
+    assert!(g.gaps.is_empty());
     // 入金は 6/1（tick(1)）と 6/2（tick(15)）の 1 回ずつ。再開した tick(14) は 6/1 のうちなので入金しない
     assert_eq!(
         rows(

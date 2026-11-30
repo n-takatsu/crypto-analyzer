@@ -531,6 +531,8 @@ struct Runner<'a> {
     resumed_from: Option<Timestamp>,
     /// 再開で `running` のまま残った実行も受け付けるか（`--force-running`）。
     resume_force: bool,
+    /// 再開して最初に処理する判断時刻で記録する、中断した区間（写しの時刻と処理しなかった判断時刻の数）。
+    pending_gap: Option<(Timestamp, usize)>,
 }
 
 /// 段階の切替の進み具合（#23）。切り替えるたびに初めに戻す（`started` を除く）。
@@ -753,6 +755,7 @@ impl<'a> Runner<'a> {
             phase: PhaseState::default(),
             resumed_from: None,
             resume_force: false,
+            pending_gap: None,
         })
     }
 
@@ -801,6 +804,8 @@ impl<'a> Runner<'a> {
             {
                 let iv = self.cfg.interval.duration_ms();
                 missed = usize::try_from(((t.ms() - from.ms()) / iv - 1).max(0)).unwrap_or(0);
+                // 中断した区間は、その判断時刻の処理と同じトランザクションで記録する
+                self.pending_gap = (missed > 0).then_some((from, missed));
                 tracing::info!(
                     run_id = self.run_id,
                     "実行 {} を {} から再開します（中断していた間の判断時刻 {} 回は処理しません）",
@@ -1577,7 +1582,11 @@ impl<'a> Runner<'a> {
                 b.portfolio.hot_value(&prices),
             )?;
         }
-        // 8. デモでは、再開に使う状態の写しを同じトランザクションで保存する（#17）
+        // 8. デモでは、再開に使う状態の写しを同じトランザクションで保存する（#17）。
+        //    再開して最初に処理した判断時刻なら、中断した区間も記録する
+        if let Some((from, missed)) = self.pending_gap.take() {
+            recorder::insert_gap(self.conn, self.run_id, from, t, missed)?;
+        }
         if self.paper {
             let state = serde_json::to_string(&self.checkpoint(t))
                 .map_err(|e| Error::Invalid(format!("状態の写しを作れません: {e}")))?;

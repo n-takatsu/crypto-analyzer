@@ -152,6 +152,21 @@ pub fn resume_run(
     Ok(n == 1)
 }
 
+/// 中断した区間を記録する（#17）。
+pub fn insert_gap(
+    conn: &Connection,
+    run_id: i64,
+    gap_from: Timestamp,
+    gap_to: Timestamp,
+    missed: usize,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO run_gaps (run_id, gap_from, gap_to, missed) VALUES (?1, ?2, ?3, ?4)",
+        params![run_id, gap_from.ms(), gap_to.ms(), missed as i64],
+    )?;
+    Ok(())
+}
+
 /// デモの実行の状態の写しを保存する（#17。1 実行に 1 行で、判断時刻ごとに書き換える）。
 pub fn upsert_checkpoint(
     conn: &Connection,

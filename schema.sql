@@ -538,6 +538,17 @@ CREATE TABLE IF NOT EXISTS run_checkpoints (
     state_json      TEXT NOT NULL
 );
 
+-- デモの中断した区間（#17）。再開した実行で、中断していた間に処理しなかった判断時刻がある場合に記録する。
+-- 区間の中は戦略が判断していない（保有をそのまま持っていた）ため、分析の信頼性は Low として示す
+CREATE TABLE IF NOT EXISTS run_gaps (
+    gap_id          INTEGER PRIMARY KEY,
+    run_id          INTEGER NOT NULL REFERENCES runs(run_id),
+    gap_from        INTEGER NOT NULL,           -- 中断する前の最後の判断時刻（状態の写しの時刻）
+    gap_to          INTEGER NOT NULL,           -- 再開して最初に処理した判断時刻
+    missed          INTEGER NOT NULL CHECK (missed >= 1) -- 処理しなかった判断時刻の数
+);
+CREATE INDEX IF NOT EXISTS idx_run_gaps_run ON run_gaps (run_id, gap_from);
+
 -- 比較基準の評価額の推移
 CREATE TABLE IF NOT EXISTS benchmark_snapshots (
     run_id      INTEGER NOT NULL,
