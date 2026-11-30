@@ -4,8 +4,8 @@ pub mod tax;
 
 use std::io::Write;
 
-use rusqlite::Connection;
 use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension};
 
 use rust_decimal::Decimal;
 
@@ -294,14 +294,96 @@ pub struct FailureHaircut {
     pub unprotected: Decimal,
 }
 
-/// 複数の実行を並べて比較する（移し先の比較など）。
+/// 比較表の 1 行（`compare` の表と CSV で共通）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompareRow {
+    pub metrics: RunMetrics,
+    pub status: String,
+    /// 移送済みの評価額（最終評価額 − 取引所内の評価額）。
+    pub cold_jpy: Option<Decimal>,
+    /// 取引所破綻を仮定した評価額（損失率を指定したときだけ）。
+    pub after_failure_jpy: Option<Decimal>,
+}
+
+impl CompareRow {
+    /// 手数料の当て方の表示。別の取引所の手数料体系を当てた仮定比較ならその取引所を示す。
+    pub fn fee_label(&self) -> String {
+        let m = &self.metrics;
+        match m.fee_mode.as_str() {
+            "fixed" => "固定料率".to_string(),
+            _ if m.fee_exchange != m.exchange => format!("{} の体系", m.fee_exchange),
+            _ => "履歴".to_string(),
+        }
+    }
+}
+
+/// 比較する実行の成績を集める。
+pub fn compare_rows(
+    conn: &Connection,
+    run_ids: &[i64],
+    haircut: Option<FailureHaircut>,
+) -> Result<Vec<CompareRow>> {
+    let mut out = Vec::new();
+    for &id in run_ids {
+        let m = metrics(conn, id)?;
+        // 正常に終わっていない実行は、最後に記録した評価額を最終値として並べてしまわないよう状態を示す
+        let status: String =
+            conn.query_row("SELECT status FROM runs WHERE run_id = ?1", [id], |r| {
+                r.get(0)
+            })?;
+        let cold_jpy = match (m.final_total_jpy, m.final_hot_jpy) {
+            (Some(t), Some(h)) => Some(t - h),
+            _ => None,
+        };
+        let after_failure_jpy =
+            haircut.and_then(|h| value_after_exchange_failure(&m, h.protected, h.unprotected));
+        out.push(CompareRow {
+            metrics: m,
+            status,
+            cold_jpy,
+            after_failure_jpy,
+        });
+    }
+    Ok(out)
+}
+
+/// 同じ戦略・パラメータ・期間・元手・移送と利回りサービスの設定で、取引所または手数料の当て方だけが
+/// 異なる実行を探す（基準の実行を含め、実行 ID の順）。総当たりの親の実行は含めない。
+/// ローソク足の間隔は実行に記録していないため比較の条件に含まれない。
+pub fn exchange_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
+    let found: Option<i64> = conn
+        .query_row("SELECT run_id FROM runs WHERE run_id = ?1", [run_id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if found.is_none() {
+        return Err(Error::NotFound(format!("実行 {run_id}")));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT p.run_id FROM runs p JOIN runs b ON b.run_id = ?1
+         WHERE p.strategy = b.strategy AND p.params_json = b.params_json
+           AND p.data_from IS b.data_from AND p.data_to IS b.data_to
+           AND p.initial_jpy = b.initial_jpy
+           AND p.sweep_json IS b.sweep_json AND p.yield_json IS b.yield_json
+           AND p.scenario_json IS b.scenario_json
+           AND p.mode = b.mode AND p.strategy NOT LIKE 'grid:%'
+         ORDER BY p.run_id",
+    )?;
+    let ids = stmt
+        .query_map([run_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(ids)
+}
+
+/// 複数の実行を並べて比較する（取引所の比較、移し先の比較など）。
 pub fn compare_table(
     conn: &Connection,
     run_ids: &[i64],
     haircut: Option<FailureHaircut>,
 ) -> Result<String> {
+    let rows = compare_rows(conn, run_ids, haircut)?;
     let mut s = String::from(
-        "実行 | 状態 | 戦略 | 移し先 | 最終評価額 | 損益率 | 最大DD | うち移送済み | うち保全されない分 | 報酬・貸借料 | 手数料 | 動けなかった判断",
+        "実行 | 状態 | 取引所 | 手数料 | 戦略 | 移し先 | 最終評価額 | 損益率 | BTC保有との差 | 最大DD | 約定 | 手数料合計 | 滑り | うち移送済み | うち保全されない分 | 報酬・貸借料 | 動けなかった判断",
     );
     if let Some(h) = haircut {
         s.push_str(&format!(
@@ -312,44 +394,109 @@ pub fn compare_table(
     }
     s.push('\n');
     let opt = |v: Option<Decimal>| v.map(yen).unwrap_or_else(|| "-".into());
-    for &id in run_ids {
-        let m = metrics(conn, id)?;
-        // 正常に終わっていない実行は、最後に記録した評価額を最終値として並べてしまわないよう状態を示す
-        let status: String =
-            conn.query_row("SELECT status FROM runs WHERE run_id = ?1", [id], |r| {
-                r.get(0)
-            })?;
-        let cold = match (m.final_total_jpy, m.final_hot_jpy) {
-            (Some(t), Some(h)) => Some(t - h),
-            _ => None,
-        };
+    for r in &rows {
+        let m = &r.metrics;
         s.push_str(&format!(
-            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
             m.run_id,
-            status,
+            r.status,
+            m.exchange,
+            r.fee_label(),
             m.strategy,
             m.sweep_destination.as_deref().unwrap_or("-"),
             opt(m.final_total_jpy),
             m.total_return.map(pct).unwrap_or_else(|| "-".into()),
+            m.diff_vs("hold:BTC")
+                .map(signed_yen)
+                .unwrap_or_else(|| "-".into()),
             pct(m.max_drawdown),
-            opt(cold),
+            m.fills,
+            yen(m.fee_jpy),
+            yen(m.slippage_jpy),
+            opt(r.cold_jpy),
             opt(m.final_unprotected_jpy),
             yen(m.staking_income_jpy + m.lending_income_jpy),
-            yen(m.fee_jpy),
             m.blocked
         ));
-        if let Some(h) = haircut {
-            s.push_str(&format!(
-                " | {}",
-                opt(value_after_exchange_failure(&m, h.protected, h.unprotected))
-            ));
+        if haircut.is_some() {
+            s.push_str(&format!(" | {}", opt(r.after_failure_jpy)));
         }
         s.push('\n');
     }
+    s.push_str("※ BTC保有との差は、その実行と同じ取引所の価格・手数料で BTC を保有し続けた場合との差です。\n");
     s.push_str("※ 状態が finished 以外の実行は、途中で止まった時点の評価額です。\n");
-    s.push_str("※ 破綻を仮定した評価額は、最終時点の内訳に損失率を当てた参考値です。\n");
+    if haircut.is_some() {
+        s.push_str("※ 破綻を仮定した評価額は、最終時点の内訳に損失率を当てた参考値です。\n");
+    }
     s.push_str("※ 本ツールは投資助言を行いません。結果は検証用の参考値です。\n");
     Ok(s)
+}
+
+/// 比較表を CSV で書き出す。書いた行数（見出しを除く）を返す。
+pub fn compare_csv<W: Write>(
+    conn: &Connection,
+    run_ids: &[i64],
+    haircut: Option<FailureHaircut>,
+    out: W,
+) -> Result<usize> {
+    let rows = compare_rows(conn, run_ids, haircut)?;
+    let mut w = csv::Writer::from_writer(out);
+    w.write_record([
+        "run_id",
+        "status",
+        "exchange",
+        "fee_mode",
+        "fee_exchange",
+        "strategy",
+        "params_json",
+        "split_role",
+        "sweep_destination",
+        "initial_jpy",
+        "final_total_jpy",
+        "total_return",
+        "diff_vs_hold_btc_jpy",
+        "max_drawdown",
+        "fills",
+        "fee_jpy",
+        "slippage_jpy",
+        "cold_jpy",
+        "unprotected_jpy",
+        "staking_income_jpy",
+        "lending_income_jpy",
+        "blocked",
+        "after_exchange_failure_jpy",
+    ])?;
+    let d = |v: Option<Decimal>| v.map(|x| x.normalize().to_string()).unwrap_or_default();
+    for r in &rows {
+        let m = &r.metrics;
+        w.write_record([
+            m.run_id.to_string(),
+            r.status.clone(),
+            m.exchange.clone(),
+            m.fee_mode.clone(),
+            m.fee_exchange.clone(),
+            m.strategy.clone(),
+            m.params_json.clone(),
+            m.split_role.clone().unwrap_or_default(),
+            m.sweep_destination.clone().unwrap_or_default(),
+            d(Some(m.initial_jpy)),
+            d(m.final_total_jpy),
+            d(m.total_return),
+            d(m.diff_vs("hold:BTC")),
+            d(Some(m.max_drawdown)),
+            m.fills.to_string(),
+            d(Some(m.fee_jpy)),
+            d(Some(m.slippage_jpy)),
+            d(r.cold_jpy),
+            d(m.final_unprotected_jpy),
+            d(Some(m.staking_income_jpy)),
+            d(Some(m.lending_income_jpy)),
+            m.blocked.to_string(),
+            d(r.after_failure_jpy),
+        ])?;
+    }
+    w.flush()?;
+    Ok(rows.len())
 }
 
 pub fn pct(v: Decimal) -> String {
