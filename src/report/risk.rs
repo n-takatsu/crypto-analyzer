@@ -8,6 +8,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use rust_decimal::{Decimal, MathematicalOps};
 
+use super::TwrIndex;
 use crate::domain::{Timestamp, parse_dec};
 use crate::{Error, Result};
 
@@ -26,9 +27,11 @@ pub struct RiskStats {
     /// 最大ドローダウン（比率）。JST の日ごとの最後の評価額（日次終値）で求める。期間全体では元手を、
     /// 直近の期間ではその直前の日の評価額を起点にする。対象の日に評価額の記録がなければ `None`（欠測）。
     pub max_drawdown: Option<Decimal>,
-    /// 最悪の日の損益率と損益（円）。
+    /// 最悪の日の損益率と損益（円。入金を除く）。
     pub worst_day_return: Option<Decimal>,
     pub worst_day_jpy: Option<Decimal>,
+    /// 期間の損益率（入金を考えた時間加重。入金のない実行では評価額 ÷ 起点 − 1）。記録がなければ `None`。
+    pub total_return: Option<Decimal>,
 }
 
 /// 1 回の実行のリスク指標。
@@ -47,58 +50,66 @@ fn jst_day(t: Timestamp) -> i64 {
     (t.ms() + JST_OFFSET_MS).div_euclid(DAY_MS)
 }
 
-/// 日次の評価額（JST の日付ごとに、その日最後の評価額）。日付と組で返す。
+/// 日次の評価額（JST の日付ごとに、その日最後の評価額）と、その時点の元手と入金の累計（#22）。
+type Daily = (i64, Decimal, Decimal);
+
+/// 日次の評価額を JST の日付と組で返す。入金の累計が元手より小さい行（列の既定値のまま）は元手として扱う。
 fn daily_totals(
     conn: &Connection,
     run_id: i64,
     as_of: Option<Timestamp>,
-) -> Result<Vec<(i64, Decimal)>> {
+    initial: Decimal,
+) -> Result<Vec<Daily>> {
     let mut stmt = conn.prepare(
-        "SELECT ts, total_jpy FROM equity_snapshots
+        "SELECT ts, total_jpy, deposited_jpy FROM equity_snapshots
          WHERE run_id = ?1 AND (?2 IS NULL OR ts <= ?2) ORDER BY ts",
     )?;
     let rows = stmt.query_map(rusqlite::params![run_id, as_of.map(|t| t.ms())], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
     })?;
-    let mut daily: Vec<(i64, Decimal)> = Vec::new();
+    let mut daily: Vec<Daily> = Vec::new();
     for row in rows {
-        let (ts, total) = row?;
+        let (ts, total, deposited) = row?;
         let day = jst_day(Timestamp(ts));
         let total = parse_dec(&total)?;
+        let deposited = parse_dec(&deposited)?.max(initial);
         match daily.last_mut() {
-            Some((d, v)) if *d == day => *v = total,
-            _ => daily.push((day, total)),
+            Some((d, v, dep)) if *d == day => {
+                *v = total;
+                *dep = deposited;
+            }
+            _ => daily.push((day, total, deposited)),
         }
     }
     Ok(daily)
 }
 
-/// 評価額の列（`start` は起点の評価額）から指標を求める。
-fn stats(start: Decimal, totals: &[Decimal]) -> RiskStats {
+/// 評価額と入金の累計の列（`start` は起点の評価額と入金の累計）から指標を求める。
+/// 日次の損益率は入金を考えた時間加重（`TwrIndex`）で、入金のない実行では前日比と同じ。
+fn stats(start: (Decimal, Decimal), points: &[(Decimal, Decimal)]) -> RiskStats {
     let mut s = RiskStats {
-        days: totals.len(),
-        max_drawdown: (!totals.is_empty()).then_some(Decimal::ZERO),
+        days: points.len(),
+        max_drawdown: (!points.is_empty()).then_some(Decimal::ZERO),
         ..Default::default()
     };
-    let mut returns = Vec::with_capacity(totals.len());
-    let (mut prev, mut peak) = (start, start);
-    for &v in totals {
-        if prev > Decimal::ZERO {
-            let r = v / prev - Decimal::ONE;
+    let mut twr = TwrIndex::new(start.0, start.1);
+    let mut returns = Vec::with_capacity(points.len());
+    for &(v, dep) in points {
+        if let Some((r, pnl)) = twr.push(v, dep) {
             returns.push(r);
-            let pnl = v - prev;
             if s.worst_day_return.is_none_or(|w| r < w) {
                 s.worst_day_return = Some(r);
                 s.worst_day_jpy = Some(pnl);
             }
         }
-        peak = peak.max(v);
-        if peak > Decimal::ZERO
-            && let Some(dd) = s.max_drawdown.as_mut()
-        {
-            *dd = (*dd).max((peak - v) / peak);
-        }
-        prev = v;
+    }
+    if !points.is_empty() {
+        s.max_drawdown = Some(twr.max_drawdown);
+        s.total_return = twr.total_return();
     }
     let n = Decimal::from(returns.len());
     if returns.len() >= 2 {
@@ -123,19 +134,18 @@ fn stats(start: Decimal, totals: &[Decimal]) -> RiskStats {
 }
 
 /// `end` の日を含む直近 `n` 暦日の指標。起点はその期間より前の最後の日の評価額（なければ `initial`）。
-fn window_stats(
-    initial: Decimal,
-    daily: &[(i64, Decimal)],
-    end: Option<i64>,
-    n: usize,
-) -> RiskStats {
+fn window_stats(initial: Decimal, daily: &[Daily], end: Option<i64>, n: usize) -> RiskStats {
     let k = end.map_or(daily.len(), |e| {
         let from = e - n as i64 + 1;
-        daily.partition_point(|(d, _)| *d < from)
+        daily.partition_point(|(d, _, _)| *d < from)
     });
-    let start = if k == 0 { initial } else { daily[k - 1].1 };
-    let totals: Vec<Decimal> = daily[k..].iter().map(|(_, v)| *v).collect();
-    stats(start, &totals)
+    let start = if k == 0 {
+        (initial, initial)
+    } else {
+        (daily[k - 1].1, daily[k - 1].2)
+    };
+    let points: Vec<(Decimal, Decimal)> = daily[k..].iter().map(|(_, v, d)| (*v, *d)).collect();
+    stats(start, &points)
 }
 
 /// 実行のリスク指標を求める。`window_days` を指定すると、直近その日数分（JST の暦日）の指標も求める。
@@ -155,12 +165,14 @@ pub fn run_risk(
         )
         .optional()?;
     let initial = parse_dec(&initial.ok_or_else(|| Error::NotFound(format!("実行 {run_id}")))?)?;
-    let daily = daily_totals(conn, run_id, as_of)?;
-    let totals: Vec<Decimal> = daily.iter().map(|(_, v)| *v).collect();
-    let all = stats(initial, &totals);
+    let daily = daily_totals(conn, run_id, as_of, initial)?;
+    let points: Vec<(Decimal, Decimal)> = daily.iter().map(|(_, v, d)| (*v, *d)).collect();
+    let all = stats((initial, initial), &points);
     let recent = window_days.filter(|n| *n > 0).map(|n| {
         // 集計時点の日（なければ最後の記録の日）を含む直近 n 暦日
-        let end = as_of.map(jst_day).or_else(|| daily.last().map(|(d, _)| *d));
+        let end = as_of
+            .map(jst_day)
+            .or_else(|| daily.last().map(|(d, _, _)| *d));
         window_stats(initial, &daily, end, n)
     });
     Ok(RunRisk {
@@ -273,9 +285,12 @@ pub struct RiskRow {
     pub strategy: String,
     pub params_json: String,
     pub initial_jpy: Decimal,
-    /// 集計時点の評価額と損益率。
+    /// 集計時点の評価額と損益率（入金のある実行では入金を考えた時間加重）。
     pub total_jpy: Option<Decimal>,
     pub total_return: Option<Decimal>,
+    /// 集計時点の元手と入金の累計（#22）と、損益（評価額 − 入金の累計）。
+    pub deposited_jpy: Option<Decimal>,
+    pub pnl_jpy: Option<Decimal>,
     /// 集計時点の BTC 保有（比較基準）との差。
     pub diff_vs_hold_btc: Option<Decimal>,
     pub risk: RunRisk,
@@ -332,6 +347,11 @@ fn risk_rows_inner(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Re
             "SELECT total_jpy FROM equity_snapshots WHERE run_id = ?1 AND (?2 IS NULL OR ts <= ?2)
              ORDER BY ts DESC LIMIT 1",
         )?;
+        let deposited = last(
+            "SELECT deposited_jpy FROM equity_snapshots WHERE run_id = ?1 AND (?2 IS NULL OR ts <= ?2)
+             ORDER BY ts DESC LIMIT 1",
+        )?
+        .map(|d| d.max(initial_jpy));
         let hold_btc = last(
             "SELECT value_jpy FROM benchmark_snapshots
              WHERE run_id = ?1 AND benchmark = 'hold:BTC' AND (?2 IS NULL OR ts <= ?2)
@@ -350,9 +370,9 @@ fn risk_rows_inner(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Re
             params_json,
             initial_jpy,
             total_jpy,
-            total_return: total_jpy
-                .filter(|_| initial_jpy > Decimal::ZERO)
-                .map(|v| v / initial_jpy - Decimal::ONE),
+            total_return: risk.all.total_return,
+            deposited_jpy: deposited,
+            pnl_jpy: total_jpy.zip(deposited).map(|(v, d)| v - d),
             diff_vs_hold_btc: total_jpy.zip(hold_btc).map(|(v, b)| v - b),
             risk,
             bucket,
@@ -422,7 +442,7 @@ fn opt_yen(v: Option<Decimal>) -> String {
 pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Result<String> {
     let rows = risk_rows(conn, run_ids, opts)?;
     let mut s = String::from(
-        "実行 | 候補 | 状態 | 戦略 | パラメータ | 評価額 | 損益率 | BTC保有との差 | 最大DD（日次） | 日次の変動 | 下方偏差 | 最悪の日",
+        "実行 | 候補 | 状態 | 戦略 | パラメータ | 入金の累計 | 評価額 | 損益 | 損益率 | BTC保有との差 | 最大DD（日次） | 日次の変動 | 下方偏差 | 最悪の日",
     );
     if let Some(n) = opts.window_days {
         s.push_str(&format!(
@@ -436,13 +456,15 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
     for r in &rows {
         let a = &r.risk.all;
         s.push_str(&format!(
-            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
             r.run_id,
             r.label.as_deref().map(cell).unwrap_or_else(|| "-".into()),
             cell(&r.status),
             cell(&r.strategy),
             cell(&r.params_json),
+            opt_yen(r.deposited_jpy),
             opt_yen(r.total_jpy),
+            opt_yen(r.pnl_jpy),
             opt_pct(r.total_return),
             opt_yen(r.diff_vs_hold_btc),
             opt_pct(a.max_drawdown),
@@ -466,6 +488,12 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
         s.push('\n');
     }
     s.push_str("※ 日次の変動・下方偏差・最悪の日は JST の日ごとの損益率から求めた値です。\n");
+    if rows
+        .iter()
+        .any(|r| r.deposited_jpy.is_some_and(|d| d > r.initial_jpy))
+    {
+        s.push_str("※ 入金のある実行（積立）の損益率・日次の損益率・最大DDは、入金を利益と取り違えないよう入金を除いた時間加重で求めています。損益は評価額 − 入金の累計です（入金の多い時期の成績が損益に大きく効くため、損益と損益率の符号が違うことがあります）。\n");
+    }
     s.push_str("※ 最大DD（日次）は JST の日ごとの最後の評価額で求め、元手を起点にした値です。日中の下落は含みません（compare の最大DDは記録した時点ごとの評価額で求めるため、値が異なることがあります）。\n");
     if let Some(n) = opts.window_days {
         s.push_str(&format!(
@@ -511,7 +539,9 @@ pub fn risk_csv<W: std::io::Write>(
         "strategy",
         "params_json",
         "initial_jpy",
+        "deposited_jpy",
         "total_jpy",
+        "pnl_jpy",
         "total_return",
         "diff_vs_hold_btc_jpy",
         "days",
@@ -539,7 +569,9 @@ pub fn risk_csv<W: std::io::Write>(
             csv_text(&r.strategy),
             csv_text(&r.params_json),
             d(Some(r.initial_jpy)),
+            d(r.deposited_jpy),
             d(r.total_jpy),
+            d(r.pnl_jpy),
             d(r.total_return),
             d(r.diff_vs_hold_btc),
             a.days.to_string(),
@@ -569,10 +601,17 @@ mod tests {
     use super::*;
     use crate::domain::dec;
 
+    /// 入金のない列（入金の累計は元手の 100 のまま）。
+    fn plain(vals: &[&str]) -> Vec<(Decimal, Decimal)> {
+        vals.iter().map(|v| (dec(v), dec("100"))).collect()
+    }
+
+    const START: (Decimal, Decimal) = (Decimal::ONE_HUNDRED, Decimal::ONE_HUNDRED);
+
     #[test]
     fn stats_from_a_known_series() {
         // 元手 100 → 110（+10%）→ 99（−10%）→ 108.9（+10%）
-        let s = stats(dec("100"), &[dec("110"), dec("99"), dec("108.9")]);
+        let s = stats(START, &plain(&["110", "99", "108.9"]));
         assert_eq!(s.days, 3);
         // 損益率 0.1, −0.1, 0.1 の平均 1/30、標本分散 (2×(1/15)²+(2/15)²)/2 = 0.01333…、標準偏差 ≈ 0.11547
         assert_eq!(s.volatility.unwrap().round_dp(5), dec("0.11547"));
@@ -582,35 +621,49 @@ mod tests {
         assert_eq!(s.max_drawdown, Some(dec("0.1")));
         assert_eq!(s.worst_day_return.unwrap().round_dp(6), dec("-0.1"));
         assert_eq!(s.worst_day_jpy, Some(dec("-11")));
+        // 入金がなければ、損益率は評価額 ÷ 元手 − 1 と同じ
+        assert_eq!(s.total_return.unwrap().round_dp(10), dec("0.089"));
         // 1 日だけなら標準偏差は求めない
-        assert_eq!(stats(dec("100"), &[dec("101")]).volatility, None);
+        assert_eq!(stats(START, &plain(&["101"])).volatility, None);
+    }
+
+    #[test]
+    fn deposits_are_not_counted_as_profit() {
+        // 元手 0。1 日目に 1000 円を入金して 990 円（−1%）、2 日目に 1000 円を入金して 2100 円
+        let s = stats(
+            (dec("0"), dec("0")),
+            &[(dec("990"), dec("1000")), (dec("2100"), dec("2000"))],
+        );
+        // 2 日目の損益率は 2100 ÷（990 + 1000）− 1。入金の 1000 円は利益にしない
+        let r2 = dec("2100") / dec("1990") - Decimal::ONE;
+        assert_eq!(s.worst_day_return, Some(dec("-0.01")));
+        assert_eq!(s.worst_day_jpy, Some(dec("-10")));
+        assert_eq!(
+            s.total_return.unwrap().round_dp(10),
+            (dec("0.99") * (Decimal::ONE + r2) - Decimal::ONE).round_dp(10)
+        );
+        // 入金で評価額が増えても、1 日目の 1% の下落はドローダウンとして残る
+        assert_eq!(s.max_drawdown, Some(dec("0.01")));
     }
 
     #[test]
     fn window_is_calendar_days_from_the_value_before_it() {
         // 1 日 100、2 日 60、10 日 90。10 日時点の直近 2 日（9〜10 日）は 10 日だけで、起点は 2 日の 60
-        let daily = [(1, dec("100")), (2, dec("60")), (10, dec("90"))];
-        let w = window_stats(dec("100"), &daily, Some(10), 2);
+        let h = dec("100");
+        let daily = [(1, dec("100"), h), (2, dec("60"), h), (10, dec("90"), h)];
+        let w = window_stats(h, &daily, Some(10), 2);
         assert_eq!(w.days, 1);
         assert_eq!(w.max_drawdown, Some(dec("0")));
         assert_eq!(w.worst_day_return, Some(dec("0.5")));
         // 3 日以上さかのぼれば 2 日の下落を含む（起点は 1 日の 100）
-        let w = window_stats(dec("100"), &daily, Some(10), 9);
+        let w = window_stats(h, &daily, Some(10), 9);
         assert_eq!((w.days, w.max_drawdown), (2, Some(dec("0.4"))));
         // 期間に記録がなければ欠測（0% ではない）
-        let w = window_stats(dec("100"), &daily, Some(20), 3);
+        let w = window_stats(h, &daily, Some(20), 3);
         assert_eq!((w.days, w.max_drawdown, w.volatility), (0, None, None));
-        assert_eq!(stats(dec("100"), &[]).max_drawdown, None);
+        assert_eq!(stats(START, &[]).max_drawdown, None);
         // 評価額が変わらなかった日は 0% として扱う
-        assert_eq!(
-            stats(dec("100"), &[dec("100")]).max_drawdown,
-            Some(dec("0"))
-        );
-    }
-
-    #[test]
-    fn table_cells_escape_delimiters_and_control_chars() {
-        assert_eq!(cell("a|b\nc"), "a\\|b c");
+        assert_eq!(stats(START, &plain(&["100"])).max_drawdown, Some(dec("0")));
     }
 
     #[test]

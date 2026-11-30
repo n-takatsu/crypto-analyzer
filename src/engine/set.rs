@@ -107,6 +107,18 @@ fn validate_candidates(candidates: &[Candidate]) -> Result<()> {
                 c.label, first.label
             )));
         }
+        // 入金の流れ（積立の期間と予算）もそろえる。入金のある候補とない候補は混ぜない（#22）
+        let flow = |x: &Candidate| {
+            x.strategy
+                .deposit_plan()
+                .map(|p| (p.period, p.amount, p.first_period))
+        };
+        if flow(c) != flow(first) {
+            return Err(Error::Invalid(format!(
+                "候補 {} の入金の流れ（積立の期間・予算）が、候補 {} と違います（比べる候補はそろえてください）",
+                c.label, first.label
+            )));
+        }
     }
     Ok(())
 }
@@ -144,6 +156,7 @@ fn insert_parent(db: &Db, catalog: &Catalog, candidates: &[Candidate], mode: &st
             event_rule_json: None,
             anomaly_rule_json: None,
             market_events_digest: None,
+            tax_json: None,
             initial_jpy: first.initial_jpy,
             code_version: first.code_version.as_deref(),
             data_from: first.range.from,

@@ -5,11 +5,11 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use rust_decimal::Decimal;
 
-use crate::Result;
 use crate::domain::{Timestamp, parse_dec};
+use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct YearlyTotalAverage {
@@ -129,4 +129,90 @@ pub fn yearly_income(conn: &Connection, run_id: i64) -> Result<Vec<YearlyIncome>
             jpy,
         })
         .collect())
+}
+
+/// 税額の見込み（#22）。税率は実行設定の `[tax]`（`runs.tax_json`）で利用者が決めたもの。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaxEstimate {
+    pub rate: Decimal,
+    /// 売却済みの実現損益の合計（移動平均法、`cost_basis_events.realized_pnl_jpy`）。
+    pub realized_pnl_jpy: Decimal,
+    /// 最終時点の保有の評価額（JPY を除く）。
+    pub holdings_value_jpy: Decimal,
+    /// 最終時点の保有の取得価額（移動平均法）。
+    pub holdings_cost_jpy: Decimal,
+}
+
+impl TaxEstimate {
+    /// 含み益（評価額 − 取得価額）。売らない間は実現しない。
+    pub fn unrealized_pnl_jpy(&self) -> Decimal {
+        self.holdings_value_jpy - self.holdings_cost_jpy
+    }
+
+    pub fn tax_on_realized_jpy(&self) -> Decimal {
+        (self.realized_pnl_jpy.max(Decimal::ZERO) * self.rate).round_dp(0)
+    }
+
+    /// いま全部売った場合に含み益にかかる税額の見込み（含み損なら 0）。
+    pub fn tax_on_unrealized_jpy(&self) -> Decimal {
+        (self.unrealized_pnl_jpy().max(Decimal::ZERO) * self.rate).round_dp(0)
+    }
+}
+
+/// 実行の税額の見込みを求める。税率の設定がない実行、評価額の記録がない実行では `None`。
+pub fn estimate(conn: &Connection, run_id: i64) -> Result<Option<TaxEstimate>> {
+    let tax_json: Option<String> = conn
+        .query_row(
+            "SELECT tax_json FROM runs WHERE run_id = ?1",
+            [run_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(tax_json) = tax_json else {
+        return Ok(None);
+    };
+    let v: serde_json::Value = serde_json::from_str(&tax_json)
+        .map_err(|e| Error::Invalid(format!("runs.tax_json を読めません: {e}")))?;
+    let rate = parse_dec(
+        v.get("rate")
+            .and_then(|r| r.as_str())
+            .ok_or_else(|| Error::Invalid("runs.tax_json に rate がありません".into()))?,
+    )?;
+    let last: Option<(String, String)> = conn
+        .query_row(
+            "SELECT total_jpy, jpy_balance FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts DESC LIMIT 1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((total, jpy)) = last else {
+        return Ok(None);
+    };
+    let mut realized = Decimal::ZERO;
+    let mut stmt =
+        conn.prepare("SELECT realized_pnl_jpy FROM cost_basis_events WHERE run_id = ?1")?;
+    for r in stmt.query_map([run_id], |r| r.get::<_, String>(0))? {
+        realized += parse_dec(&r?)?;
+    }
+    // 銘柄ごとの最後の記録の数量 × 移動平均の取得単価
+    let mut stmt = conn.prepare(
+        "SELECT qty_after, avg_cost_after FROM cost_basis_events e
+         WHERE run_id = ?1 AND event_id = (
+             SELECT event_id FROM cost_basis_events x
+             WHERE x.run_id = e.run_id AND x.asset = e.asset ORDER BY x.ts DESC, x.event_id DESC LIMIT 1)",
+    )?;
+    let mut cost = Decimal::ZERO;
+    for r in stmt.query_map([run_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (q, c) = r?;
+        cost += parse_dec(&q)? * parse_dec(&c)?;
+    }
+    Ok(Some(TaxEstimate {
+        rate,
+        realized_pnl_jpy: realized,
+        holdings_value_jpy: parse_dec(&total)? - parse_dec(&jpy)?,
+        holdings_cost_jpy: cost.round_dp(0),
+    }))
 }

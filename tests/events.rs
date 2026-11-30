@@ -185,6 +185,7 @@ fn config(event_rule: Option<EventRule>, anomaly_rule: Option<AnomalyRule>) -> R
         parent_run_id: None,
         event_rule,
         anomaly_rule,
+        tax: None,
     }
 }
 

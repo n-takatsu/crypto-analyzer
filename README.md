@@ -70,6 +70,11 @@ target/release/crypto-analyzer backtest --config examples/run.hold_btc.example.t
 target/release/crypto-analyzer risk --children-of <親の実行ID> --window-days 30 --levels 0.1,0.25 --out risk.csv
 # デモでも同時に動かせる（足と板の取得は候補の間で共有する）
 target/release/crypto-analyzer paper --config a.local.toml --config b.local.toml
+
+# 11. 積立（期間ごとの予算を相場を見て期間内に買い、売らない）を、単純な積立・一括購入・現金と比べる
+#     予算・規則・税率は利用者が決める（設定例の値は推奨値ではない）
+target/release/crypto-analyzer backtest --config examples/run.accumulate.example.toml
+target/release/crypto-analyzer report --run <実行ID>   # 入金の累計・評価額・損益、時間加重の損益率、税額の見込み
 ```
 
 データベースの既定の場所は `data/crypto-analyzer.db`（`--db` で変更可）。閲覧ツール（Datasette など）では読み取り専用で開くこと。
@@ -83,4 +88,5 @@ target/release/crypto-analyzer paper --config a.local.toml --config b.local.toml
 - 実装済み（#12）: 板を使ったデモ運用（`paper`。公開 API の板で約定を模擬し、約定時の板を記録）、記録した板の集計（`book-stats`）
 - 実装済み（#14）: 市場イベントの登録と成績の切り分け（`report`）、予定イベントの前後の売買の見送り・指標からの除外（`[event_rule]`）、異常な値動きの検出による見送り（`[anomaly_rule]`）、ルールの有無だけを変えた実行の比較（`compare --rule-peers-of`）
 - 実装済み（#19）: 逆張り（平均回帰）戦略（`mean_reversion`、パラメータ総当たりにも対応）、複数パターンを並べた実行（`backtest`・`paper` に `--config` を複数指定。デモでは足と板の取得を共有）、リスク指標（日次の変動・下方偏差・最大ドローダウン・最悪の日・直近 N 日）と利用者の閾値によるリスク区分（`risk`）。比較は参考で、設定は自動で切り替えない
+- 実装済み（#22）: 積立専用モデル（`accumulate`。週または N 日ごとの予算を入金として記録し、急騰後は遅らせる・平均を下回れば前倒し・期限には必ず買う。売らない）、入金を考えた時間加重の損益率（`report`・`compare`・`risk`）、単純な積立・一括購入の比較基準（`dca:first_day`・`lump:<銘柄>`）、利用者が指定した税率での税額の見込み（`[tax]`）
 - 予定: ストレスシナリオ（#15）、閲覧ツールの選定と接続（#16）、デモ運用の長期稼働（#17）

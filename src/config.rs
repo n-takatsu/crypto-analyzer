@@ -12,11 +12,12 @@ use crate::catalog::YieldKind;
 use crate::domain::{Interval, TimeRange, Timestamp, parse_dec};
 use crate::engine::{
     AnomalyRule, EventRule, EventRuleMode, ExecModel, FeeMode, OnExit, RunConfig, SweepConfig,
-    YieldConfig,
+    TaxConfig, YieldConfig,
 };
 use crate::execution::PriceModel;
 use crate::strategy::Strategy;
 use crate::strategy::StrategyParams;
+use crate::strategy::accumulate::{Accumulate, AccumulateParams, Period};
 use crate::strategy::hold::HoldStrategy;
 use crate::strategy::mean_reversion::{MeanReversion, MeanReversionParams};
 use crate::strategy::momentum::{MomentumParams, MomentumRotation};
@@ -39,8 +40,26 @@ pub struct RunFile {
     pub event_rule: Option<EventRuleSection>,
     /// 異常な値動きの検出（docs/architecture.md §13.3）
     pub anomaly_rule: Option<AnomalyRuleSection>,
+    /// 税額の見込みに使う税率（#22）
+    pub tax: Option<TaxSection>,
     /// 以下は未実装。指定するとエラーになる。
     pub scenario: Option<toml::Value>,
+}
+
+/// 税額の見込み（#22）。税率は利用者が決める（本ツールは決め打ちの税率を持たない）。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaxSection {
+    /// 売却益にかかる税率（比率。10 進文字列。例: "0.2"）
+    pub rate: String,
+}
+
+/// 積立で買う銘柄と配分比率。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetWeightSection {
+    pub asset: String,
+    pub weight: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +111,18 @@ pub struct StrategySection {
     /// `mean_reversion` のパラメータ（`lookback` も使う）
     pub entry_drop: Option<String>,
     pub max_hold_bars: Option<usize>,
+    /// `accumulate` のパラメータ（`lookback` も使う。銘柄は `asset` か `targets`）
+    /// 期間: `weekly`（JST の月曜 0 時で区切る）または `days`（`period_days` 日ごと、期間の開始日から数える）
+    pub period: Option<String>,
+    pub period_days: Option<u32>,
+    /// 期間ごとの予算（円）
+    pub budget_jpy: Option<String>,
+    #[serde(default)]
+    pub targets: Vec<TargetWeightSection>,
+    /// 直近 lookback 本でこの比率以上上がっていれば、その判断時刻は見送る
+    pub delay_rise: Option<String>,
+    /// 最新の終値が直近 lookback 本の平均を下回れば前倒しで買う（既定 false）
+    pub buy_below_mean: Option<bool>,
 }
 
 /// パラメータ総当たり（`grid` コマンド）の候補値。省略した項目は `[strategy]` の値を使う。
@@ -307,6 +338,17 @@ impl RunFile {
             parent_run_id: None,
             event_rule,
             anomaly_rule,
+            tax: self
+                .tax
+                .as_ref()
+                .map(|t| -> Result<TaxConfig> {
+                    let c = TaxConfig {
+                        rate: parse_dec(&t.rate)?,
+                    };
+                    c.validate()?;
+                    Ok(c)
+                })
+                .transpose()?,
         })
     }
 
@@ -320,6 +362,11 @@ impl RunFile {
             }
             "momentum_rotation" => Ok(Box::new(MomentumRotation::new(self.momentum_params()?)?)),
             "mean_reversion" => Ok(Box::new(MeanReversion::new(self.mean_reversion_params()?)?)),
+            "accumulate" => Ok(Box::new(Accumulate::new(
+                self.accumulate_params()?,
+                Interval::parse(&self.run.interval)?,
+                Timestamp::parse(&self.run.from)?,
+            )?)),
             other => Err(Error::Unsupported(format!("戦略 {other}"))),
         }
     }
@@ -340,6 +387,61 @@ impl RunFile {
             })?)?,
             min_return: parse_dec(s.min_return.as_deref().unwrap_or("0"))?,
             cost_aware: s.cost_aware.unwrap_or(true),
+        };
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// `[strategy]` の積立のパラメータ（#22）。N 日ごとの期間の起点は、実行の期間の開始日にする。
+    pub fn accumulate_params(&self) -> Result<AccumulateParams> {
+        let s = &self.strategy;
+        let need = |what: &str| {
+            Error::Invalid(format!(
+                "strategy.name = \"accumulate\" には {what} が必要です"
+            ))
+        };
+        let period = match s.period.as_deref().ok_or_else(|| need("period"))? {
+            "weekly" => {
+                if s.period_days.is_some() {
+                    return Err(Error::Invalid(
+                        "period = \"weekly\" では period_days は使えません".into(),
+                    ));
+                }
+                Period::Weekly
+            }
+            "days" => Period::Days {
+                days: s
+                    .period_days
+                    .ok_or_else(|| need("period_days（period = \"days\" のとき）"))?,
+                anchor_day: 0, // Accumulate::new で実行の期間の開始日にする
+            },
+            other => {
+                return Err(Error::Invalid(format!(
+                    "strategy.period は weekly か days です: {other}"
+                )));
+            }
+        };
+        let targets = match (&s.asset, s.targets.is_empty()) {
+            (Some(a), true) => vec![(a.to_uppercase(), Decimal::ONE)],
+            (None, false) => s
+                .targets
+                .iter()
+                .map(|t| Ok((t.asset.to_uppercase(), parse_dec(&t.weight)?)))
+                .collect::<Result<Vec<_>>>()?,
+            (Some(_), false) => {
+                return Err(Error::Invalid(
+                    "積立の銘柄は asset か targets のどちらか一方で指定してください".into(),
+                ));
+            }
+            (None, true) => return Err(need("asset または targets")),
+        };
+        let p = AccumulateParams {
+            period,
+            budget_jpy: parse_dec(s.budget_jpy.as_deref().ok_or_else(|| need("budget_jpy"))?)?,
+            targets,
+            lookback: s.lookback.ok_or_else(|| need("lookback"))?,
+            delay_rise: s.delay_rise.as_deref().map(parse_dec).transpose()?,
+            buy_below_mean: s.buy_below_mean.unwrap_or(false),
         };
         p.validate()?;
         Ok(p)

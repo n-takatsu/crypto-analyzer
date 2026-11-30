@@ -252,7 +252,7 @@ mod tests {
 
     fn target(d: &Decision) -> Option<&str> {
         match &d.target {
-            Target::Cash => None,
+            Target::Cash | Target::Accumulate { .. } => None,
             Target::Hold { asset, .. } => Some(asset),
         }
     }

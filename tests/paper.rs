@@ -240,6 +240,7 @@ fn config() -> RunConfig {
         parent_run_id: None,
         event_rule: None,
         anomaly_rule: None,
+        tax: None,
     }
 }
 
@@ -1411,4 +1412,64 @@ fn set_parent_fails_when_every_candidate_fails() {
             )
             .unwrap();
     assert_eq!(status, "failed");
+}
+
+#[test]
+fn accumulate_deposits_and_buys_in_paper_mode() {
+    use crypto_analyzer::strategy::accumulate::{Accumulate, AccumulateParams, Period};
+    // 1 日ごとの期間（JST の日付で区切る）。tick(15) が JST の 6/2 0 時なので、tick(14) が 6/1 の期限
+    let f = fixture();
+    let mut s = Accumulate::new(
+        AccumulateParams {
+            period: Period::Days {
+                days: 1,
+                anchor_day: 0,
+            },
+            budget_jpy: dec("20000"),
+            targets: vec![("BTC".into(), Decimal::ONE)],
+            lookback: 2,
+            delay_rise: None,
+            buy_below_mean: false,
+        },
+        Interval::Hour1,
+        config().range.from,
+    )
+    .unwrap();
+    let r = try_run_with(&f, &mut s, Opts::new(vec![tick(1), tick(14), tick(15)])).unwrap();
+    assert_eq!((r.ticks, r.status), (3, "finished"));
+    // 入金は期間ごとに 1 回（6/1 と 6/2）。元手とは分けて記録する
+    assert_eq!(
+        count(
+            &f.db,
+            &format!("SELECT COUNT(*) FROM deposits WHERE run_id = {}", r.run_id)
+        ),
+        2
+    );
+    // 期限の tick(14) にだけ、板で約定を模擬して買う（約定の時刻は板の時刻）。売らない
+    let bought: Vec<i64> = {
+        let mut stmt =
+            f.db.conn()
+                .prepare("SELECT ts FROM decisions WHERE run_id = ?1 AND action = 'accumulate'")
+                .unwrap();
+        stmt.query_map([r.run_id], |x| x.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    assert_eq!(bought, vec![tick(14).ms()]);
+    let sides = |side: &str| {
+        count(
+            &f.db,
+            &format!(
+                "SELECT COUNT(*) FROM fills WHERE run_id = {} AND side = '{side}'",
+                r.run_id
+            ),
+        )
+    };
+    assert_eq!((sides("buy"), sides("sell")), (1, 0));
+    let m = report::metrics(f.db.conn(), r.run_id).unwrap();
+    assert_eq!(
+        m.final_deposited_jpy,
+        Some(config().initial_jpy + dec("40000"))
+    );
 }
