@@ -53,6 +53,8 @@ pub struct Postponement {
     pub until: Option<Timestamp>,
     /// 延期を始めたときの含み損益（評価額 − 取得価額）。
     pub unrealized_at_start_jpy: Decimal,
+    /// 延期の記録（延期を始めたとき・延期を重ねたとき）の含み損益のうち最も低い値。
+    pub worst_at_postpone_jpy: Decimal,
     /// 延期中に記録した含み損益のうち最も低い値。記録がなければ `None`。
     pub worst_unrealized_jpy: Option<Decimal>,
     /// 延期の期間の終わり（切り替えた時刻か、集計時点の最後の記録）。
@@ -218,6 +220,7 @@ fn postponements_of(events: &[EventRow], last_ts: Option<Timestamp>) -> Vec<Post
         match postponements.iter_mut().find(|p| p.to_index == e.index) {
             Some(p) => {
                 p.count += 1;
+                p.worst_at_postpone_jpy = p.worst_at_postpone_jpy.min(e.value - e.cost);
                 p.indefinite = e.until.is_none();
                 p.until = e.until;
             }
@@ -231,6 +234,7 @@ fn postponements_of(events: &[EventRow], last_ts: Option<Timestamp>) -> Vec<Post
                 indefinite: e.until.is_none(),
                 until: e.until,
                 unrealized_at_start_jpy: e.value - e.cost,
+                worst_at_postpone_jpy: e.value - e.cost,
                 worst_unrealized_jpy: None,
                 end: e.ts,
             }),
@@ -335,8 +339,9 @@ pub fn phase_report(
                     }
             })
             .map(|s| s.unrealized)
-            // 延期を始めた判断時刻に元の段階が売ると、その後の記録には含み損が残らないため、開始時点の値も比べる
-            .chain(std::iter::once(p.unrealized_at_start_jpy))
+            // 延期を始めた・重ねた判断時刻に元の段階が売ると、その後の記録には含み損が残らないため、
+            // 延期の記録の時点の値も比べる
+            .chain(std::iter::once(p.worst_at_postpone_jpy))
             .min();
     }
 

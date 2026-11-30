@@ -388,6 +388,22 @@ fn postpone_with_recheck_extends_by_the_same_length() {
     let sw = ev.iter().find(|e| e.1 == "switch").unwrap();
     assert_eq!(sw.0, post.last().unwrap().0 + DAY);
     assert!(loss_ratio(sw.4, sw.5) < dec("0.1"));
+    // 延期を重ねた時点の含み損益も最低値に含める（その後の記録に含み損が残らない場合）
+    let c = db.conn();
+    c.execute(
+        "UPDATE equity_snapshots SET unrealized_pnl_jpy = '0' WHERE run_id = ?1",
+        [r.run_id],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE phase_events SET holdings_value_jpy = '0' WHERE run_id = ?1 AND kind = 'postpone' AND ts = ?2",
+        rusqlite::params![r.run_id, post[1].0],
+    )
+    .unwrap();
+    let p = report::phases::phase_report(c, r.run_id, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(p.postponements[0].worst_unrealized_jpy, Some(-post[1].4));
 }
 
 #[test]
