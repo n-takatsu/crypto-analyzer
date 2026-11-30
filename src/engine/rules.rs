@@ -137,9 +137,16 @@ pub struct HistoryNeed<'w> {
 
 impl HistoryNeed<'_> {
     /// `candles`（古い順）のうち t までに確定した足で、`plain` と `kept` がそれぞれ何本足りないか。
+    /// 新しい足から遡り、両方そろった時点で数えるのをやめる（判断時刻ごとに長い履歴をすべて調べない）。
     pub fn deficits(&self, candles: &[Candle], iv: Interval, t: Timestamp) -> (usize, usize) {
         let (mut plain, mut kept) = (0usize, 0usize);
-        for c in candles.iter().filter(|c| c.close_time(iv) <= t) {
+        for c in candles.iter().rev() {
+            if plain >= self.plain && kept >= self.kept {
+                break;
+            }
+            if c.close_time(iv) > t {
+                continue;
+            }
             plain += 1;
             if !overlaps(c, iv, self.windows) {
                 kept += 1;

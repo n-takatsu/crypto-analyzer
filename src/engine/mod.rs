@@ -836,7 +836,6 @@ impl<'a> Runner<'a> {
     /// 通信の失敗も再試行し、最後まで揃わなければ `Missing`（見送り）。DB のエラーは呼び出し元に返す。
     /// 待っている間に中断の合図があれば `Stopped`。
     fn wait_for_data(&mut self, opts: &PaperOptions<'a>, t: Timestamp) -> Result<DataStatus> {
-        let need = self.strategy.warmup_bars().max(1);
         for attempt in 0..=opts.retries {
             if attempt > 0 && !sleep_unless_stopped(opts.retry_wait, &opts.stop) {
                 return Ok(DataStatus::Stopped);
@@ -846,8 +845,11 @@ impl<'a> Runner<'a> {
             }
             match self.refresh(opts.candles, t) {
                 Ok(()) => {
+                    // BTC の判断時刻の足に加えて、戦略の必要本数（指標から外す足を除いた本数）と
+                    // 異常な値動きの検出の必要本数がそろうこと。足りないまま判断せず、最後まで
+                    // そろわなければ見送る（取得を広げても長い欠けの先の足に届かない場合を含む）
                     let ready = self.series.get(BTC).is_some_and(|s| {
-                        s.close_times.last() == Some(&t) && s.candles.len() >= need
+                        s.close_times.last() == Some(&t) && self.bar_deficits(s, t) == (0, 0)
                     });
                     if ready {
                         return Ok(DataStatus::Ready);
@@ -930,13 +932,20 @@ impl<'a> Runner<'a> {
             .collect())
     }
 
+    /// 判断時刻 t に、その銘柄の足が何本足りないか（範囲で外さずに数える本数、範囲に重ならない足の本数）。
+    fn bar_deficits(&self, s: &Series, t: Timestamp) -> (usize, usize) {
+        let windows = signal_windows(self.cfg, self.catalog, t);
+        let need = history_need(self.cfg, self.strategy.warmup_bars(), &windows);
+        need.deficits(&s.candles, self.cfg.interval, t)
+    }
+
     /// 銘柄リスト以外の購入可否の条件（本体と比較基準で共通）: ローソク足があり、
     /// 判断に必要な本数が確定済みで、上場状態が取引可能（廃止発表・停止・廃止でない）。
     fn tradable(&self, asset: &str, t: Timestamp) -> bool {
-        let need = self.strategy.warmup_bars().max(1);
         self.series.get(asset).is_some_and(|s| {
+            // 戦略の必要本数（指標から外す足を除いた本数）がそろっていること（ルールがなければ確定済みの本数）。
             // デモでは、判断時刻に確定した最新の足がない（取得に失敗した）銘柄は古い足で判断しない
-            s.visible(t) >= need && (!self.paper || s.close_times.last() == Some(&t))
+            self.bar_deficits(s, t).1 == 0 && (!self.paper || s.close_times.last() == Some(&t))
         }) && self.listing(asset, t) == ListingStatus::Active
     }
 

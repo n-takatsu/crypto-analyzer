@@ -957,3 +957,43 @@ fn refresh_widens_the_fetch_when_bars_are_missing() {
     );
     assert!(n >= 32, "{n}");
 }
+
+#[test]
+fn too_few_bars_after_widening_skip_the_tick_instead_of_deciding() {
+    let f = fixture();
+    let mut s = HoldStrategy::new("BTC");
+    let anomaly = Some(AnomalyRule {
+        lookback: 30,
+        multiplier: dec("3"),
+    });
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            anomaly: anomaly.clone(),
+            // 最新の 5 本の前に長い欠けがあり、その先に 8 本だけある（広げて取り直しても 32 本に届かない）
+            gaps: (5..=40).collect(),
+            ..Opts::new(vec![tick(1)])
+        },
+    )
+    .unwrap();
+    // 足りないまま判断せず、その判断時刻を見送る（判断・残高・約定を記録しない）
+    assert_eq!((r.ticks, r.skipped, r.status), (0, 1, "finished"));
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM decisions"), 0);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM equity_snapshots"), 0);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM fills"), 0);
+
+    // 欠けがなく必要な本数がそろえば、通常どおり判断する
+    let f = fixture();
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            anomaly,
+            ..Opts::new(vec![tick(1)])
+        },
+    )
+    .unwrap();
+    assert_eq!((r.ticks, r.skipped), (1, 0));
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM decisions"), 1);
+}
