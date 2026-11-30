@@ -51,7 +51,7 @@ target/release/crypto-analyzer backtest --config examples/run.momentum.gmocoin.e
 target/release/crypto-analyzer compare --peers-of 1 --out compare.csv
 
 # 8. デモ運用（実時間で判断し、公開 API の板で約定を模擬する。API キー不要、Ctrl+C で中断）
-target/release/crypto-analyzer paper --config examples/run.hold_btc.example.toml --until 2025-02-01
+target/release/crypto-analyzer paper --config examples/run.hold_btc.example.toml
 target/release/crypto-analyzer book-stats --exchange bitbank --pair btc_jpy --notional 50000
 ```
 

@@ -141,6 +141,28 @@ pub fn run_paper(
             "デモ執行では探索用・確認用の区別やパラメータ総当たりは使えません".into(),
         ));
     }
+    // 別の取引所の足・板で、この取引所の行を上書きしたり約定させたりしない
+    for (what, ex) in [
+        ("ローソク足", opts.candles.exchange()),
+        ("板", opts.books.exchange()),
+    ] {
+        if ex != cfg.exchange {
+            return Err(Error::Invalid(format!(
+                "{what}の取得元の取引所 {ex} が実行設定の取引所 {} と一致しません",
+                cfg.exchange
+            )));
+        }
+    }
+    if opts.max_ticks == Some(0) {
+        return Err(Error::Invalid(
+            "判断時刻の上限（max_ticks）は 1 以上にしてください".into(),
+        ));
+    }
+    if opts.snapshot_levels == 0 {
+        return Err(Error::Invalid(
+            "記録する板の段数（snapshot_levels）は 1 以上にしてください".into(),
+        ));
+    }
     let books = std::mem::replace(&mut opts.books, Box::new(NoBooks));
     let mut executor = PaperExecutor::new(books);
     executor.snapshot_levels = opts.snapshot_levels;
@@ -158,6 +180,33 @@ impl BookSource for NoBooks {
     }
     fn order_book(&self, pair: &str) -> Result<crate::market_data::book::OrderBook> {
         Err(Error::Invalid(format!("{pair} の板の取得元がありません")))
+    }
+}
+
+/// デモで判断時刻の足を待った結果。
+enum DataStatus {
+    Ready,
+    Missing,
+    Stopped,
+}
+
+/// 再試行すれば直る見込みのあるエラー（通信・応答の解析）か。DB のエラーなどは再試行しない。
+fn is_retryable(e: &Error) -> bool {
+    matches!(e, Error::Fetch(_) | Error::Parse(_))
+}
+
+/// `wait` だけ待つ。中断の合図があれば途中でやめて false を返す。
+fn sleep_unless_stopped(wait: Duration, stop: &AtomicBool) -> bool {
+    let end = std::time::Instant::now() + wait;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return true;
+        }
+        std::thread::sleep((end - now).min(Duration::from_millis(200)));
     }
 }
 
@@ -331,7 +380,23 @@ impl<'a> Runner<'a> {
                 match opts.clock.take() {
                     Some(c) => c,
                     None => {
-                        self.refresh(opts.candles, now)?;
+                        // 起動時の取得も、通信の失敗は再試行する
+                        let mut attempt = 0;
+                        loop {
+                            match self.refresh(opts.candles, now) {
+                                Ok(()) => break,
+                                Err(e) if is_retryable(&e) && attempt < opts.retries => {
+                                    eprintln!(
+                                        "起動時の足の取得に失敗しました（{e}）。再試行します"
+                                    );
+                                    attempt += 1;
+                                    if !sleep_unless_stopped(opts.retry_wait, &opts.stop) {
+                                        return Err(Error::Invalid("起動中に中断しました".into()));
+                                    }
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
                         let last = self
                             .series
                             .get(BTC)
@@ -406,8 +471,10 @@ impl<'a> Runner<'a> {
             }
             if let Some(opts) = paper.as_ref() {
                 match self.wait_for_data(opts, t) {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(DataStatus::Ready) => {}
+                    // 中断の合図で待つのをやめた回は、見送りに数えず中断に進む
+                    Ok(DataStatus::Stopped) => break,
+                    Ok(DataStatus::Missing) => {
                         skipped += 1;
                         eprintln!(
                             "{} の足が揃わないため、この判断時刻を見送ります",
@@ -469,7 +536,34 @@ impl<'a> Runner<'a> {
 
     // ---- デモ: 足の取り直し ----
 
+    /// 時刻 t に足が必要な銘柄: BTC、その時点の銘柄リスト、保有中（利回りサービス中を含む）の銘柄、
+    /// 比較基準が保有中・購入予定の銘柄。銘柄リストから外れても、保有中なら取得を続ける。
+    fn needed_assets(&self, t: Timestamp) -> BTreeSet<Asset> {
+        let mut need: BTreeSet<Asset> = BTreeSet::new();
+        need.insert(BTC.to_string());
+        if let Ok(w) = self.catalog.watchlist_at(&self.cfg.watchlist, t) {
+            need.extend(w);
+        }
+        need.extend(self.portfolio.positions.keys().cloned());
+        need.extend(self.portfolio.lots.iter().map(|l| l.asset.clone()));
+        for b in &self.benches {
+            need.extend(b.portfolio.positions.keys().cloned());
+            need.extend(b.pending.iter().cloned());
+            if let Some(w) = &b.resolve_watchlist
+                && let Ok(a) = self.catalog.watchlist_at(w, t)
+            {
+                need.extend(a);
+            }
+        }
+        need.retain(|a| self.series.contains_key(a));
+        need
+    }
+
     /// 判断時刻 t に確定した足を取得して保存し、読み込み直す。確定前の足（形成中）は保存しない。
+    ///
+    /// 取得するのは、その時点で足が必要な銘柄だけ（`needed_assets`）。BTC 以外の取得の失敗は
+    /// 警告にとどめ、その銘柄は古い足のまま（最新の足がないので購入対象にならない）とする。
+    /// BTC の取得の失敗と、DB の保存・読込のエラーは呼び出し元に返す。
     fn refresh(&mut self, src: &dyn CandleSource, t: Timestamp) -> Result<()> {
         let iv = self.cfg.interval;
         let warmup = self.strategy.warmup_bars().max(1) as i64;
@@ -477,12 +571,21 @@ impl<'a> Runner<'a> {
         let fetched_at = Timestamp(chrono::Utc::now().timestamp_millis());
         let source = format!("{}_public", self.cfg.exchange);
         let pairs: Vec<(Asset, String)> = self
-            .series
-            .iter()
-            .map(|(a, s)| (a.clone(), s.pair.clone()))
+            .needed_assets(t)
+            .into_iter()
+            .filter_map(|a| self.series.get(&a).map(|s| (a, s.pair.clone())))
             .collect();
         for (asset, pair) in pairs {
-            let mut candles = src.fetch(&pair, iv, range)?;
+            let mut candles = match src.fetch(&pair, iv, range) {
+                Ok(c) => c,
+                Err(e) if asset != BTC && is_retryable(&e) => {
+                    eprintln!(
+                        "{asset} の足の取得に失敗しました（{e}）。この判断時刻では古い足のまま扱います"
+                    );
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             candles.retain(|c| c.close_time(iv) <= t);
             upsert_candles(
                 self.conn,
@@ -493,7 +596,9 @@ impl<'a> Runner<'a> {
                 &source,
                 fetched_at,
             )?;
-            let candles = load_candles(self.conn, &self.cfg.exchange, &pair, iv, range)?;
+            // DB に以前から形成中の足（CSV の末尾など）があっても、判断時刻より後に確定する足は使わない
+            let mut candles = load_candles(self.conn, &self.cfg.exchange, &pair, iv, range)?;
+            candles.retain(|c| c.close_time(iv) <= t);
             let close_times = candles.iter().map(|c| c.close_time(iv)).collect();
             if let Some(s) = self.series.get_mut(&asset) {
                 s.candles = candles;
@@ -503,33 +608,35 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
-    /// 判断時刻 t に確定する BTC の足が揃うまで取り直す。揃えば true、再試行しても揃わなければ false。
-    /// 取得のエラー（通信の失敗など）も再試行し、最後まで失敗したら見送る。
-    fn wait_for_data(&mut self, opts: &PaperOptions<'a>, t: Timestamp) -> Result<bool> {
+    /// 判断時刻 t に確定する BTC の足と、戦略が判断に必要とする本数が揃うまで取り直す。
+    /// 通信の失敗も再試行し、最後まで揃わなければ `Missing`（見送り）。DB のエラーは呼び出し元に返す。
+    /// 待っている間に中断の合図があれば `Stopped`。
+    fn wait_for_data(&mut self, opts: &PaperOptions<'a>, t: Timestamp) -> Result<DataStatus> {
+        let need = self.strategy.warmup_bars().max(1);
         for attempt in 0..=opts.retries {
-            if attempt > 0 {
-                std::thread::sleep(opts.retry_wait);
+            if attempt > 0 && !sleep_unless_stopped(opts.retry_wait, &opts.stop) {
+                return Ok(DataStatus::Stopped);
             }
             if opts.stop.load(Ordering::SeqCst) {
-                return Ok(false);
+                return Ok(DataStatus::Stopped);
             }
             match self.refresh(opts.candles, t) {
                 Ok(()) => {
-                    let ready = self
-                        .series
-                        .get(BTC)
-                        .is_some_and(|s| s.close_times.last() == Some(&t));
+                    let ready = self.series.get(BTC).is_some_and(|s| {
+                        s.close_times.last() == Some(&t) && s.candles.len() >= need
+                    });
                     if ready {
-                        return Ok(true);
+                        return Ok(DataStatus::Ready);
                     }
                 }
-                Err(e) => eprintln!(
+                Err(e) if is_retryable(&e) => eprintln!(
                     "{} の足の取得に失敗しました（{e}）。再試行します",
                     t.to_jst_string()
                 ),
+                Err(e) => return Err(e),
             }
         }
-        Ok(false)
+        Ok(DataStatus::Missing)
     }
 
     // ---- 参照 ----
@@ -597,8 +704,10 @@ impl<'a> Runner<'a> {
     /// 判断に必要な本数が確定済みで、上場状態が取引可能（廃止発表・停止・廃止でない）。
     fn tradable(&self, asset: &str, t: Timestamp) -> bool {
         let need = self.strategy.warmup_bars().max(1);
-        self.series.get(asset).is_some_and(|s| s.visible(t) >= need)
-            && self.listing(asset, t) == ListingStatus::Active
+        self.series.get(asset).is_some_and(|s| {
+            // デモでは、判断時刻に確定した最新の足がない（取得に失敗した）銘柄は古い足で判断しない
+            s.visible(t) >= need && (!self.paper || s.close_times.last() == Some(&t))
+        }) && self.listing(asset, t) == ListingStatus::Active
     }
 
     fn exec_ctx(&self, asset: &str, t: Timestamp, model: PriceModel) -> Result<ExecContext> {
@@ -644,9 +753,10 @@ impl<'a> Runner<'a> {
             size,
         };
         let outcome = self.executor.submit(&order, &ctx)?;
-        if let Some(book) = self.executor.take_book_snapshot() {
-            recorder::insert_book_snapshot(self.conn, &book)?;
-        }
+        let snapshot_id = match self.executor.take_book_snapshot() {
+            Some(book) => Some(recorder::insert_book_snapshot(self.conn, &book)?),
+            None => None,
+        };
         let fill_id = recorder::insert_order_and_fill(
             self.conn,
             self.run_id,
@@ -656,6 +766,9 @@ impl<'a> Runner<'a> {
             &order,
             &outcome,
         )?;
+        if let (Some(fid), Some(sid)) = (fill_id, snapshot_id) {
+            recorder::link_fill_book_snapshot(self.conn, fid, sid)?;
+        }
         let ExecOutcome::Filled(f) = outcome else {
             return Ok(None);
         };
@@ -1383,9 +1496,14 @@ impl<'a> Runner<'a> {
                     let qty = self.portfolio.qty(&a);
                     let filled =
                         self.execute(t, did, &a, Side::Sell, OrderSize::BaseQty(qty), model)?;
-                    if filled.is_none() {
-                        // 売却が約定しなければ、この tick の残りの手順（買い）は行わない。
-                        // 買いの金額は売却の約定結果が確定してから決める前提のため。
+                    // 売却が約定しない、または一部しか約定せず売却可能な量が残る（板の厚み不足）なら、
+                    // この tick の残りの手順（買い）は行わない。買いの金額は売却が済んでから決める前提のため。
+                    // 売却できない端数だけが残る場合は買いに進む。
+                    let still_sellable = self
+                        .portfolio
+                        .sellable(&self.prices(t), |x| self.min_qty(x))
+                        .contains(&a);
+                    if filled.is_none() || still_sellable {
                         break;
                     }
                 }
@@ -1505,7 +1623,21 @@ impl<'a> Runner<'a> {
             if ref_price <= Decimal::ZERO || unit <= Decimal::ZERO {
                 return Ok(());
             }
-            let est_bought = crate::domain::money::floor_to_step(budget / unit, ctx.qty_step);
+            let est_bought = if self.paper {
+                // デモでは板で見積もる（見積もりに使った板で、直後の買いも約定させる）
+                let order = OrderRequest {
+                    asset: BTC.to_string(),
+                    pair: self.pair(BTC)?.to_string(),
+                    side: Side::Buy,
+                    size: OrderSize::QuoteBudget(budget),
+                };
+                match self.executor.preview(&order, &ctx)? {
+                    ExecOutcome::Filled(f) => f.qty,
+                    ExecOutcome::Rejected(_) => return Ok(()),
+                }
+            } else {
+                crate::domain::money::floor_to_step(budget / unit, ctx.qty_step)
+            };
             let est_transfer = floor8((est_bought - fee_qty).min(cap_by_excess));
             if est_transfer < min_transfer || est_transfer <= Decimal::ZERO {
                 return Ok(());

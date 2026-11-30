@@ -368,6 +368,15 @@ pub fn insert_income(
     Ok(conn.last_insert_rowid())
 }
 
+/// 約定に、その根拠にした板を結び付ける（`fills.book_snapshot_id`）。
+pub fn link_fill_book_snapshot(conn: &Connection, fill_id: i64, snapshot_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE fills SET book_snapshot_id = ?2 WHERE fill_id = ?1",
+        params![fill_id, snapshot_id],
+    )?;
+    Ok(())
+}
+
 /// 約定の根拠にした板を記録する（デモ執行）。
 pub fn insert_book_snapshot(
     conn: &Connection,

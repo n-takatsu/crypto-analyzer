@@ -28,7 +28,10 @@ impl PriceModel {
 pub struct ExecContext {
     /// 約定時刻（バックテストでは次の足の開始時刻）。
     pub fill_ts: Timestamp,
-    /// 約定価格の基準（次の足の始値）。取得できなければ約定させない。
+    /// 約定価格の基準。執行方式で意味が異なる。
+    /// - `BacktestExecutor`: 次の足の始値。`None` なら約定させない（次の足がない）。
+    /// - デモ（paper）: 最新の確定済みの終値。`PaperExecutor` は板で約定させるので使わない
+    ///   （`None` でも約定する）。比較基準の評価や移送の見積もりに使う。
     pub ref_price: Option<Decimal>,
     pub fee: FeeRate,
     pub price_model: PriceModel,
@@ -38,6 +41,13 @@ pub struct ExecContext {
 
 pub trait Executor {
     fn submit(&mut self, order: &OrderRequest, ctx: &ExecContext) -> Result<ExecOutcome>;
+
+    /// 約定させずに、いま `submit` したらどう約定するかを見積もる。
+    /// 板を使う執行では、見積もりに使った板を直後の同じペアの `submit` でも使う（見積もりと約定を一致させる）。
+    /// 既定は `submit` と同じ（`BacktestExecutor` のように副作用のない執行向け）。
+    fn preview(&mut self, order: &OrderRequest, ctx: &ExecContext) -> Result<ExecOutcome> {
+        self.submit(order, ctx)
+    }
 
     /// 直前の `submit` で約定価格の根拠にした板（上位の段）。板を使わない執行では `None`。
     /// engine が `book_snapshots` に記録する。

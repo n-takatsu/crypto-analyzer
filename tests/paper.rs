@@ -2,7 +2,7 @@
 //!
 //! 架空の時刻源・ローソク足の取得元・板の取得元を使う。取引所 `ex` と手数料はテスト用の架空の値。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,6 +20,7 @@ use crypto_analyzer::market_data::book::{BookLevel, BookSource, OrderBook};
 use crypto_analyzer::report;
 use crypto_analyzer::storage::Db;
 use crypto_analyzer::strategy::hold::HoldStrategy;
+use crypto_analyzer::strategy::{CostView, Decision, HoldingView, MarketView, Strategy, Target};
 use crypto_analyzer::{Error, Result};
 
 const HOUR: i64 = 3_600_000;
@@ -31,6 +32,15 @@ name = "Test exchange"
 
 [[assets]]
 asset = "BTC"
+[[assets]]
+asset = "ETH"
+
+[[instruments]]
+exchange = "ex"
+pair = "eth_jpy"
+base = "ETH"
+min_order_qty = "0.0001"
+qty_step = "0.0001"
 
 [[instruments]]
 exchange = "ex"
@@ -47,7 +57,10 @@ taker_rate = "0.001"
 
 [[watchlists]]
 name = "main"
-members = [{ asset = "BTC", added_at = "2023-01-01" }]
+members = [
+  { asset = "BTC", added_at = "2023-01-01" },
+  { asset = "ETH", added_at = "2023-01-01" },
+]
 "#;
 
 fn t0() -> Timestamp {
@@ -65,13 +78,27 @@ struct FakeCandles {
     /// 現在の判断時刻（この時刻に始まる形成中の足も返す）。
     now: Rc<Cell<Timestamp>>,
     fails: Rc<Cell<u32>>,
+    /// このペアの取得は常に失敗させる。
+    fail_pair: Rc<RefCell<Option<String>>>,
+    /// 取得の回数。`stop_on_fetch` 回目の取得で中断の合図を立てる。
+    fetches: Rc<Cell<usize>>,
+    stop_on_fetch: Option<(usize, Arc<AtomicBool>)>,
 }
 
 impl CandleSource for FakeCandles {
     fn exchange(&self) -> &str {
         "ex"
     }
-    fn fetch(&self, _pair: &str, interval: Interval, range: TimeRange) -> Result<Vec<Candle>> {
+    fn fetch(&self, pair: &str, interval: Interval, range: TimeRange) -> Result<Vec<Candle>> {
+        self.fetches.set(self.fetches.get() + 1);
+        if let Some((n, stop)) = &self.stop_on_fetch
+            && self.fetches.get() >= *n
+        {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if self.fail_pair.borrow().as_deref() == Some(pair) {
+            return Err(Error::Fetch(format!("{pair} の取得の失敗（テスト）")));
+        }
         if self.fails.get() > 0 {
             self.fails.set(self.fails.get() - 1);
             return Err(Error::Fetch("一時的な通信の失敗（テスト）".into()));
@@ -99,9 +126,10 @@ impl CandleSource for FakeCandles {
     }
 }
 
-/// 最良売り気配 1,000 万円から 1 万円刻みで 0.002 BTC ずつ並ぶ板。
+/// 最良売り気配 1,000 万円から 1 万円刻みで 0.002 ずつ並ぶ板。買い気配の各段の数量は `bid_qty`。
 struct FakeBooks {
     calls: Rc<Cell<usize>>,
+    bid_qty: Rc<Cell<Decimal>>,
 }
 
 impl BookSource for FakeBooks {
@@ -110,16 +138,19 @@ impl BookSource for FakeBooks {
     }
     fn order_book(&self, pair: &str) -> Result<OrderBook> {
         self.calls.set(self.calls.get() + 1);
-        let lv = |p: i64| BookLevel {
+        let lv = |p: i64, q: Decimal| BookLevel {
             price: Decimal::from(p),
-            qty: dec("0.002"),
+            qty: q,
         };
+        let bid = self.bid_qty.get();
         OrderBook::new(
             "ex",
             pair,
             Timestamp(1_717_200_000_000 + self.calls.get() as i64),
-            (0..10).map(|i| lv(10_000_000 + i * 10_000)).collect(),
-            (0..10).map(|i| lv(9_990_000 - i * 10_000)).collect(),
+            (0..10)
+                .map(|i| lv(10_000_000 + i * 10_000, dec("0.002")))
+                .collect(),
+            (0..10).map(|i| lv(9_990_000 - i * 10_000, bid)).collect(),
         )
     }
 }
@@ -185,7 +216,9 @@ struct Fixture {
     available: Rc<Cell<Timestamp>>,
     now: Rc<Cell<Timestamp>>,
     fails: Rc<Cell<u32>>,
+    fail_pair: Rc<RefCell<Option<String>>>,
     calls: Rc<Cell<usize>>,
+    bid_qty: Rc<Cell<Decimal>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -199,9 +232,95 @@ fn fixture() -> Fixture {
         available: Rc::new(Cell::new(tick(0))),
         now: Rc::new(Cell::new(tick(0))),
         fails: Rc::new(Cell::new(0)),
+        fail_pair: Rc::new(RefCell::new(None)),
         calls: Rc::new(Cell::new(0)),
+        bid_qty: Rc::new(Cell::new(dec("0.002"))),
         stop: Arc::new(AtomicBool::new(false)),
     }
+}
+
+/// テストごとに変える実行の条件。
+struct Opts {
+    ticks: Vec<Timestamp>,
+    hide: Option<Timestamp>,
+    stop_after: Option<usize>,
+    stop_on_fetch: Option<usize>,
+    retries: u32,
+    max_ticks: Option<usize>,
+    snapshot_levels: usize,
+    books_exchange: &'static str,
+}
+
+impl Opts {
+    fn new(ticks: Vec<Timestamp>) -> Self {
+        Opts {
+            ticks,
+            hide: None,
+            stop_after: None,
+            stop_on_fetch: None,
+            retries: 0,
+            max_ticks: None,
+            snapshot_levels: 5,
+            books_exchange: "ex",
+        }
+    }
+}
+
+/// 取引所の名前を差し替えた板の取得元（取引所の照合のテスト用）。
+struct Renamed(&'static str, FakeBooks);
+
+impl BookSource for Renamed {
+    fn exchange(&self) -> &str {
+        self.0
+    }
+    fn order_book(&self, pair: &str) -> Result<OrderBook> {
+        self.1.order_book(pair)
+    }
+}
+
+fn try_run_with(
+    f: &Fixture,
+    strategy: &mut dyn Strategy,
+    o: Opts,
+) -> Result<crypto_analyzer::engine::RunResult> {
+    let candles = FakeCandles {
+        available: f.available.clone(),
+        now: f.now.clone(),
+        fails: f.fails.clone(),
+        fail_pair: f.fail_pair.clone(),
+        fetches: Rc::new(Cell::new(0)),
+        stop_on_fetch: o.stop_on_fetch.map(|n| (n, f.stop.clone())),
+    };
+    let clock = ScriptClock {
+        ticks: o.ticks,
+        pos: 0,
+        available: f.available.clone(),
+        now: f.now.clone(),
+        hide: o.hide,
+        stop: f.stop.clone(),
+        stop_after: o.stop_after,
+    };
+    let books = FakeBooks {
+        calls: f.calls.clone(),
+        bid_qty: f.bid_qty.clone(),
+    };
+    run_paper(
+        &f.db,
+        &f.catalog,
+        strategy,
+        &config(),
+        PaperOptions {
+            candles: &candles,
+            books: Box::new(Renamed(o.books_exchange, books)),
+            clock: Some(Box::new(clock)),
+            stop: f.stop.clone(),
+            settle: Duration::ZERO,
+            retries: o.retries,
+            retry_wait: Duration::ZERO,
+            max_ticks: o.max_ticks,
+            snapshot_levels: o.snapshot_levels,
+        },
+    )
 }
 
 fn run(
@@ -211,41 +330,47 @@ fn run(
     stop_after: Option<usize>,
     retries: u32,
 ) -> crypto_analyzer::engine::RunResult {
-    let candles = FakeCandles {
-        available: f.available.clone(),
-        now: f.now.clone(),
-        fails: f.fails.clone(),
-    };
-    let clock = ScriptClock {
-        ticks,
-        pos: 0,
-        available: f.available.clone(),
-        now: f.now.clone(),
-        hide,
-        stop: f.stop.clone(),
-        stop_after,
-    };
     let mut s = HoldStrategy::new("BTC");
-    run_paper(
-        &f.db,
-        &f.catalog,
+    try_run_with(
+        f,
         &mut s,
-        &config(),
-        PaperOptions {
-            candles: &candles,
-            books: Box::new(FakeBooks {
-                calls: f.calls.clone(),
-            }),
-            clock: Some(Box::new(clock)),
-            stop: f.stop.clone(),
-            settle: Duration::ZERO,
+        Opts {
+            hide,
+            stop_after,
             retries,
-            retry_wait: Duration::ZERO,
-            max_ticks: None,
-            snapshot_levels: 5,
+            ..Opts::new(ticks)
         },
     )
     .unwrap()
+}
+
+/// `switch_at` より前は BTC、以降は ETH を保有したがる戦略。
+struct Switch {
+    switch_at: Timestamp,
+}
+
+impl Strategy for Switch {
+    fn name(&self) -> &str {
+        "switch"
+    }
+    fn params(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    fn decide(&mut self, m: &MarketView, _h: &HoldingView, _c: &CostView) -> Decision {
+        let a = if m.now() < self.switch_at {
+            "BTC"
+        } else {
+            "ETH"
+        };
+        Decision {
+            target: Target::Hold {
+                asset: a.into(),
+                use_yield: false,
+            },
+            scores: serde_json::json!({}),
+            reason: "switch".into(),
+        }
+    }
 }
 
 fn count(db: &Db, sql: &str) -> i64 {
@@ -353,4 +478,130 @@ fn stop_signal_aborts_the_run() {
             )
             .unwrap();
     assert_eq!(status, "aborted");
+}
+
+#[test]
+fn partial_sell_defers_the_switch_buy() {
+    let f = fixture();
+    // 買い気配は各段 0.0001 しかない（10 段で 0.001）ので、0.0039 BTC の売りは一部しか約定しない
+    f.bid_qty.set(dec("0.0001"));
+    let mut s = Switch { switch_at: tick(2) };
+    let r = try_run_with(&f, &mut s, Opts::new(vec![tick(1), tick(2)])).unwrap();
+    assert_eq!(r.ticks, 2);
+    let sides: Vec<(String, String, String)> = {
+        let mut stmt =
+            f.db.conn()
+                .prepare("SELECT pair, side, qty FROM fills ORDER BY fill_id")
+                .unwrap();
+        stmt.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    // 1 回目に BTC を買い、2 回目は 0.001 BTC だけ売れて ETH は買わない
+    assert_eq!(sides.len(), 2, "{sides:?}");
+    assert_eq!(
+        (sides[1].0.as_str(), sides[1].1.as_str()),
+        ("btc_jpy", "sell")
+    );
+    assert_eq!(parse_dec(&sides[1].2).unwrap(), dec("0.001"));
+    // 約定には根拠にした板が結び付く
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT COUNT(*) FROM fills f JOIN book_snapshots b ON b.snapshot_id = f.book_snapshot_id"
+        ),
+        2
+    );
+}
+
+#[test]
+fn failed_fetch_of_another_asset_does_not_block_the_tick() {
+    let f = fixture();
+    *f.fail_pair.borrow_mut() = Some("eth_jpy".into());
+    // ETH の足が取れなくても、BTC が揃えば判断する（ETH は購入対象にしない）
+    let mut s = Switch { switch_at: tick(1) };
+    let r = try_run_with(&f, &mut s, Opts::new(vec![tick(1)])).unwrap();
+    assert_eq!((r.ticks, r.skipped), (1, 0));
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM fills"), 0);
+    let universe: String =
+        f.db.conn()
+            .query_row("SELECT universe_json FROM decisions", [], |x| x.get(0))
+            .unwrap();
+    assert_eq!(universe, r#"["BTC"]"#);
+}
+
+#[test]
+fn stored_forming_candle_does_not_hide_the_tick() {
+    use crypto_analyzer::storage::candles::upsert_candles;
+    let f = fixture();
+    // CSV の末尾などで、判断時刻 tick(1) に始まる形成中の足が DB に入っている
+    let forming = Candle {
+        open_time: tick(1),
+        open: dec("1"),
+        high: dec("1"),
+        low: dec("1"),
+        close: dec("1"),
+        volume: dec("1"),
+    };
+    upsert_candles(
+        f.db.conn(),
+        "ex",
+        "btc_jpy",
+        Interval::Hour1,
+        &[forming],
+        "csv",
+        Timestamp(0),
+    )
+    .unwrap();
+    let r = run(&f, vec![tick(1)], None, None, 0);
+    assert_eq!((r.ticks, r.skipped), (1, 0));
+}
+
+#[test]
+fn stop_while_waiting_for_data_is_not_counted_as_skipped() {
+    let f = fixture();
+    let mut s = HoldStrategy::new("BTC");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            // tick(2) の足が出ないまま待っている間（3 回目の取得）に中断の合図
+            hide: Some(tick(2)),
+            retries: 5,
+            stop_on_fetch: Some(3),
+            ..Opts::new(vec![tick(1), tick(2), tick(3)])
+        },
+    )
+    .unwrap();
+    assert_eq!((r.ticks, r.skipped, r.status), (1, 0, "aborted"));
+}
+
+#[test]
+fn invalid_options_are_rejected() {
+    let f = fixture();
+    let mut s = HoldStrategy::new("BTC");
+    let e = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            books_exchange: "other",
+            ..Opts::new(vec![tick(1)])
+        },
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("一致しません"), "{e}");
+    for o in [
+        Opts {
+            max_ticks: Some(0),
+            ..Opts::new(vec![tick(1)])
+        },
+        Opts {
+            snapshot_levels: 0,
+            ..Opts::new(vec![tick(1)])
+        },
+    ] {
+        assert!(try_run_with(&f, &mut s, o).is_err());
+    }
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM runs"), 0);
 }

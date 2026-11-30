@@ -19,6 +19,8 @@ pub struct PaperExecutor {
     books: Box<dyn BookSource>,
     pub snapshot_levels: usize,
     last: Option<OrderBook>,
+    /// `preview` で取得した板。直後の同じペアの `submit` で使う。
+    cached: Option<OrderBook>,
 }
 
 impl PaperExecutor {
@@ -27,6 +29,7 @@ impl PaperExecutor {
             books,
             snapshot_levels: 50,
             last: None,
+            cached: None,
         }
     }
 }
@@ -96,9 +99,22 @@ pub fn fill_on_book(book: &OrderBook, order: &OrderRequest, ctx: &ExecContext) -
 
 impl Executor for PaperExecutor {
     fn submit(&mut self, order: &OrderRequest, ctx: &ExecContext) -> Result<ExecOutcome> {
-        let book = self.books.order_book(&order.pair)?;
+        // 取得に失敗したときに前の注文の板を返さないよう、先に空にする
+        self.last = None;
+        let book = match self.cached.take() {
+            Some(b) if b.pair == order.pair => b,
+            _ => self.books.order_book(&order.pair)?,
+        };
         let outcome = fill_on_book(&book, order, ctx);
         self.last = Some(book.top(self.snapshot_levels));
+        Ok(outcome)
+    }
+
+    fn preview(&mut self, order: &OrderRequest, ctx: &ExecContext) -> Result<ExecOutcome> {
+        self.cached = None;
+        let book = self.books.order_book(&order.pair)?;
+        let outcome = fill_on_book(&book, order, ctx);
+        self.cached = Some(book);
         Ok(outcome)
     }
 
@@ -212,5 +228,46 @@ mod tests {
             fill_on_book(&empty, &o, &ctx()),
             ExecOutcome::Rejected(_)
         ));
+    }
+
+    /// 呼ばれた回数を数え、`fail` が立っていれば失敗する板の取得元。
+    struct Counting {
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+        fail: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl BookSource for Counting {
+        fn exchange(&self) -> &str {
+            "ex"
+        }
+        fn order_book(&self, _pair: &str) -> Result<OrderBook> {
+            self.calls.set(self.calls.get() + 1);
+            if self.fail.get() {
+                return Err(crate::Error::Fetch("テスト".into()));
+            }
+            Ok(book())
+        }
+    }
+
+    #[test]
+    fn preview_reuses_the_book_and_failed_fetch_leaves_no_snapshot() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let (calls, fail) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+        let mut ex = PaperExecutor::new(Box::new(Counting {
+            calls: calls.clone(),
+            fail: fail.clone(),
+        }));
+        let o = order(Side::Buy, OrderSize::QuoteBudget(dec("40000")));
+        let p = ex.preview(&o, &ctx()).unwrap();
+        assert!(ex.take_book_snapshot().is_none());
+        let s = ex.submit(&o, &ctx()).unwrap();
+        // 見積もりに使った板で約定させる（取得は 1 回）
+        assert_eq!(calls.get(), 1);
+        assert_eq!(p, s);
+        // 板を回収しないまま次の注文の取得に失敗しても、前の注文の板は返さない
+        fail.set(true);
+        assert!(ex.submit(&o, &ctx()).is_err());
+        assert!(ex.take_book_snapshot().is_none());
     }
 }
