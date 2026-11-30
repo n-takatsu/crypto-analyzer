@@ -774,6 +774,12 @@ fn unreadable_stored_candle_fails_the_run_instead_of_skipping() {
             .query_row("SELECT status FROM runs", [], |x| x.get(0))
             .unwrap();
     assert_eq!(status, "failed");
+    // 失敗の理由を記録し、report に示す（#17）
+    let reason: Option<String> =
+        f.db.conn()
+            .query_row("SELECT failure_reason FROM runs", [], |x| x.get(0))
+            .unwrap();
+    assert!(reason.is_some_and(|r| !r.is_empty()));
 }
 
 fn candle_at(open_time: Timestamp, price: &str) -> Candle {
@@ -1878,7 +1884,11 @@ fn resume_counts_missed_ticks_and_keeps_the_phase_state() {
         vec![report::gaps::Gap {
             from: tick(1),
             to: tick(14),
-            missed: 12
+            missed: 12,
+            notes: vec![format!(
+                "中断中に段階 2（hold）への切替の予定日 {} が来ました。再開した判断時刻で延期の条件を見て切り替えます",
+                tick(13).plus_ms(1).to_jst_string()
+            )]
         }]
     );
     assert_eq!(g.uptime(), Some(dec("3") / dec("15")));
@@ -2172,4 +2182,125 @@ fn resume_checks_deposits_and_the_range_end_for_lump() {
     )
     .unwrap();
     assert_eq!(r2.status, "finished");
+}
+
+/// 中断中に積立の期間がいくつ始まっていても、再開時の入金と購入は再開した期間の 1 回分だけ（#17）。
+#[test]
+fn resume_does_not_lump_missed_accumulate_periods() {
+    let f = fixture();
+    // 6/1 の tick(1) で入金した後に中断し、6/4 の tick(73) で再開する（6/2・6/3 の期間は中断中に始まった）
+    let r = try_run_with(
+        &f,
+        &mut resume_acc("20000"),
+        Opts {
+            stop_after: Some(1),
+            ..Opts::new(vec![tick(1), tick(2)])
+        },
+    )
+    .unwrap();
+    f.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    let r2 = try_resume_with(
+        &f,
+        &mut resume_acc("20000"),
+        Opts::new(vec![tick(73)]),
+        r.run_id,
+        false,
+    )
+    .unwrap();
+    assert_eq!(r2.status, "finished");
+    // 入金は 6/1 と、再開した 6/4 の 1 回分だけ（6/2・6/3 の分は見送る）
+    let deposits: Vec<(i64, String, i64)> = {
+        let mut stmt = f
+            .db
+            .conn()
+            .prepare("SELECT ts, amount_jpy, periods FROM deposits WHERE run_id = ?1 ORDER BY ts")
+            .unwrap();
+        stmt.query_map([r.run_id], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        deposits
+            .iter()
+            .map(|(t, a, p)| (*t, crypto_analyzer::domain::parse_dec(a).unwrap(), *p))
+            .collect::<Vec<_>>(),
+        vec![
+            (tick(1).ms(), dec("20000"), 1),
+            (tick(73).ms(), dec("20000"), 1)
+        ]
+    );
+    // 期限を過ぎた 6/1〜6/3 の分をまとめて買わない（6/4 は期限前なので待つ）
+    assert_eq!(
+        count(
+            &f.db,
+            &format!(
+                "SELECT COUNT(*) FROM decisions WHERE run_id = {} AND action = 'accumulate'",
+                r.run_id
+            )
+        ),
+        0
+    );
+    let g = report::gaps::gap_summary(f.db.conn(), r.run_id, None).unwrap();
+    assert!(
+        g.gaps[0].notes[0].contains("残り 2 回分は見送りました"),
+        "{:?}",
+        g.gaps
+    );
+}
+
+/// 再開の履歴に、前の状態・失敗の理由と、元の実行との違い（プログラムの版・条件）の警告を残す（#17）。
+#[test]
+fn resume_records_history_and_warnings() {
+    let f = fixture();
+    let r = try_run_with(
+        &f,
+        &mut resume_acc("20000"),
+        Opts {
+            stop_after: Some(2),
+            ..Opts::new(vec![tick(1), tick(14), tick(15)])
+        },
+    )
+    .unwrap();
+    f.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    let c = f.db.conn();
+    // 失敗した実行として、版と条件（手数料）を変えてから再開する
+    c.execute(
+        "UPDATE runs SET status = 'failed', failure_reason = '取得に失敗', code_version = 'old' WHERE run_id = ?1",
+        [r.run_id],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE fee_schedules SET taker_rate = '0.002' WHERE exchange = 'ex'",
+        [],
+    )
+    .unwrap();
+    try_resume_with(
+        &f,
+        &mut resume_acc("20000"),
+        Opts::new(vec![tick(15)]),
+        r.run_id,
+        false,
+    )
+    .unwrap();
+    let h = report::gaps::resumes(c, r.run_id).unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0].prev_status, "failed");
+    assert_eq!(h[0].prev_failure_reason.as_deref(), Some("取得に失敗"));
+    assert_eq!(h[0].checkpoint_ts, tick(14));
+    assert_eq!(h[0].warnings.len(), 2, "{:?}", h[0].warnings);
+    assert!(h[0].warnings[0].contains("プログラムの版"));
+    assert!(h[0].warnings[1].contains("条件"));
+    // 再開すると失敗の理由は runs から消える（履歴に残る）
+    let reason: Option<String> = c
+        .query_row(
+            "SELECT failure_reason FROM runs WHERE run_id = ?1",
+            [r.run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert_eq!(reason, None);
+    let summary = report::summary(c, r.run_id).unwrap();
+    assert!(summary.contains("再開 1 回"), "{summary}");
+    assert!(summary.contains("失敗の理由: 取得に失敗"), "{summary}");
 }

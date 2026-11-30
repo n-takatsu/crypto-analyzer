@@ -80,6 +80,7 @@ pub fn run_grid(
             anomaly_rule_json: base.anomaly_rule.as_ref().map(|r| r.to_json().to_string()),
             market_events_digest: crate::catalog::market_events_digest(catalog.market_events()),
             tax_json: None,
+            conditions_digest: None,
             initial_jpy: base.initial_jpy,
             code_version: base.code_version.as_deref(),
             data_from: spec.train.from,

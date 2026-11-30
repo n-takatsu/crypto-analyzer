@@ -259,6 +259,15 @@ impl Strategy for Accumulate {
         self.reset(origin);
     }
 
+    fn skip_periods_before(&mut self, period: i64) {
+        for paid in self.paid_through.values_mut() {
+            *paid = (*paid).max(period - 1);
+        }
+        // 見送った期間の持ち越し（一部だけ約定した残り）も、まとめて買わないように捨てる
+        self.carry.clear();
+        self.pending.clear();
+    }
+
     fn state(&self) -> serde_json::Value {
         let anchor_day = match self.p.period {
             Period::Days { anchor_day, .. } => Some(anchor_day),

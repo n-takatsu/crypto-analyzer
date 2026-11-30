@@ -816,6 +816,7 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
     s.push_str(&gaps::summary_lines(&gaps::gap_summary(
         conn, run_id, None,
     )?));
+    s.push_str(&gaps::resume_lines(conn, run_id)?);
     s.push_str(&format!(
         "約定 {} 件  手数料 {}  滑り {}\n",
         m.fills,

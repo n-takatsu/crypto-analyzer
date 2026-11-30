@@ -29,6 +29,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "phase_events",
     "run_checkpoints",
     "run_gaps",
+    "run_resumes",
     "watchlists",
     "watchlist_members",
     "candles",
@@ -171,7 +172,7 @@ fn verify_tables(conn: &Connection) -> Result<()> {
     // 移行は用意しない、§10.1）
     let added: i64 = conn.query_row(
         "SELECT (SELECT COUNT(*) FROM pragma_table_info('runs')
-                  WHERE name IN ('interval', 'market_events_digest', 'tax_json'))
+                  WHERE name IN ('interval', 'market_events_digest', 'tax_json', 'conditions_digest', 'failure_reason'))
               + (SELECT COUNT(*) FROM pragma_table_info('equity_snapshots')
                   WHERE name IN ('deposited_jpy', 'pre_deposit_jpy', 'unrealized_pnl_jpy'))",
         [],
@@ -183,7 +184,7 @@ fn verify_tables(conn: &Connection) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    if added == 6 && decisions_sql.contains("'accumulate'") {
+    if added == 8 && decisions_sql.contains("'accumulate'") {
         Ok(())
     } else {
         Err(Error::Invalid(

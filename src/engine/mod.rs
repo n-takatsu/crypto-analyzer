@@ -531,8 +531,66 @@ struct Runner<'a> {
     resumed_from: Option<Timestamp>,
     /// 再開で `running` のまま残った実行も受け付けるか（`--force-running`）。
     resume_force: bool,
-    /// 再開して最初に処理する判断時刻で記録する、中断した区間（写しの時刻と処理しなかった判断時刻の数）。
-    pending_gap: Option<(Timestamp, usize)>,
+    /// 再開して最初に処理する判断時刻で記録する、中断した区間（写しの時刻・処理しなかった判断時刻の数・説明）。
+    pending_gap: Option<(Timestamp, usize, Vec<String>)>,
+    /// 実行の条件（手数料・送金手数料・利回りサービス・銘柄と上場廃止の記録・銘柄リスト）の要約値（#17）。
+    conditions_digest: Option<String>,
+    /// 再開の履歴に残す内容（前の状態・失敗の理由・元の実行との違いの警告）。
+    resume_note: Option<(String, Option<String>, Vec<String>)>,
+}
+
+/// 実行の条件（手数料・送金手数料・利回りサービス・銘柄と上場廃止の記録・銘柄リスト）の要約値（#17）。
+/// 再開したときに、元の実行から条件が変わったかを知らせるために使う（市場イベントは `market_events_digest`）。
+fn conditions_digest(conn: &Connection, exchange: &str, watchlist_id: i64) -> Result<String> {
+    let queries: [(&str, bool); 6] = [
+        (
+            "SELECT * FROM fee_schedules WHERE exchange = ?1 ORDER BY 1",
+            true,
+        ),
+        (
+            "SELECT * FROM withdrawal_fees WHERE exchange = ?1 ORDER BY 1",
+            true,
+        ),
+        (
+            "SELECT * FROM yield_programs WHERE exchange = ?1 ORDER BY 1",
+            true,
+        ),
+        (
+            "SELECT * FROM instruments WHERE exchange = ?1 ORDER BY 1, 2",
+            true,
+        ),
+        (
+            "SELECT * FROM instrument_events WHERE exchange = ?1 ORDER BY 1",
+            true,
+        ),
+        (
+            "SELECT * FROM watchlist_members WHERE watchlist_id = ?1 ORDER BY 1, 2, 3",
+            false,
+        ),
+    ];
+    let mut text = String::new();
+    for (sql, by_exchange) in queries {
+        let mut stmt = conn.prepare(sql)?;
+        let cols = stmt.column_count();
+        let mut rows = if by_exchange {
+            stmt.query([exchange])?
+        } else {
+            stmt.query([watchlist_id])?
+        };
+        while let Some(row) = rows.next()? {
+            for i in 0..cols {
+                text.push_str(&format!("{:?}|", row.get_ref(i)?));
+            }
+            text.push('\n');
+        }
+        text.push_str("--\n");
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(format!("{h:016x}"))
 }
 
 /// 段階の切替の進み具合（#23）。切り替えるたびに初めに戻す（`started` を除く）。
@@ -756,6 +814,8 @@ impl<'a> Runner<'a> {
             resumed_from: None,
             resume_force: false,
             pending_gap: None,
+            conditions_digest: Some(conditions_digest(conn, &cfg.exchange, watchlist_id)?),
+            resume_note: None,
         })
     }
 
@@ -781,6 +841,23 @@ impl<'a> Runner<'a> {
                         self.run_id
                     )));
                 }
+                if let Some((prev_status, prev_failure, warnings)) = self.resume_note.take() {
+                    for w in &warnings {
+                        tracing::warn!(run_id = self.run_id, "{w}");
+                    }
+                    recorder::insert_resume(
+                        self.conn,
+                        self.run_id,
+                        &recorder::ResumeRecord {
+                            checkpoint_ts: self.resumed_from.unwrap_or(Timestamp(0)),
+                            prev_status: &prev_status,
+                            prev_failure_reason: prev_failure.as_deref(),
+                            code_version: self.cfg.code_version.as_deref(),
+                            conditions_digest: self.conditions_digest.as_deref(),
+                            warnings: &warnings,
+                        },
+                    )?;
+                }
             }
         }
 
@@ -805,7 +882,14 @@ impl<'a> Runner<'a> {
                 let iv = self.cfg.interval.duration_ms();
                 missed = usize::try_from(((t.ms() - from.ms()) / iv - 1).max(0)).unwrap_or(0);
                 // 中断した区間は、その判断時刻の処理と同じトランザクションで記録する
-                self.pending_gap = (missed > 0).then_some((from, missed));
+                if missed > 0 {
+                    let mut notes = self.skip_gap_periods(from, t);
+                    notes.extend(self.gap_notes(from, t));
+                    for n in &notes {
+                        tracing::warn!(run_id = self.run_id, "{n}");
+                    }
+                    self.pending_gap = Some((from, missed, notes));
+                }
                 tracing::info!(
                     run_id = self.run_id,
                     "実行 {} を {} から再開します（中断していた間の判断時刻 {} 回は処理しません）",
@@ -959,6 +1043,7 @@ impl<'a> Runner<'a> {
                 self.catalog.market_events(),
             ),
             tax_json: self.cfg.tax.as_ref().map(|x| x.to_json().to_string()),
+            conditions_digest: self.conditions_digest.clone(),
             initial_jpy: self.cfg.initial_jpy,
             code_version: self.cfg.code_version.as_deref(),
             data_from: self.cfg.range.from,
@@ -1015,7 +1100,7 @@ impl<'a> Runner<'a> {
 
     /// tick の失敗を記録し、返すエラーを作る。
     fn fail(&self, t: Timestamp, e: Error) -> Error {
-        match recorder::finish_run(self.conn, self.run_id, "failed") {
+        match recorder::fail_run(self.conn, self.run_id, &e.to_string()) {
             Ok(()) => e,
             Err(update) => Error::Invalid(format!(
                 "実行 {} の tick {} が失敗しました（{e}）。さらに状態を failed に更新できませんでした（{update}）",
@@ -1584,8 +1669,8 @@ impl<'a> Runner<'a> {
         }
         // 8. デモでは、再開に使う状態の写しを同じトランザクションで保存する（#17）。
         //    再開して最初に処理した判断時刻なら、中断した区間も記録する
-        if let Some((from, missed)) = self.pending_gap.take() {
-            recorder::insert_gap(self.conn, self.run_id, from, t, missed)?;
+        if let Some((from, missed, notes)) = self.pending_gap.take() {
+            recorder::insert_gap(self.conn, self.run_id, from, t, missed, &notes)?;
         }
         if self.paper {
             let state = serde_json::to_string(&self.checkpoint(t))
@@ -1593,6 +1678,48 @@ impl<'a> Runner<'a> {
             recorder::upsert_checkpoint(self.conn, self.run_id, t, &state)?;
         }
         Ok(())
+    }
+
+    /// デモを再開したとき、中断中に始まった積立の期間の分をまとめて入金・購入しない（#17）。
+    /// 入金と購入は再開した判断時刻の期間の 1 回分だけにし、それより前のまだの期間は見送る
+    /// （比較基準にも入金しない）。見送った期間があれば、その説明を返す。
+    fn skip_gap_periods(&mut self, from: Timestamp, t: Timestamp) -> Vec<String> {
+        let (Some(plan), Some(through)) = (&self.deposit, self.deposited_through) else {
+            return Vec::new();
+        };
+        let cur = plan.period.index(t);
+        // 中断が同じ期間の中で終わっていれば、見送るものはない
+        if cur <= plan.period.index(from) {
+            return Vec::new();
+        }
+        let skipped = cur - 1 - through;
+        // 購入は、期限を過ぎて買えていない期間も含めて、再開した期間より前を見送る
+        self.strategy.skip_periods_before(cur);
+        if skipped <= 0 {
+            return Vec::new();
+        }
+        self.deposited_through = Some(cur - 1);
+        vec![format!(
+            "中断中に始まった積立の期間 {} 回のうち、入金と購入は再開した期間の 1 回分だけ行い、残り {skipped} 回分は見送りました（まとめて入金・購入しない）",
+            skipped + 1
+        )]
+    }
+
+    /// 中断した区間（`from` の後から `t` まで）に期限を迎えたものの説明（#17）。
+    fn gap_notes(&self, from: Timestamp, t: Timestamp) -> Vec<String> {
+        let mut notes = Vec::new();
+        if let Some(rule) = self.strategy.next_switch()
+            && rule.from > from
+            && rule.from <= t
+        {
+            notes.push(format!(
+                "中断中に段階 {}（{}）への切替の予定日 {} が来ました。再開した判断時刻で延期の条件を見て切り替えます",
+                rule.to_index + 1,
+                self.phase_name(rule.to_index),
+                rule.from.to_jst_string()
+            ));
+        }
+        notes
     }
 
     fn checkpoint(&self, t: Timestamp) -> Checkpoint {
@@ -1841,6 +1968,31 @@ impl<'a> Runner<'a> {
         self.deposited_through = cp.deposited_through;
         self.deposited_jpy = cp.deposited_jpy;
         self.phase = cp.phase;
+        // 元の実行との違い（プログラムの版・条件）は拒否せず、警告として再開の履歴に残す
+        let (stored_code, stored_conditions, failure): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = self.conn.query_row(
+            "SELECT code_version, conditions_digest, failure_reason FROM runs WHERE run_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let mut warnings = Vec::new();
+        if stored_code != self.cfg.code_version {
+            warnings.push(format!(
+                "プログラムの版が元の実行と違います（元: {}、今回: {}）。判断の規則が変わっている可能性があります",
+                stored_code.as_deref().unwrap_or("不明"),
+                self.cfg.code_version.as_deref().unwrap_or("不明")
+            ));
+        }
+        if stored_conditions != self.conditions_digest {
+            warnings.push(
+                "元の実行の開始時から、条件（手数料・送金手数料・利回りサービス・銘柄と上場廃止の記録・銘柄リスト）が変わっています。再開後は今の条件で判断します"
+                    .to_string(),
+            );
+        }
+        self.resume_note = Some((status.clone(), failure, warnings));
         self.run_id = id;
         self.resumed_from = Some(cp.ts);
         self.resume_force = opts.force_running;
@@ -3287,6 +3439,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
                 anomaly_rule_json: None,
                 market_events_digest: None,
                 tax_json: None,
+                conditions_digest: None,
                 initial_jpy: dec("20000"),
                 code_version: None,
                 data_from: cfg.range.from,
@@ -3450,6 +3603,7 @@ members = [
                 anomaly_rule_json: None,
                 market_events_digest: None,
                 tax_json: None,
+                conditions_digest: None,
                 initial_jpy: dec("10000"),
                 code_version: None,
                 data_from: cfg.range.from,

@@ -198,6 +198,11 @@ impl Strategy for Phased {
         self.phases[0].strategy.set_deposit_origin(origin);
     }
 
+    fn skip_periods_before(&mut self, period: i64) {
+        // 入金の予定（積立）は最初の段階だけが持つ
+        self.phases[0].strategy.skip_periods_before(period);
+    }
+
     fn on_buy_result(&mut self, asset: &str, spent_jpy: Decimal) {
         self.cur().on_buy_result(asset, spent_jpy);
     }

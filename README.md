@@ -58,6 +58,10 @@ target/release/crypto-analyzer paper --config examples/run.hold_btc.example.toml
 target/release/crypto-analyzer --log-file logs/paper.log paper --config examples/run.hold_btc.example.toml
 target/release/crypto-analyzer --log-file logs/paper.log paper --config examples/run.hold_btc.example.toml --resume <実行ID>
 #    停電などで running のまま残った実行は、別のプロセスで動いていないことを確かめてから --force-running を付ける
+#    中断中に積立の期間がいくつ始まっていても、再開時の入金・購入は 1 回分だけ（残りは見送り）。
+#    プログラムの版や条件ファイル（手数料・銘柄リストなど）が元の実行と違えば、警告して再開の履歴に残す
+#    ログファイルは追記するだけなので、長く動かす場合は logrotate などで整理する（例: /etc/logrotate.d/crypto-analyzer）
+#      /path/to/logs/paper.log { weekly  rotate 8  compress  missingok  copytruncate }
 target/release/crypto-analyzer book-stats --exchange bitbank --pair btc_jpy --notional 50000
 
 # 9. 市場イベントを登録して、成績を切り分ける・売買ルールの有無を比べる
