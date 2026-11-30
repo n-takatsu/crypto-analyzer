@@ -235,6 +235,28 @@ impl AnomalyRule {
     }
 }
 
+/// 税額の見込みに使う税率（#22）。税率は利用者が決め、コードに決め打ちで書かない。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaxConfig {
+    /// 売却益にかかる税率（比率。例: 0.2）。
+    pub rate: Decimal,
+}
+
+impl TaxConfig {
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.rate < Decimal::ZERO || self.rate >= Decimal::ONE {
+            return Err(crate::Error::Invalid(
+                "tax.rate は 0 以上 1 未満の比率で指定してください".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "rate": crate::domain::fmt_dec(self.rate) })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunConfig {
     pub exchange: String,
@@ -261,4 +283,6 @@ pub struct RunConfig {
     pub event_rule: Option<EventRule>,
     /// 異常な値動きの検出ルール。`None` なら使わない。
     pub anomaly_rule: Option<AnomalyRule>,
+    /// 税額の見込みに使う税率。`None` なら見込みを出さない。
+    pub tax: Option<TaxConfig>,
 }

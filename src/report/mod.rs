@@ -81,9 +81,15 @@ pub struct RunMetrics {
     pub split_role: Option<String>,
     pub initial_jpy: Decimal,
     pub final_total_jpy: Option<Decimal>,
+    /// 損益率。入金のある実行（積立、#22）では入金を考えた時間加重の損益率。
     pub total_return: Option<Decimal>,
-    /// 元手を起点にした最大ドローダウン（比率）。
+    /// 元手を起点にした最大ドローダウン（比率。入金のある実行では時間加重の指数で求める）。
     pub max_drawdown: Decimal,
+    /// 最終時点の元手と入金の累計（#22）。評価額の記録がなければ None。
+    pub final_deposited_jpy: Option<Decimal>,
+    /// 入金の回数と合計（元手を除く、#22）。
+    pub deposits: u64,
+    pub deposits_jpy: Decimal,
     pub avg_max_weight: Option<Decimal>,
     pub fills: u64,
     pub fee_jpy: Decimal,
@@ -124,6 +130,102 @@ impl RunMetrics {
     /// 最終評価額 − 比較基準の最終評価額。
     pub fn diff_vs(&self, name: &str) -> Option<Decimal> {
         Some(self.final_total_jpy? - self.benchmark(name)?)
+    }
+}
+
+/// 入金を考えた損益率（時間加重）を順に積み上げる（#22）。
+///
+/// 各区間の損益率は「評価額 ÷（前の評価額 ＋ その区間の入金）− 1」とし、入金を利益と取り違えない。
+/// 入金直前の評価額（`pre_deposit`）が分かれば、区間を入金の前後で分け、入金前の値動きを
+/// 「入金直前の評価額 ÷ 前の評価額」、入金後を「評価額 ÷（入金直前の評価額 ＋ 入金）」として掛け合わせる。
+/// 入金のない実行では、評価額 ÷ 元手 − 1 と同じになる。最大ドローダウンもこの指数で求める
+/// （入金で評価額が増えても、下落が隠れない）。`deposited` は元手と入金の累計（減ることはない前提で、
+/// 前の値より小さければ入金なしとして扱う）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TwrIndex {
+    prev_value: Decimal,
+    prev_deposited: Decimal,
+    index: Decimal,
+    peak: Decimal,
+    /// 指数の最大ドローダウン（比率）。
+    pub max_drawdown: Decimal,
+    /// 損益率を計算できた区間の数。
+    pub steps: usize,
+}
+
+impl TwrIndex {
+    /// `start_value`・`start_deposited` は起点の評価額と入金の累計（通常はどちらも元手）。
+    pub fn new(start_value: Decimal, start_deposited: Decimal) -> Self {
+        TwrIndex {
+            prev_value: start_value,
+            prev_deposited: start_deposited,
+            index: Decimal::ONE,
+            peak: Decimal::ONE,
+            max_drawdown: Decimal::ZERO,
+            steps: 0,
+        }
+    }
+
+    /// 次の評価額を加え、その区間の損益率と損益（円。入金を除く）を返す。起点が 0 なら `None`。
+    /// `pre_deposit` はこの時点で入金した場合の、入金直前の評価額（分からなければ `None`）。
+    pub fn push(
+        &mut self,
+        value: Decimal,
+        deposited: Decimal,
+        pre_deposit: Option<Decimal>,
+    ) -> Option<(Decimal, Decimal)> {
+        let flow = (deposited - self.prev_deposited).max(Decimal::ZERO);
+        let prev = self.prev_value;
+        let pnl = value - prev - flow;
+        self.prev_value = value;
+        self.prev_deposited = self.prev_deposited.max(deposited);
+        let factor = match pre_deposit {
+            // 入金の前後で区間を分ける（前の評価額が 0 なら、入金前の値動きはない）
+            Some(pre) if flow > Decimal::ZERO => {
+                let before = if prev > Decimal::ZERO {
+                    pre / prev
+                } else {
+                    Decimal::ONE
+                };
+                let base = pre + flow;
+                if base <= Decimal::ZERO {
+                    return None;
+                }
+                // 入金直前の点でも高値と下落を更新する（入金前の高値からの下落を取りこぼさない）
+                self.mark(self.index * before);
+                before * (value / base)
+            }
+            _ => {
+                let base = prev + flow;
+                if base <= Decimal::ZERO {
+                    return None;
+                }
+                value / base
+            }
+        };
+        let r = factor - Decimal::ONE;
+        self.index *= Decimal::ONE + r;
+        self.mark(self.index);
+        self.steps += 1;
+        Some((r, pnl))
+    }
+
+    /// 指数の点で高値と最大ドローダウンを更新する。
+    fn mark(&mut self, index: Decimal) {
+        self.peak = self.peak.max(index);
+        if self.peak > Decimal::ZERO {
+            self.max_drawdown = self.max_drawdown.max((self.peak - index) / self.peak);
+        }
+    }
+
+    /// ここまでの指数（起点を 1 とする）。
+    pub fn index(&self) -> Decimal {
+        self.index
+    }
+
+    /// ここまでの損益率（時間加重）。区間がなければ `None`。
+    pub fn total_return(&self) -> Option<Decimal> {
+        (self.steps > 0).then(|| self.index - Decimal::ONE)
     }
 }
 
@@ -183,7 +285,7 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
 
     // 評価額の推移。ドローダウンの起点は元手（初回の売買コストによる下落も含める）
     let mut stmt = conn.prepare(
-        "SELECT total_jpy, max_weight, hot_jpy, unprotected_jpy FROM equity_snapshots
+        "SELECT total_jpy, max_weight, hot_jpy, unprotected_jpy, deposited_jpy, pre_deposit_jpy FROM equity_snapshots
          WHERE run_id = ?1 ORDER BY ts",
     )?;
     let rows = stmt.query_map([run_id], |r| {
@@ -192,24 +294,39 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
         ))
     })?;
-    let (mut last, mut peak, mut max_dd) = (None::<Decimal>, initial_jpy, Decimal::ZERO);
+    let mut twr = TwrIndex::new(initial_jpy, initial_jpy);
+    let mut last = None::<Decimal>;
+    let mut last_deposited = None::<Decimal>;
     let (mut weight_sum, mut n) = (Decimal::ZERO, 0u32);
     let (mut last_hot, mut last_unprotected) = (None::<Decimal>, None::<Decimal>);
     for row in rows {
-        let (total, w, hot, unprotected) = row?;
+        let (total, w, hot, unprotected, deposited, pre) = row?;
         last_hot = Some(parse_dec(&hot)?);
         last_unprotected = Some(parse_dec(&unprotected)?);
         let total = parse_dec(&total)?;
-        peak = peak.max(total);
-        if peak > Decimal::ZERO {
-            max_dd = max_dd.max((peak - total) / peak);
-        }
+        // 入金の累計が元手より小さい行（列の既定値のままの行）は、元手だけとして扱う
+        let deposited = parse_dec(&deposited)?.max(initial_jpy);
+        twr.push(total, deposited, pre.as_deref().map(parse_dec).transpose()?);
         weight_sum += parse_dec(&w)?;
         n += 1;
         last = Some(total);
+        last_deposited = Some(deposited);
     }
+    let (deposits, deposits_jpy): (i64, Option<String>) = conn.query_row(
+        "SELECT COUNT(*), (SELECT deposited_after FROM deposits WHERE run_id = ?1 ORDER BY ts DESC, deposit_id DESC LIMIT 1)
+         FROM deposits WHERE run_id = ?1",
+        [run_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let deposits_jpy = deposits_jpy
+        .as_deref()
+        .map(parse_dec)
+        .transpose()?
+        .map_or(Decimal::ZERO, |d| d - initial_jpy);
 
     let mut stmt = conn.prepare("SELECT fee_jpy, slippage_jpy FROM fills WHERE run_id = ?1")?;
     let rows = stmt.query_map([run_id], |r| {
@@ -274,10 +391,11 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
         split_role,
         initial_jpy,
         final_total_jpy: last,
-        total_return: last
-            .filter(|_| initial_jpy > Decimal::ZERO)
-            .map(|f| f / initial_jpy - Decimal::ONE),
-        max_drawdown: max_dd,
+        total_return: twr.total_return(),
+        max_drawdown: twr.max_drawdown,
+        final_deposited_jpy: last_deposited,
+        deposits: deposits as u64,
+        deposits_jpy,
         avg_max_weight: (n > 0).then(|| weight_sum / Decimal::from(n)),
         fills,
         fee_jpy,
@@ -653,6 +771,22 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
         m.fee_mode, m.fee_exchange
     ));
     match (m.final_total_jpy, m.total_return) {
+        // 積立（#22）: 入金を利益と取り違えないよう、入金の累計・評価額・損益を分けて示す
+        (Some(fin), r) if m.deposits > 0 => {
+            let deposited = m
+                .final_deposited_jpy
+                .unwrap_or(m.initial_jpy + m.deposits_jpy);
+            s.push_str(&format!(
+                "元手 {} ＋ 入金 {}（{} 回）＝ 入金の累計 {} → 最終評価額 {}（損益 {}、時間加重の損益率 {}）\n",
+                yen(m.initial_jpy),
+                yen(m.deposits_jpy),
+                m.deposits,
+                yen(deposited),
+                yen(fin),
+                signed_yen(fin - deposited),
+                r.map(pct).unwrap_or_else(|| "-".into())
+            ));
+        }
         (Some(fin), Some(r)) => s.push_str(&format!(
             "元手 {} → 最終評価額 {}（{}）\n",
             yen(m.initial_jpy),
@@ -709,6 +843,22 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
             m.skipped_anomaly
         ));
     }
+    if let Some(t) = tax::estimate(conn, run_id)? {
+        s.push_str(&format!(
+            "税額の見込み（設定の税率 {}、移動平均法）: 売却済みの実現損益 {}、保有の含み益 {}（評価額 {} − 取得価額 {}）\n",
+            pct(t.rate),
+            signed_yen(t.realized_pnl_jpy),
+            signed_yen(t.unrealized_pnl_jpy()),
+            yen(t.holdings_value_jpy),
+            yen(t.holdings_cost_jpy)
+        ));
+        s.push_str(&format!(
+            "  実現損益にかかる税額の見込み {}、いま全部売った場合に含み益にかかる税額の見込み {}\n",
+            yen(t.tax_on_realized_jpy()),
+            yen(t.tax_on_unrealized_jpy())
+        ));
+        s.push_str("  ※ 設定の税率を当てた概算です（他の所得との通算・控除・年ごとの区切り・売却時の手数料は考えていません）。税務上の判断は利用者が行ってください。\n");
+    }
     s.push_str("比較基準との差（最終評価額 − 比較基準）:\n");
     for (b, v) in &m.benchmarks {
         match (v, m.final_total_jpy) {
@@ -718,6 +868,18 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
                 signed_yen(fin - v)
             )),
             _ => s.push_str(&format!("  {b}: 記録なし\n")),
+        }
+        // 一括購入は最初に予定の入金の合計を持つ。本体の入金の累計と違えば（デモを途中で止めたなど）知らせる
+        if let Some(funded) = lump_funded(conn, run_id, b)?
+            && let Some(deposited) = m.final_deposited_jpy
+            && funded != deposited
+        {
+            s.push_str(&format!(
+                "    ※ {b} は元手と予定の入金の合計 {} を最初に持ちます。本体の入金の累計 {} と {} 違うため、差は同じ入金額での比較ではありません\n",
+                yen(funded),
+                yen(deposited),
+                signed_yen(funded - deposited)
+            ));
         }
     }
     if let Some(split) = events::event_split(conn, run_id)? {
@@ -737,8 +899,35 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
             ));
         }
     }
+    if m.deposits > 0 {
+        s.push_str("※ 入金のある実行では、比較基準にも同じ時期に同じ額を入金しています（dca:first_day は期間の最初の判断時刻に同じ配分で買う単純な積立、cash は JPY のまま、hold: は入金のたびにその銘柄を買う）。lump: は元手と期間中の入金の合計を最初の判断時刻にまとめて買った場合で、入金の時期が違います。\n");
+        s.push_str("※ 時間加重の損益率は、入金の額によらず期間ごとの値動きを積み上げた値です。入金の多い時期の成績が損益（円）に大きく効くため、損益と損益率の符号が違うことがあります。\n");
+    }
     s.push_str("※ 本ツールは投資助言を行いません。結果は検証用の参考値です。\n");
     Ok(s)
+}
+
+/// 一括購入の比較基準が最初に持った金額（`benchmarks.definition_json` の `funded_jpy`、#22）。
+fn lump_funded(conn: &Connection, run_id: i64, name: &str) -> Result<Option<Decimal>> {
+    if !name.starts_with("lump:") {
+        return Ok(None);
+    }
+    let def: Option<String> = conn
+        .query_row(
+            "SELECT definition_json FROM benchmarks WHERE run_id = ?1 AND benchmark = ?2",
+            rusqlite::params![run_id, name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(def) = def else {
+        return Ok(None);
+    };
+    let v: serde_json::Value = serde_json::from_str(&def)
+        .map_err(|e| Error::Invalid(format!("benchmarks.definition_json を読めません: {e}")))?;
+    v.get("funded_jpy")
+        .and_then(|x| x.as_str())
+        .map(parse_dec)
+        .transpose()
 }
 
 /// パラメータ総当たりの 1 行（探索用・確認用の成績）。
@@ -898,6 +1087,17 @@ pub fn grid_csv<W: Write>(conn: &Connection, parent_run_id: i64, out: W) -> Resu
 mod tests {
     use super::*;
     use crate::storage::Db;
+
+    #[test]
+    fn drawdown_counts_the_peak_just_before_a_deposit() {
+        use crate::domain::dec;
+        // 100 → 入金直前に 200 → 100 を入金して 285。入金直前の指数 2.0 から 1.9 への 5% の下落
+        let mut t = TwrIndex::new(dec("100"), dec("100"));
+        t.push(dec("285"), dec("200"), Some(dec("200")));
+        assert_eq!(t.index(), dec("1.9"));
+        assert_eq!(t.max_drawdown, dec("0.05"));
+        assert_eq!(t.total_return(), Some(dec("0.9")));
+    }
 
     #[test]
     fn drawdown_starts_from_initial_capital_and_reads_in_a_savepoint() {

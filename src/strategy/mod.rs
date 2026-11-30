@@ -2,6 +2,7 @@
 //!
 //! 戦略は「何を持ちたいか」とその根拠だけを返す。数量・注文・手数料の計算は執行側が行う。
 
+pub mod accumulate;
 pub mod hold;
 pub mod mean_reversion;
 pub mod momentum;
@@ -82,6 +83,9 @@ pub enum Target {
     /// その銘柄を全額で保有。`use_yield` が false なら利回りサービスに入れない。
     /// true でも、実際に使うかは実行設定 `[yield]` で決まる（指定がなければ使わない）。
     Hold { asset: Asset, use_yield: bool },
+    /// 積立（#22）。各銘柄を指定した金額（円）だけ買い増し、売らない。空なら何も買わない。
+    /// 銘柄の保有は売らずに残す（廃止に伴う強制換金は engine が行う）。
+    Accumulate { buys: Vec<(Asset, Decimal)> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +104,16 @@ pub trait Strategy {
     fn warmup_bars(&self) -> usize {
         1
     }
+    /// 期間ごとの入金の予定（積立だけが持つ）。`Some` なら engine が期間ごとに入金を記録する。
+    fn deposit_plan(&self) -> Option<accumulate::DepositPlan> {
+        None
+    }
+    /// 入金を数え始める時刻を知らせる（engine が実行の最初の判断時刻の前に呼ぶ。積立だけが使う）。
+    /// バックテストは実行の期間の開始時刻、デモは最初の判断時刻。購入の進み具合もここで初めからにする。
+    fn set_deposit_origin(&mut self, _origin: Timestamp) {}
+    /// `Target::Accumulate` で指定した銘柄の買いで使った金額（手数料込み。約定しなければ 0）を知らせる
+    /// （積立だけが使う）。
+    fn on_buy_result(&mut self, _asset: &str, _spent_jpy: Decimal) {}
     fn decide(&mut self, market: &MarketView, holding: &HoldingView, costs: &CostView) -> Decision;
 }
 

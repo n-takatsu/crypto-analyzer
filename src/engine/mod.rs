@@ -36,13 +36,14 @@ use crate::storage::{
     Db,
     candles::{load_candles, load_candles_before, store_refreshed_candles},
 };
+use crate::strategy::accumulate::DepositPlan;
 use crate::strategy::{CostView, HoldingView, MarketView, Strategy, Target};
 use crate::{Error, Result};
 
 pub use clock::{Clock, HistoricalClock, RealtimeClock};
 pub use config::{
     AnomalyRule, EventRule, EventRuleMode, ExecModel, FeeMode, OnExit, RunConfig, SweepConfig,
-    YieldConfig,
+    TaxConfig, YieldConfig,
 };
 
 const BTC: &str = "BTC";
@@ -107,13 +108,50 @@ impl Series {
     }
 }
 
+/// 比較基準の種類。
+#[derive(Debug, Clone, PartialEq)]
+enum BenchKind {
+    /// `hold:<銘柄>`: 元手（と入金）でその銘柄を買って持ち続ける。
+    Hold(Asset),
+    /// `equal_weight:<銘柄リスト>`: 元手（と入金）を銘柄リストの銘柄に均等に配分する。
+    EqualWeight(String),
+    /// `cash`: JPY のまま持つ。
+    Cash,
+    /// `dca:first_day`（#22）: 入金のたびに、積立と同じ銘柄・配分ですぐ買う（期間の最初の判断時刻に買う単純な積立）。
+    Dca(Vec<(Asset, Decimal)>),
+    /// `lump:<銘柄>`（#22）: 元手と期間中の入金の合計を、最初の判断時刻にまとめてその銘柄で買う。
+    Lump(Asset),
+}
+
 struct BenchState {
     name: String,
-    /// 買う予定の銘柄（未購入のもの）。`equal_weight` は最初の tick で決める。
-    pending: Vec<Asset>,
-    budget_each: Decimal,
-    resolve_watchlist: Option<String>,
+    kind: BenchKind,
+    /// 買う予定の銘柄と金額（未購入のもの）。
+    pending: Vec<(Asset, Decimal)>,
+    /// 銘柄リストの銘柄に均等に配分する予定の金額。銘柄はその判断時刻の銘柄リストで決める。
+    resolve: Option<(String, Decimal)>,
     portfolio: Portfolio,
+}
+
+impl BenchState {
+    /// 入金を受け取り、種類に応じて買う予定に加える（一括購入は最初に入金の合計を持つので受け取らない）。
+    fn deposit(&mut self, amount: Decimal) {
+        match &self.kind {
+            BenchKind::Lump(_) => return,
+            BenchKind::Hold(a) => self.pending.push((a.clone(), amount)),
+            BenchKind::EqualWeight(w) => {
+                let prev = self.resolve.take().map(|(_, v)| v).unwrap_or_default();
+                self.resolve = Some((w.clone(), prev + amount));
+            }
+            BenchKind::Dca(targets) => {
+                for (a, w) in targets {
+                    self.pending.push((a.clone(), amount * *w));
+                }
+            }
+            BenchKind::Cash => {}
+        }
+        self.portfolio.jpy += amount;
+    }
 }
 
 /// バックテストを 1 回実行し、結果を DB に記録する。
@@ -315,6 +353,9 @@ fn sleep_unless_stopped(wait: Duration, stop: &AtomicBool) -> bool {
 }
 
 fn validate(cfg: &RunConfig) -> Result<()> {
+    if let Some(t) = &cfg.tax {
+        t.validate()?;
+    }
     if !cfg.unsupported.is_empty() {
         return Err(Error::Unsupported(format!(
             "次の設定はまだ実装されていません: {}",
@@ -329,8 +370,52 @@ fn validate(cfg: &RunConfig) -> Result<()> {
             s.destination
         )));
     }
-    if cfg.initial_jpy <= Decimal::ZERO {
-        return Err(Error::Invalid("元手は 0 より大きくしてください".into()));
+    // 元手 0 は積立（入金で始める）だけで認める（戦略を見て Runner::prepare で確かめる）
+    if cfg.initial_jpy < Decimal::ZERO {
+        return Err(Error::Invalid("元手は 0 以上にしてください".into()));
+    }
+    Ok(())
+}
+
+/// 戦略の入金の予定と実行設定の組み合わせを確かめる。
+fn validate_with_deposits(cfg: &RunConfig, plan: Option<&DepositPlan>) -> Result<()> {
+    match plan {
+        None => {
+            if cfg.initial_jpy <= Decimal::ZERO {
+                return Err(Error::Invalid("元手は 0 より大きくしてください".into()));
+            }
+            if let Some(b) = cfg
+                .benchmarks
+                .iter()
+                .find(|b| b.starts_with("dca:") || b.starts_with("lump:"))
+            {
+                return Err(Error::Invalid(format!(
+                    "比較基準 {b} は積立（入金のある実行）でだけ使えます"
+                )));
+            }
+        }
+        Some(_) => {
+            // 利確分の移送は元手を基準にし、利回りサービスは保有の乗り換えを前提にするため、積立とは組み合わせない
+            if cfg.sweep.is_some() {
+                return Err(Error::Invalid(
+                    "積立では利確分の移送（[sweep]）は使えません".into(),
+                ));
+            }
+            if cfg.yield_cfg.is_some() {
+                return Err(Error::Invalid(
+                    "積立では利回りサービス（[yield]）は使えません".into(),
+                ));
+            }
+            if let Some(b) = cfg
+                .benchmarks
+                .iter()
+                .find(|b| b.starts_with("dca:") && b.as_str() != "dca:first_day")
+            {
+                return Err(Error::Invalid(format!(
+                    "未対応の比較基準です: {b}（dca:first_day だけに対応しています）"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -349,6 +434,17 @@ struct Runner<'a> {
     portfolio: Portfolio,
     benches: Vec<BenchState>,
     run_id: i64,
+    /// 積立の入金の予定（#22）。入金のない実行では `None`。
+    deposit: Option<DepositPlan>,
+    /// 入金を記録した最後の期間の番号。最初の判断時刻で入金の起点を決めるまでは `None`。
+    deposited_through: Option<i64>,
+    /// この判断時刻に入金した場合の、入金直前の評価額（時間加重の損益率の区間の終わり、#22）。
+    pre_deposit_jpy: Option<Decimal>,
+    /// 元手と入金の累計。
+    deposited_jpy: Decimal,
+    /// 入金の起点を外から決める場合の時刻（複数候補のデモで全候補にそろえる）。`None` なら
+    /// バックテストは実行の期間の開始時刻、デモはその実行の最初の判断時刻。
+    deposit_origin: Option<Timestamp>,
 }
 
 impl<'a> Runner<'a> {
@@ -363,6 +459,8 @@ impl<'a> Runner<'a> {
             .watchlist_id(&cfg.watchlist)
             .ok_or_else(|| Error::NotFound(format!("銘柄リスト {}", cfg.watchlist)))?;
 
+        let deposit = strategy.deposit_plan();
+        validate_with_deposits(cfg, deposit.as_ref())?;
         let mut benchmarks: Vec<String> = vec![format!("hold:{BTC}")];
         for b in &cfg.benchmarks {
             if !benchmarks.contains(b) {
@@ -385,6 +483,12 @@ impl<'a> Runner<'a> {
                     cfg.range.from,
                     cfg.range.to.plus_ms(1),
                 )?);
+            } else if let Some(a) = b.strip_prefix("lump:") {
+                assets.insert(a.to_uppercase());
+            } else if b == "dca:first_day" {
+                if let Some(p) = &deposit {
+                    assets.extend(p.targets.iter().map(|(a, _)| a.clone()));
+                }
             } else if b != "cash" {
                 return Err(Error::Invalid(format!("未対応の比較基準です: {b}")));
             }
@@ -464,23 +568,55 @@ impl<'a> Runner<'a> {
             ));
         }
 
+        // 一括購入の比較基準は、元手に加えて期間中の入金の合計を最初の判断時刻に持つ
+        // （入金の起点が決まる最初の判断時刻に加える。`credit_deposits`）
+        let planned_total = cfg.initial_jpy;
         let benches = benchmarks
             .iter()
             .map(|name| {
-                let (pending, resolve) = if let Some(a) = name.strip_prefix("hold:") {
-                    (vec![a.to_uppercase()], None)
+                let initial = cfg.initial_jpy;
+                let (kind, pending, resolve, jpy) = if let Some(a) = name.strip_prefix("hold:") {
+                    let a = a.to_uppercase();
+                    (
+                        BenchKind::Hold(a.clone()),
+                        vec![(a, initial)],
+                        None,
+                        initial,
+                    )
                 } else if let Some(w) = name.strip_prefix("equal_weight:") {
-                    (Vec::new(), Some(w.to_string()))
+                    (
+                        BenchKind::EqualWeight(w.to_string()),
+                        Vec::new(),
+                        Some((w.to_string(), initial)),
+                        initial,
+                    )
+                } else if let Some(a) = name.strip_prefix("lump:") {
+                    let a = a.to_uppercase();
+                    (
+                        BenchKind::Lump(a.clone()),
+                        vec![(a, planned_total)],
+                        None,
+                        planned_total,
+                    )
+                } else if name == "dca:first_day" {
+                    let targets = deposit
+                        .as_ref()
+                        .map(|p| p.targets.clone())
+                        .unwrap_or_default();
+                    let pending = targets
+                        .iter()
+                        .map(|(a, w)| (a.clone(), initial * *w))
+                        .collect();
+                    (BenchKind::Dca(targets), pending, None, initial)
                 } else {
-                    (Vec::new(), None)
+                    (BenchKind::Cash, Vec::new(), None, initial)
                 };
-                let n = pending.len().max(1);
                 BenchState {
                     name: name.clone(),
-                    budget_each: cfg.initial_jpy / Decimal::from(n),
+                    kind,
                     pending,
-                    resolve_watchlist: resolve,
-                    portfolio: Portfolio::new(cfg.initial_jpy),
+                    resolve,
+                    portfolio: Portfolio::new(jpy),
                 }
             })
             .collect();
@@ -498,6 +634,11 @@ impl<'a> Runner<'a> {
             portfolio: Portfolio::new(cfg.initial_jpy),
             benches,
             run_id: 0,
+            deposit,
+            deposited_through: None,
+            pre_deposit_jpy: None,
+            deposited_jpy: cfg.initial_jpy,
+            deposit_origin: None,
         })
     }
 
@@ -665,6 +806,7 @@ impl<'a> Runner<'a> {
                 market_events_digest: crate::catalog::market_events_digest(
                     self.catalog.market_events(),
                 ),
+                tax_json: self.cfg.tax.as_ref().map(|x| x.to_json().to_string()),
                 initial_jpy: self.cfg.initial_jpy,
                 code_version: self.cfg.code_version.as_deref(),
                 data_from: self.cfg.range.from,
@@ -740,8 +882,8 @@ impl<'a> Runner<'a> {
         need.extend(self.portfolio.lots.iter().map(|l| l.asset.clone()));
         for b in &self.benches {
             need.extend(b.portfolio.positions.keys().cloned());
-            need.extend(b.pending.iter().cloned());
-            if let Some(w) = &b.resolve_watchlist
+            need.extend(b.pending.iter().map(|(a, _)| a.clone()));
+            if let Some((w, _)) = &b.resolve
                 && let Ok(a) = self.catalog.watchlist_at(w, t)
             {
                 need.extend(a);
@@ -1112,6 +1254,8 @@ impl<'a> Runner<'a> {
     }
 
     fn tick(&mut self, t: Timestamp) -> Result<()> {
+        // 積立の入金（#22）。期間に入った最初の判断時刻に、その期間（と判断時刻がなかった期間）の分を入金する
+        self.credit_deposits(t)?;
         let prices = self.prices(t);
 
         // 0. 利回りサービス: 報酬・貸借料の付与、満期返還、解除完了。
@@ -1261,6 +1405,8 @@ impl<'a> Runner<'a> {
                 cold_btc: self.portfolio.cold_qty(BTC),
                 total_jpy: hot + cold,
                 max_weight: self.portfolio.max_weight(&prices),
+                deposited_jpy: self.deposited_jpy,
+                pre_deposit_jpy: self.pre_deposit_jpy.take(),
             },
         )?;
         for b in &self.benches {
@@ -1273,6 +1419,92 @@ impl<'a> Runner<'a> {
             )?;
         }
         Ok(())
+    }
+
+    /// 積立の入金（#22）。判断時刻 `t` の期間までの、まだ入金していない期間の分をまとめて入金する
+    /// （足の欠けで判断時刻がなかった期間の分も含め、予算を飛ばさない）。比較基準にも同じ額を入金する。
+    fn credit_deposits(&mut self, t: Timestamp) -> Result<()> {
+        if self.deposit.is_none() {
+            return Ok(());
+        }
+        let through = match self.deposited_through {
+            Some(x) => x,
+            None => self.start_deposits(t)?,
+        };
+        let Some(plan) = &self.deposit else {
+            return Ok(());
+        };
+        let cur = plan.period.index(t);
+        if cur <= through {
+            return Ok(());
+        }
+        let periods = cur - through;
+        let amount = plan.amount * Decimal::from(periods);
+        // 入金直前の評価額（この判断時刻の価格）を区間の終わりとして残す
+        let prices = self.prices(t);
+        self.pre_deposit_jpy =
+            Some(self.portfolio.hot_value(&prices) + self.portfolio.cold_value(&prices));
+        self.portfolio.jpy += amount;
+        self.deposited_jpy += amount;
+        self.deposited_through = Some(cur);
+        recorder::insert_deposit(
+            self.conn,
+            self.run_id,
+            t,
+            amount,
+            periods,
+            self.deposited_jpy,
+        )?;
+        for b in &mut self.benches {
+            b.deposit(amount);
+        }
+        Ok(())
+    }
+
+    /// 入金の起点を決める（最初の判断時刻で 1 回だけ）。バックテストは実行の期間の開始時刻、
+    /// デモは起動後の最初の判断時刻（`[run]` の `from` より前の期間の分は入金しない）。
+    /// 一括購入の比較基準には、起点から期間の終わり（バックテストは最後の判断時刻、デモは `to`）までの
+    /// 入金の合計をここで持たせる。戻り値は入金済みとみなす最後の期間の番号。
+    fn start_deposits(&mut self, t: Timestamp) -> Result<i64> {
+        let origin = match self.deposit_origin {
+            Some(o) => o,
+            None if self.paper => t,
+            None => self.cfg.range.from,
+        };
+        self.strategy.set_deposit_origin(origin);
+        let plan = self
+            .strategy
+            .deposit_plan()
+            .ok_or_else(|| Error::Invalid("積立の入金の予定がありません".into()))?;
+        let end = if self.paper {
+            self.cfg.range.to
+        } else {
+            self.ticks.last().copied().unwrap_or(self.cfg.range.to)
+        };
+        let planned = plan.amount * Decimal::from(plan.periods_until(end));
+        for b in &mut self.benches {
+            if let BenchKind::Lump(a) = &b.kind {
+                b.portfolio.jpy += planned;
+                let a = a.clone();
+                match b.pending.iter_mut().find(|(x, _)| *x == a) {
+                    Some((_, v)) => *v += planned,
+                    None => b.pending.push((a, planned)),
+                }
+                // 一括購入が最初に持った金額（元手と予定の入金の合計）を記録し、本体の入金の累計と比べられるようにする
+                recorder::update_benchmark_definition(
+                    self.conn,
+                    self.run_id,
+                    &b.name,
+                    &json!({ "spec": b.name, "funded_jpy": fmt_dec(self.cfg.initial_jpy + planned) }),
+                )?;
+            }
+        }
+        // 起点を決め直した戦略のパラメータ（N 日ごとの期間の起点など）で記録を更新する
+        recorder::update_run_params(self.conn, self.run_id, &self.strategy.params().to_string())?;
+        let through = plan.first_period - 1;
+        self.deposit = Some(plan);
+        self.deposited_through = Some(through);
+        Ok(through)
     }
 
     // ---- 利回りサービス（docs/architecture.md §9.3） ----
@@ -1806,6 +2038,47 @@ impl<'a> Runner<'a> {
             );
         }
 
+        // 積立（#22）: 指定した金額だけ買い増し、売らない。
+        if let Target::Accumulate { buys } = &decision.target {
+            // 購入対象にない銘柄は買わない（戦略の誤りから守る）
+            type Buys = Vec<(Asset, Decimal)>;
+            let (buys, dropped): (Buys, Buys) = buys
+                .iter()
+                .cloned()
+                .partition(|(a, v)| universe.contains(a) && *v > Decimal::ZERO);
+            for (a, _) in &dropped {
+                self.strategy.on_buy_result(a, Decimal::ZERO);
+            }
+            let action = if buys.is_empty() {
+                "hold"
+            } else {
+                "accumulate"
+            };
+            let target_asset = buys.first().map(|(a, _)| a.clone());
+            let did = self.decision(
+                t,
+                primary.as_deref(),
+                &universe,
+                &decision.scores,
+                action,
+                target_asset.as_deref(),
+                &decision.reason,
+            )?;
+            for (a, amount) in buys {
+                let budget = amount.min(self.portfolio.jpy);
+                let before = self.portfolio.jpy;
+                if budget > Decimal::ZERO {
+                    let model = self.cfg.exec_model.for_pair(self.pair(&a)?);
+                    self.execute(t, did, &a, Side::Buy, OrderSize::QuoteBudget(budget), model)?;
+                }
+                // 使った金額（手数料込み）を知らせる。約定しなければ戦略はその期間を未購入に戻し、
+                // 一部だけ約定すれば残りを次の購入に上乗せする
+                let spent = (before - self.portfolio.jpy).max(Decimal::ZERO);
+                self.strategy.on_buy_result(&a, spent);
+            }
+            return Ok(());
+        }
+
         // 購入対象にない銘柄は買わない（戦略の誤りから守る）。
         let target = match &decision.target {
             Target::Hold { asset, .. } if !universe.contains(asset) => Target::Cash,
@@ -1814,6 +2087,7 @@ impl<'a> Runner<'a> {
         let primary = primary.as_deref();
         let (action, target_asset) = match &target {
             Target::Cash => (if primary.is_none() { "hold" } else { "to_cash" }, None),
+            Target::Accumulate { .. } => ("hold", None), // 上で処理済み
             Target::Hold { asset, .. } => match primary {
                 None => ("enter", Some(asset.as_str())),
                 Some(p) if p == asset => ("hold", Some(asset.as_str())),
@@ -1827,7 +2101,7 @@ impl<'a> Runner<'a> {
         };
         let target_name = match &target {
             Target::Hold { asset, .. } => Some(asset.clone()),
-            Target::Cash => None,
+            Target::Cash | Target::Accumulate { .. } => None,
         };
 
         // 目標以外の銘柄を利回りサービス中で保有していれば、先に解除の手続きをする（§9.3）。
@@ -1916,7 +2190,7 @@ impl<'a> Runner<'a> {
         });
         let can_buy_more = match &target {
             Target::Hold { asset, .. } => self.can_buy_more(asset, prices),
-            Target::Cash => false,
+            Target::Cash | Target::Accumulate { .. } => false,
         };
         let did = self.decision(
             t,
@@ -2158,15 +2432,15 @@ impl<'a> Runner<'a> {
         let mut benches = std::mem::take(&mut self.benches);
         let result = (|| -> Result<()> {
             for b in benches.iter_mut() {
-                if let Some(w) = b.resolve_watchlist.take() {
+                if let Some((w, amount)) = b.resolve.take() {
                     let assets: Vec<Asset> = self
                         .catalog
                         .watchlist_at(&w, t)?
                         .into_iter()
                         .filter(|a| self.series.contains_key(a))
                         .collect();
-                    b.budget_each = self.cfg.initial_jpy / Decimal::from(assets.len().max(1));
-                    b.pending = assets;
+                    let each = amount / Decimal::from(assets.len().max(1));
+                    b.pending.extend(assets.into_iter().map(|a| (a, each)));
                 }
                 // 廃止の扱い
                 let held: Vec<Asset> = b.portfolio.positions.keys().cloned().collect();
@@ -2205,8 +2479,18 @@ impl<'a> Runner<'a> {
                     }
                 }
                 // 未購入の銘柄を買う（次の足がなければ次の tick に持ち越す）
-                let pending = std::mem::take(&mut b.pending);
-                for a in pending {
+                // 同じ銘柄の買う予定は合算する（最小注文数量に届かない予算も、後の入金と合わせて買えるように）
+                let mut pending: Vec<(Asset, Decimal)> = Vec::new();
+                for (a, v) in std::mem::take(&mut b.pending) {
+                    match pending.iter_mut().find(|(x, _)| *x == a) {
+                        Some((_, total)) => *total += v,
+                        None => pending.push((a, v)),
+                    }
+                }
+                for (a, budget) in pending {
+                    if budget <= Decimal::ZERO {
+                        continue;
+                    }
                     if !self.series.contains_key(&a) {
                         continue; // その取引所で扱っていない銘柄は対象外
                     }
@@ -2220,12 +2504,15 @@ impl<'a> Runner<'a> {
                     // 本体と同じ購入可否の判定（市場イベントのルールは当てない）。一時的に買えない
                     // （停止中・上場前・足が足りない）なら次の tick に持ち越す。
                     if !self.tradable_for_benchmark(&a, t) {
-                        b.pending.push(a);
+                        b.pending.push((a, budget));
                         continue;
                     }
                     let model = self.cfg.exec_model.for_pair(self.pair(&a)?);
                     let ctx = self.exec_ctx(&a, t, model)?;
-                    let budget = b.budget_each.min(b.portfolio.jpy);
+                    let budget = budget.min(b.portfolio.jpy);
+                    if budget <= Decimal::ZERO {
+                        continue;
+                    }
                     let order = OrderRequest {
                         asset: a.clone(),
                         pair: self.pair(&a)?.to_string(),
@@ -2234,10 +2521,17 @@ impl<'a> Runner<'a> {
                     };
                     match BacktestExecutor.submit(&order, &ctx)? {
                         ExecOutcome::Filled(f) => {
+                            let before = b.portfolio.jpy;
                             b.portfolio.apply_buy(&a, f.qty, f.price, f.fee_jpy)?;
+                            // 数量の刻みに切り捨てて使い切れなかった予算は、次の買いに持ち越す
+                            // （本体の積立と同じく予算を捨てない）
+                            let left = budget - (before - b.portfolio.jpy);
+                            if left > Decimal::ZERO {
+                                b.pending.push((a, left));
+                            }
                         }
-                        ExecOutcome::Rejected(_) if ctx.ref_price.is_none() => b.pending.push(a),
-                        ExecOutcome::Rejected(_) => {}
+                        // 約定しなかった予算は捨てずに次の判断時刻へ持ち越す（入金のたびに合算して買い直す）
+                        ExecOutcome::Rejected(_) => b.pending.push((a, budget)),
                     }
                 }
             }
@@ -2354,6 +2648,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
             parent_run_id: None,
             event_rule: None,
             anomaly_rule: None,
+            tax: None,
         };
         let mut strategy = HoldStrategy::new("NONE");
         let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
@@ -2374,6 +2669,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
                 event_rule_json: None,
                 anomaly_rule_json: None,
                 market_events_digest: None,
+                tax_json: None,
                 initial_jpy: dec("20000"),
                 code_version: None,
                 data_from: cfg.range.from,
@@ -2515,6 +2811,7 @@ members = [
             parent_run_id: None,
             event_rule: None,
             anomaly_rule: None,
+            tax: None,
         };
         let mut strategy = HoldStrategy::new("BTC");
         let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
@@ -2535,6 +2832,7 @@ members = [
                 event_rule_json: None,
                 anomaly_rule_json: None,
                 market_events_digest: None,
+                tax_json: None,
                 initial_jpy: dec("10000"),
                 code_version: None,
                 data_from: cfg.range.from,

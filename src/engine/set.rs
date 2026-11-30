@@ -107,6 +107,18 @@ fn validate_candidates(candidates: &[Candidate]) -> Result<()> {
                 c.label, first.label
             )));
         }
+        // 入金の流れ（積立の期間と予算）もそろえる。入金のある候補とない候補は混ぜない（#22）
+        let flow = |x: &Candidate| {
+            x.strategy
+                .deposit_plan()
+                .map(|p| (p.period, p.amount, p.first_period))
+        };
+        if flow(c) != flow(first) {
+            return Err(Error::Invalid(format!(
+                "候補 {} の入金の流れ（積立の期間・予算）が、候補 {} と違います（比べる候補はそろえてください）",
+                c.label, first.label
+            )));
+        }
     }
     Ok(())
 }
@@ -144,6 +156,7 @@ fn insert_parent(db: &Db, catalog: &Catalog, candidates: &[Candidate], mode: &st
             event_rule_json: None,
             anomaly_rule_json: None,
             market_events_digest: None,
+            tax_json: None,
             initial_jpy: first.initial_jpy,
             code_version: first.code_version.as_deref(),
             data_from: first.range.from,
@@ -419,6 +432,7 @@ pub fn run_paper_set(
 
     let stop = opts.stop.clone();
     let (mut ticks, mut skipped) = (0usize, 0usize);
+    let mut deposit_origin: Option<Timestamp> = None;
     'ticks: while let Some(t) = clock.next_tick() {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -504,6 +518,14 @@ pub fn run_paper_set(
         if ready.is_empty() {
             skipped += 1;
             continue;
+        }
+        // 積立の入金の起点は、全候補で最初に処理する判断時刻にそろえる（判断に必要な足の本数が違い、
+        // 最初に処理できる時刻が候補ごとにずれても、入金の時期と合計を同じにする）
+        if deposit_origin.is_none() {
+            deposit_origin = Some(t);
+            for (_, r) in runners.iter_mut() {
+                r.deposit_origin = Some(t);
+            }
         }
         // 先に全候補の板を取得する（板は共有するので、取引所への問い合わせは増えない）。
         // ここまでに中断の合図があれば、この判断時刻はどの候補も処理せずに終える

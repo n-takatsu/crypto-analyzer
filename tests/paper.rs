@@ -240,6 +240,7 @@ fn config() -> RunConfig {
         parent_run_id: None,
         event_rule: None,
         anomaly_rule: None,
+        tax: None,
     }
 }
 
@@ -1411,4 +1412,161 @@ fn set_parent_fails_when_every_candidate_fails() {
             )
             .unwrap();
     assert_eq!(status, "failed");
+}
+
+#[test]
+fn accumulate_deposits_and_buys_in_paper_mode() {
+    use crypto_analyzer::strategy::accumulate::{Accumulate, AccumulateParams, Period};
+    // 1 日ごとの期間（JST の日付で区切る）。tick(15) が JST の 6/2 0 時なので、tick(14) が 6/1 の期限
+    let f = fixture();
+    let mut s = Accumulate::new(
+        AccumulateParams {
+            period: Period::Days {
+                days: 1,
+                anchor_day: 0,
+            },
+            budget_jpy: dec("20000"),
+            targets: vec![("BTC".into(), Decimal::ONE)],
+            lookback: 2,
+            delay_rise: None,
+            buy_below_mean: false,
+        },
+        Interval::Hour1,
+        config().range.from,
+    )
+    .unwrap();
+    let r = try_run_with(&f, &mut s, Opts::new(vec![tick(1), tick(14), tick(15)])).unwrap();
+    assert_eq!((r.ticks, r.status), (3, "finished"));
+    // 入金は期間ごとに 1 回（6/1 と 6/2）。元手とは分けて記録する
+    assert_eq!(
+        count(
+            &f.db,
+            &format!("SELECT COUNT(*) FROM deposits WHERE run_id = {}", r.run_id)
+        ),
+        2
+    );
+    // 期限の tick(14) にだけ、板で約定を模擬して買う（約定の時刻は板の時刻）。売らない
+    let bought: Vec<i64> = {
+        let mut stmt =
+            f.db.conn()
+                .prepare("SELECT ts FROM decisions WHERE run_id = ?1 AND action = 'accumulate'")
+                .unwrap();
+        stmt.query_map([r.run_id], |x| x.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    assert_eq!(bought, vec![tick(14).ms()]);
+    let sides = |side: &str| {
+        count(
+            &f.db,
+            &format!(
+                "SELECT COUNT(*) FROM fills WHERE run_id = {} AND side = '{side}'",
+                r.run_id
+            ),
+        )
+    };
+    assert_eq!((sides("buy"), sides("sell")), (1, 0));
+    let m = report::metrics(f.db.conn(), r.run_id).unwrap();
+    assert_eq!(
+        m.final_deposited_jpy,
+        Some(config().initial_jpy + dec("40000"))
+    );
+}
+
+#[test]
+fn paper_accumulate_counts_deposits_from_the_first_decision() {
+    use crypto_analyzer::strategy::accumulate::{Accumulate, AccumulateParams, Period};
+    // 設定の from（6/1）より 2 日後に起動しても、それまでの期間の分は入金しない
+    let f = fixture();
+    let mut s = Accumulate::new(
+        AccumulateParams {
+            period: Period::Days {
+                days: 1,
+                anchor_day: 0,
+            },
+            budget_jpy: dec("20000"),
+            targets: vec![("BTC".into(), Decimal::ONE)],
+            lookback: 2,
+            delay_rise: None,
+            buy_below_mean: false,
+        },
+        Interval::Hour1,
+        config().range.from,
+    )
+    .unwrap();
+    let r = try_run_with(&f, &mut s, Opts::new(vec![tick(50)])).unwrap();
+    assert_eq!(r.ticks, 1);
+    let rows: Vec<(String, i64)> = {
+        let mut stmt =
+            f.db.conn()
+                .prepare("SELECT amount_jpy, periods FROM deposits WHERE run_id = ?1")
+                .unwrap();
+        stmt.query_map([r.run_id], |x| Ok((x.get(0)?, x.get(1)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    assert_eq!(rows, vec![("20000".to_string(), 1)]);
+    // 記録したパラメータの期間の起点も、実際の起点（起動後の最初の判断時刻の JST の日付）になる
+    let params: String =
+        f.db.conn()
+            .query_row(
+                "SELECT params_json FROM runs WHERE run_id = ?1",
+                [r.run_id],
+                |x| x.get(0),
+            )
+            .unwrap();
+    let start = Timestamp::parse(&tick(50).to_jst_string()[..10]).unwrap();
+    assert!(
+        params.contains(&start.to_jst_string()),
+        "{params} に {} がない",
+        start.to_jst_string()
+    );
+}
+
+#[test]
+fn paper_set_aligns_deposit_origin_and_notes_lump_funding() {
+    use crypto_analyzer::strategy::accumulate::{Accumulate, AccumulateParams, Period};
+    // 判断に必要な足の本数が違う 2 つの積立。late は最初の判断時刻には足が足りず、後から処理を始める
+    let acc = |lookback: usize| {
+        Accumulate::new(
+            AccumulateParams {
+                period: Period::Days {
+                    days: 1,
+                    anchor_day: 0,
+                },
+                budget_jpy: dec("20000"),
+                targets: vec![("BTC".into(), Decimal::ONE)],
+                lookback,
+                delay_rise: None,
+                buy_below_mean: false,
+            },
+            Interval::Hour1,
+            config().range.from,
+        )
+        .unwrap()
+    };
+    let f = fixture();
+    let mut early = candidate("early", Box::new(acc(2)));
+    early.cfg.benchmarks = vec!["lump:BTC".into()];
+    let mut late = candidate("late", Box::new(acc(60)));
+    late.cfg.benchmarks = vec!["lump:BTC".into()];
+    let mut cs = vec![early, late];
+    // tick(1) は JST の 6/1、tick(30) は 6/2
+    let r = run_set(&f, &mut cs, vec![tick(1), tick(30)]);
+    let by = |l: &str| r.candidates.iter().find(|c| c.label == l).unwrap().clone();
+    assert_eq!((by("early").ticks, by("late").ticks), (2, 1), "{r:?}");
+    // late も最初の判断時刻（tick(1)）を起点に入金を数え、2 期間分を入金する（入金の合計がそろう）
+    let total = |id: i64| -> i64 {
+        count(
+            &f.db,
+            &format!("SELECT COALESCE(SUM(periods), 0) FROM deposits WHERE run_id = {id}"),
+        )
+    };
+    assert_eq!(total(by("early").run_id.unwrap()), 2);
+    assert_eq!(total(by("late").run_id.unwrap()), 2);
+    // デモの一括購入は設定の to までの入金を最初に持つ。途中で終えると、要約でその違いを知らせる
+    let s = report::summary(f.db.conn(), by("early").run_id.unwrap()).unwrap();
+    assert!(s.contains("※ lump:BTC は元手と予定の入金の合計"), "{s}");
 }

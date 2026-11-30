@@ -42,6 +42,8 @@ pub fn plan(
                 steps.push(PlanStep::BuyWithAllJpy(asset.clone()));
             }
         }
+        // 積立は engine が金額を指定して買う（ここでは売買の手順を作らない）
+        Target::Accumulate { .. } => {}
     }
     steps
 }

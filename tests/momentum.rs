@@ -135,6 +135,7 @@ fn config() -> RunConfig {
         parent_run_id: None,
         event_rule: None,
         anomaly_rule: None,
+        tax: None,
     }
 }
 

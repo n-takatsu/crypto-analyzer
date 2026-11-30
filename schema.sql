@@ -260,6 +260,7 @@ CREATE TABLE IF NOT EXISTS runs (
     event_rule_json     TEXT,                   -- 予定イベント前後の売買見送り・指標除外ルール。NULL なら使わない
     anomaly_rule_json   TEXT,                   -- 異常な値動きの検出ルール。NULL なら使わない
     market_events_digest TEXT,                  -- 実行で使った市場イベントの写し（run_market_events）の要約値。イベントがなければ NULL
+    tax_json            TEXT,                   -- 税額の見込みに使う税率（利用者が設定、#22）。NULL なら見込みを出さない
     initial_jpy         TEXT NOT NULL,          -- 元手
     code_version        TEXT,                   -- git のコミットハッシュ
     data_from           INTEGER,                -- 対象期間（UTC ms）
@@ -304,7 +305,8 @@ CREATE TABLE IF NOT EXISTS decisions (
                         'yield_exit',           -- 解除申請・途中解約
                         'skipped_event',        -- 予定イベント前後のため見送り
                         'skipped_anomaly',      -- 異常な値動きを検出したため見送り
-                        'skipped_data'          -- デモで判断に必要な足が足りないため見送り
+                        'skipped_data',         -- デモで判断に必要な足が足りないため見送り
+                        'accumulate'            -- 積立の購入（#22）
                     )),
     target_asset    TEXT,
     reason          TEXT,
@@ -491,8 +493,21 @@ CREATE TABLE IF NOT EXISTS equity_snapshots (
     cold_btc        TEXT NOT NULL,              -- 移送済み BTC の累計
     total_jpy       TEXT NOT NULL,              -- hot + cold の評価額
     max_weight      TEXT NOT NULL,              -- 取引所内で最大の1銘柄が占める比率（集中度）
+    deposited_jpy   TEXT NOT NULL DEFAULT '0',  -- 元手と、その時点までの入金の累計（#22。入金のない実行では元手）
+    pre_deposit_jpy TEXT,                       -- この判断時刻に入金した場合の、入金直前の評価額（時間加重の損益率の区間の終わり、#22）
     PRIMARY KEY (run_id, ts)
 ) WITHOUT ROWID;
+
+-- 入金（積立の期間ごとの予算、#22）。実行の元手（runs.initial_jpy）とは分けて記録する
+CREATE TABLE IF NOT EXISTS deposits (
+    deposit_id      INTEGER PRIMARY KEY,
+    run_id          INTEGER NOT NULL REFERENCES runs(run_id),
+    ts              INTEGER NOT NULL,           -- 入金した判断時刻
+    amount_jpy      TEXT NOT NULL,
+    periods         INTEGER NOT NULL CHECK (periods >= 1), -- 何期間分か（足の欠けで判断時刻がなかった期間の分も含む）
+    deposited_after TEXT NOT NULL               -- 入金後の元手と入金の累計
+);
+CREATE INDEX IF NOT EXISTS idx_deposits_run_ts ON deposits (run_id, ts);
 
 -- 比較基準の評価額の推移
 CREATE TABLE IF NOT EXISTS benchmark_snapshots (

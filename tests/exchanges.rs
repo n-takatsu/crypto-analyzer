@@ -123,6 +123,7 @@ fn config(exchange: &str, fee: FeeMode, initial: &str) -> RunConfig {
         parent_run_id: None,
         event_rule: None,
         anomaly_rule: None,
+        tax: None,
     }
 }
 

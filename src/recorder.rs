@@ -31,6 +31,8 @@ pub struct RunRecord<'a> {
     pub anomaly_rule_json: Option<String>,
     /// 実行で使った市場イベントの写しの要約値（`runs.market_events_digest`）。
     pub market_events_digest: Option<String>,
+    /// 税額の見込みに使う税率（`runs.tax_json`、#22）。
+    pub tax_json: Option<String>,
     pub initial_jpy: Decimal,
     pub code_version: Option<&'a str>,
     pub data_from: Timestamp,
@@ -47,9 +49,9 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
         "INSERT INTO runs (mode, exchange, watchlist_id, strategy, params_json, fee_mode, fee_exchange,
                            fee_override_json, exec_model_json, sweep_json, initial_jpy, code_version,
                            data_from, data_to, split_role, parent_run_id, started_at, status, note, yield_json,
-                           event_rule_json, anomaly_rule_json, interval, market_events_digest)
+                           event_rule_json, anomaly_rule_json, interval, market_events_digest, tax_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18, ?19,
-                 ?20, ?21, ?22, ?23)",
+                 ?20, ?21, ?22, ?23, ?24)",
         params![
             r.mode,
             r.exchange,
@@ -74,6 +76,7 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
             r.anomaly_rule_json,
             r.interval,
             r.market_events_digest,
+            r.tax_json,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -110,6 +113,15 @@ pub fn insert_run_market_events(
     Ok(())
 }
 
+/// 実行の戦略パラメータ（`runs.params_json`）を更新する（積立の入金の起点を決めた後、#22）。
+pub fn update_run_params(conn: &Connection, run_id: i64, params_json: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE runs SET params_json = ?2 WHERE run_id = ?1",
+        params![run_id, params_json],
+    )?;
+    Ok(())
+}
+
 pub fn finish_run(conn: &Connection, run_id: i64, status: &str) -> Result<()> {
     conn.execute(
         "UPDATE runs SET status = ?2, finished_at = ?3 WHERE run_id = ?1",
@@ -135,6 +147,20 @@ pub fn insert_benchmark(
 ) -> Result<()> {
     conn.execute(
         "INSERT INTO benchmarks (run_id, benchmark, definition_json) VALUES (?1, ?2, ?3)",
+        params![run_id, name, definition.to_string()],
+    )?;
+    Ok(())
+}
+
+/// 比較基準の定義（`benchmarks.definition_json`）を更新する（一括購入の比較基準が最初に持った金額、#22）。
+pub fn update_benchmark_definition(
+    conn: &Connection,
+    run_id: i64,
+    name: &str,
+    definition: &serde_json::Value,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE benchmarks SET definition_json = ?3 WHERE run_id = ?1 AND benchmark = ?2",
         params![run_id, name, definition.to_string()],
     )?;
     Ok(())
@@ -315,13 +341,18 @@ pub struct EquityRecord {
     pub cold_btc: Decimal,
     pub total_jpy: Decimal,
     pub max_weight: Decimal,
+    /// 元手と、その時点までの入金の累計。
+    pub deposited_jpy: Decimal,
+    /// この判断時刻に入金した場合の、入金直前の評価額（この判断時刻の価格）。入金がなければ `None`。
+    pub pre_deposit_jpy: Option<Decimal>,
 }
 
 pub fn insert_equity(conn: &Connection, run_id: i64, e: &EquityRecord) -> Result<()> {
     conn.execute(
         "INSERT INTO equity_snapshots (run_id, ts, jpy_balance, holdings_json, locked_json, hot_jpy,
-                                       unprotected_jpy, cold_btc, total_jpy, max_weight)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                       unprotected_jpy, cold_btc, total_jpy, max_weight, deposited_jpy,
+                                       pre_deposit_jpy)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             run_id,
             e.ts.ms(),
@@ -333,7 +364,25 @@ pub fn insert_equity(conn: &Connection, run_id: i64, e: &EquityRecord) -> Result
             d(e.cold_btc),
             d(e.total_jpy),
             d(e.max_weight.round_dp(6)),
+            d(e.deposited_jpy),
+            e.pre_deposit_jpy.map(d),
         ],
+    )?;
+    Ok(())
+}
+
+/// 入金を記録する（#22）。`periods` は何期間分の入金か。
+pub fn insert_deposit(
+    conn: &Connection,
+    run_id: i64,
+    ts: Timestamp,
+    amount: Decimal,
+    periods: i64,
+    deposited_after: Decimal,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO deposits (run_id, ts, amount_jpy, periods, deposited_after) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![run_id, ts.ms(), d(amount), periods, d(deposited_after)],
     )?;
     Ok(())
 }

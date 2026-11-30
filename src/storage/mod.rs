@@ -25,6 +25,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "yield_programs",
     "market_events",
     "run_market_events",
+    "deposits",
     "watchlists",
     "watchlist_members",
     "candles",
@@ -162,13 +163,23 @@ fn verify_tables(conn: &Connection) -> Result<()> {
             missing.join(", ")
         )));
     }
-    // v1 に後から加えた列（#14 で runs.interval・market_events_digest を追加。移行は用意しない、§10.1）
+    // v1 に後から加えた列（#14 で runs.interval・market_events_digest、#22 で runs.tax_json・
+    // equity_snapshots.deposited_jpy・pre_deposit_jpy を追加。移行は用意しない、§10.1）
     let added: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('interval', 'market_events_digest')",
+        "SELECT (SELECT COUNT(*) FROM pragma_table_info('runs')
+                  WHERE name IN ('interval', 'market_events_digest', 'tax_json'))
+              + (SELECT COUNT(*) FROM pragma_table_info('equity_snapshots')
+                  WHERE name IN ('deposited_jpy', 'pre_deposit_jpy'))",
         [],
         |r| r.get(0),
     )?;
-    if added == 2 {
+    // decisions.action に積立の 'accumulate' を含む版か（列だけ足した古い定義を受け付けない）
+    let decisions_sql: String = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'decisions'",
+        [],
+        |r| r.get(0),
+    )?;
+    if added == 5 && decisions_sql.contains("'accumulate'") {
         Ok(())
     } else {
         Err(Error::Invalid(
@@ -225,6 +236,23 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         assert_eq!(schema_version(&conn).unwrap(), None);
+    }
+
+    /// 列を足しても decisions.action に 'accumulate' がない古い定義は、作り直しを求めるエラーにする。
+    #[test]
+    fn decisions_without_accumulate_action_is_rejected() {
+        let conn = Connection::open_in_memory().unwrap();
+        let old = SCHEMA_SQL.replace(
+            "'skipped_data',         -- デモで判断に必要な足が足りないため見送り\n                        'accumulate'            -- 積立の購入（#22）",
+            "'skipped_data'",
+        );
+        assert_ne!(old, SCHEMA_SQL, "置き換えの対象が見つかる");
+        apply_sql(&conn, &old).unwrap();
+        let e = verify_tables(&conn).err().unwrap();
+        assert!(e.to_string().contains("作り直して"), "{e}");
+        let conn = Connection::open_in_memory().unwrap();
+        apply_sql(&conn, SCHEMA_SQL).unwrap();
+        assert!(verify_tables(&conn).is_ok());
     }
 
     /// runs.interval のない（#14 より前の）v1 のデータベースは、作り直しを求めるエラーにする。
