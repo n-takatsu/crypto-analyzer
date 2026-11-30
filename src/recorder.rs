@@ -33,6 +33,8 @@ pub struct RunRecord<'a> {
     pub code_version: Option<&'a str>,
     pub data_from: Timestamp,
     pub data_to: Timestamp,
+    /// ローソク足の間隔（`runs.interval`）。
+    pub interval: &'a str,
     pub split_role: Option<&'a str>,
     pub parent_run_id: Option<i64>,
     pub note: Option<&'a str>,
@@ -43,9 +45,9 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
         "INSERT INTO runs (mode, exchange, watchlist_id, strategy, params_json, fee_mode, fee_exchange,
                            fee_override_json, exec_model_json, sweep_json, initial_jpy, code_version,
                            data_from, data_to, split_role, parent_run_id, started_at, status, note, yield_json,
-                           event_rule_json, anomaly_rule_json)
+                           event_rule_json, anomaly_rule_json, interval)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18, ?19,
-                 ?20, ?21)",
+                 ?20, ?21, ?22)",
         params![
             r.mode,
             r.exchange,
@@ -68,6 +70,7 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
             r.yield_json,
             r.event_rule_json,
             r.anomaly_rule_json,
+            r.interval,
         ],
     )?;
     Ok(conn.last_insert_rowid())

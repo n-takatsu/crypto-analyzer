@@ -392,9 +392,8 @@ pub fn compare_rows(
     Ok(out)
 }
 
-/// 同じ戦略・パラメータ・期間・元手・移送と利回りサービスの設定で、取引所または手数料の当て方だけが
+/// 同じ戦略・パラメータ・期間・足の間隔・元手・移送と利回りサービスの設定で、取引所または手数料の当て方だけが
 /// 異なる実行を探す（基準の実行を含め、実行 ID の順）。総当たりの親の実行は含めない。
-/// ローソク足の間隔は実行に記録していないため比較の条件に含まれない。
 pub fn exchange_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
     let found: Option<i64> = conn
         .query_row("SELECT run_id FROM runs WHERE run_id = ?1", [run_id], |r| {
@@ -407,7 +406,7 @@ pub fn exchange_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(
         "SELECT p.run_id FROM runs p JOIN runs b ON b.run_id = ?1
          WHERE p.strategy = b.strategy AND p.params_json = b.params_json
-           AND p.data_from IS b.data_from AND p.data_to IS b.data_to
+           AND p.data_from IS b.data_from AND p.data_to IS b.data_to AND p.interval = b.interval
            AND p.initial_jpy = b.initial_jpy
            AND p.sweep_json IS b.sweep_json AND p.yield_json IS b.yield_json
            AND p.scenario_json IS b.scenario_json
@@ -422,7 +421,7 @@ pub fn exchange_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
 }
 
 /// 予定イベント・異常な値動きのルールだけが異なる実行を探す（基準の実行を含め、実行 ID の順）。
-/// 取引所・手数料の当て方・約定モデル・銘柄リスト・戦略・パラメータ・期間・元手・移送と利回りサービスの設定が
+/// 取引所・手数料の当て方・約定モデル・銘柄リスト・戦略・パラメータ・期間・足の間隔・元手・移送と利回りサービスの設定が
 /// 同じ実行を並べる（docs/architecture.md §13.2、§13.3）。総当たりの親の実行は含めない。
 pub fn rule_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
     let found: Option<i64> = conn
@@ -439,7 +438,7 @@ pub fn rule_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
            AND p.fee_exchange IS b.fee_exchange AND p.fee_override_json IS b.fee_override_json
            AND p.exec_model_json = b.exec_model_json AND p.watchlist_id IS b.watchlist_id
            AND p.strategy = b.strategy AND p.params_json = b.params_json
-           AND p.data_from IS b.data_from AND p.data_to IS b.data_to
+           AND p.data_from IS b.data_from AND p.data_to IS b.data_to AND p.interval = b.interval
            AND p.initial_jpy = b.initial_jpy
            AND p.sweep_json IS b.sweep_json AND p.yield_json IS b.yield_json
            AND p.scenario_json IS b.scenario_json
@@ -872,8 +871,8 @@ mod tests {
         let c = db.conn();
         c.execute_batch(
             "INSERT INTO exchanges VALUES ('ex', 'ex', NULL);
-             INSERT INTO runs (run_id, mode, exchange, strategy, params_json, exec_model_json, initial_jpy, started_at)
-             VALUES (1, 'backtest', 'ex', 's', '{}', '{}', '50000', 0);
+             INSERT INTO runs (run_id, mode, exchange, strategy, params_json, exec_model_json, initial_jpy, interval, started_at)
+             VALUES (1, 'backtest', 'ex', 's', '{}', '{}', '50000', '1day', 0);
              INSERT INTO equity_snapshots (run_id, ts, jpy_balance, holdings_json, hot_jpy, cold_btc, total_jpy, max_weight)
              VALUES (1, 1, '0', '{}', '49900', '0', '49900', '1'),
                     (1, 2, '0', '{}', '49900', '0', '49900', '1');",

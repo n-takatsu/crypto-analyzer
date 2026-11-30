@@ -604,6 +604,23 @@ fn report_and_compare_show_rules_and_event_split() {
     let peers = report::rule_peers(db.conn(), base).unwrap();
     assert_eq!(peers, vec![base, with_event, with_anomaly]);
     assert_eq!(report::exchange_peers(db.conn(), base).unwrap(), vec![base]);
+    // 足の間隔が違う実行は、どちらの比較にも並べない
+    db.conn()
+        .execute(
+            "UPDATE runs SET interval = '1hour' WHERE run_id = ?1",
+            [with_anomaly],
+        )
+        .unwrap();
+    assert_eq!(
+        report::rule_peers(db.conn(), base).unwrap(),
+        vec![base, with_event]
+    );
+    db.conn()
+        .execute(
+            "UPDATE runs SET interval = '1day' WHERE run_id = ?1",
+            [with_anomaly],
+        )
+        .unwrap();
     let table = report::compare_table(db.conn(), &peers, None).unwrap();
     assert!(table.contains("| 予定イベント（no_trade） |"), "{table}");
     assert!(table.contains("| 異常な値動き |"), "{table}");

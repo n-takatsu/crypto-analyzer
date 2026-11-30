@@ -75,6 +75,7 @@ pub fn run_grid(
             code_version: base.code_version.as_deref(),
             data_from: spec.train.from,
             data_to: spec.test.map(|t| t.to).unwrap_or(spec.train.to),
+            interval: base.interval.as_str(),
             split_role: None,
             parent_run_id: None,
             note: Some("パラメータ総当たりの親。各組み合わせは parent_run_id で紐づく"),

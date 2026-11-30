@@ -263,6 +263,7 @@ CREATE TABLE IF NOT EXISTS runs (
     code_version        TEXT,                   -- git のコミットハッシュ
     data_from           INTEGER,                -- 対象期間（UTC ms）
     data_to             INTEGER,
+    interval            TEXT NOT NULL,          -- ローソク足の間隔（判断の間隔）。例: '1day', '1hour'
     split_role          TEXT CHECK (split_role IN ('train', 'test')), -- 探索用／確認用。NULL は区別なし
     parent_run_id       INTEGER REFERENCES runs(run_id), -- グリッド探索の親など
     started_at          INTEGER NOT NULL,
