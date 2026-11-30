@@ -530,6 +530,9 @@ impl<'a> Runner<'a> {
                     .anomaly_rule
                     .as_ref()
                     .map(|r| r.to_json().to_string()),
+                market_events_digest: crate::catalog::market_events_digest(
+                    self.catalog.market_events(),
+                ),
                 initial_jpy: self.cfg.initial_jpy,
                 code_version: self.cfg.code_version.as_deref(),
                 data_from: self.cfg.range.from,
@@ -543,6 +546,8 @@ impl<'a> Runner<'a> {
         for b in &self.benches {
             recorder::insert_benchmark(&tx, self.run_id, &b.name, &json!({ "spec": b.name }))?;
         }
+        // 判断と切り分けに使う市場イベントの写し（後から market_events を直しても、この実行は変わらない）
+        recorder::insert_run_market_events(&tx, self.run_id, self.catalog.market_events())?;
         tx.commit()?;
 
         let conn = self.conn;
@@ -2206,6 +2211,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
                 yield_json: None,
                 event_rule_json: None,
                 anomaly_rule_json: None,
+                market_events_digest: None,
                 initial_jpy: dec("20000"),
                 code_version: None,
                 data_from: cfg.range.from,
@@ -2366,6 +2372,7 @@ members = [
                 yield_json: None,
                 event_rule_json: None,
                 anomaly_rule_json: None,
+                market_events_digest: None,
                 initial_jpy: dec("10000"),
                 code_version: None,
                 data_from: cfg.range.from,

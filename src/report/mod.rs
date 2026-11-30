@@ -27,6 +27,7 @@ pub const EXPORTABLE: &[&str] = &[
     "v_vs_benchmark",
     "v_benchmark_final",
     "v_event_pnl_split",
+    "run_market_events",
     "v_tax_yearly_moving_avg",
 ];
 
@@ -410,6 +411,7 @@ pub fn exchange_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
            AND p.initial_jpy = b.initial_jpy
            AND p.sweep_json IS b.sweep_json AND p.yield_json IS b.yield_json
            AND p.scenario_json IS b.scenario_json
+           AND p.market_events_digest IS b.market_events_digest
            AND p.event_rule_json IS b.event_rule_json AND p.anomaly_rule_json IS b.anomaly_rule_json
            AND p.mode = b.mode AND p.strategy NOT LIKE 'grid:%'
          ORDER BY p.run_id",
@@ -442,6 +444,7 @@ pub fn rule_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
            AND p.initial_jpy = b.initial_jpy
            AND p.sweep_json IS b.sweep_json AND p.yield_json IS b.yield_json
            AND p.scenario_json IS b.scenario_json
+           AND p.market_events_digest IS b.market_events_digest
            AND p.mode = b.mode AND p.strategy NOT LIKE 'grid:%'
          ORDER BY p.run_id",
     )?;

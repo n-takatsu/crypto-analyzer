@@ -259,6 +259,7 @@ CREATE TABLE IF NOT EXISTS runs (
     scenario_json       TEXT,                   -- ストレスシナリオ（廃止時の換金割引率など）。NULL なら通常
     event_rule_json     TEXT,                   -- 予定イベント前後の売買見送り・指標除外ルール。NULL なら使わない
     anomaly_rule_json   TEXT,                   -- 異常な値動きの検出ルール。NULL なら使わない
+    market_events_digest TEXT,                  -- 実行で使った市場イベントの写し（run_market_events）の要約値。イベントがなければ NULL
     initial_jpy         TEXT NOT NULL,          -- 元手
     code_version        TEXT,                   -- git のコミットハッシュ
     data_from           INTEGER,                -- 対象期間（UTC ms）
@@ -309,6 +310,21 @@ CREATE TABLE IF NOT EXISTS decisions (
     manual_override INTEGER NOT NULL DEFAULT 0 CHECK (manual_override IN (0, 1)) -- 「手動で止めたくなった」記録用
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_run_ts ON decisions (run_id, ts);
+
+-- 実行で使った市場イベントの写し（実行の開始時に market_events から複製する、#14）。
+-- 売買ルールの判断と成績の切り分けは、この写しで再現できる。後から market_events を直しても、記録済みの実行は変わらない。
+CREATE TABLE IF NOT EXISTS run_market_events (
+    run_id          INTEGER NOT NULL REFERENCES runs(run_id),
+    market_event_id INTEGER NOT NULL,           -- 複製元の market_events の ID（元の行が消えても残す）
+    ts              INTEGER NOT NULL,
+    schedule_type   TEXT NOT NULL CHECK (schedule_type IN ('scheduled', 'unscheduled')),
+    category        TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    known_at        INTEGER,
+    window_from     INTEGER NOT NULL,
+    window_to       INTEGER NOT NULL,
+    PRIMARY KEY (run_id, market_event_id)
+);
 
 -- 注文（本番で取引所の注文IDと対応させるため約定と分ける）
 CREATE TABLE IF NOT EXISTS orders (
@@ -612,14 +628,17 @@ GROUP BY c.run_id, c.exchange, c.asset, jst_year;
 
 -- 日ごとにイベント期間と重なるかを付けた損益（JST 日付）。
 -- 予定・予定外のどちらも対象にする（分析用。売買判断には使わない）。
+-- イベントは、その実行の開始時に保存した写し（run_market_events）を使う。後から market_events を直しても変わらない。
 CREATE VIEW IF NOT EXISTS v_daily_pnl_events AS
 SELECT d.run_id, d.jst_date, d.total_jpy, d.total_pnl_jpy,
-       (SELECT COUNT(*) FROM market_events m
-         WHERE m.window_from < (CAST(strftime('%s', d.jst_date) AS INTEGER) - 9 * 3600 + 86400) * 1000
+       (SELECT COUNT(*) FROM run_market_events m
+         WHERE m.run_id = d.run_id
+           AND m.window_from < (CAST(strftime('%s', d.jst_date) AS INTEGER) - 9 * 3600 + 86400) * 1000
            AND m.window_to   > (CAST(strftime('%s', d.jst_date) AS INTEGER) - 9 * 3600) * 1000
        ) AS event_count,
-       (SELECT group_concat(m.category, ',') FROM market_events m
-         WHERE m.window_from < (CAST(strftime('%s', d.jst_date) AS INTEGER) - 9 * 3600 + 86400) * 1000
+       (SELECT group_concat(m.category, ',') FROM run_market_events m
+         WHERE m.run_id = d.run_id
+           AND m.window_from < (CAST(strftime('%s', d.jst_date) AS INTEGER) - 9 * 3600 + 86400) * 1000
            AND m.window_to   > (CAST(strftime('%s', d.jst_date) AS INTEGER) - 9 * 3600) * 1000
        ) AS event_categories
 FROM v_daily_pnl d;

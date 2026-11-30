@@ -634,3 +634,76 @@ fn report_and_compare_show_rules_and_event_split() {
             .ends_with("event_rule_json,anomaly_rule_json,skipped_event,skipped_anomaly")
     );
 }
+
+#[test]
+fn editing_market_events_later_does_not_change_recorded_runs() {
+    let (db, catalog) = setup(EVENTS, None);
+    let cfg = config(Some(fomc_rule(24, 24, EventRuleMode::NoTrade)), None);
+    let (first, _) = run(&db, &catalog, "BTC", 1, &cfg);
+
+    // 実行の開始時に、市場イベントの写しと要約値を保存する
+    let snapshot = |id: i64| -> i64 {
+        db.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM run_market_events WHERE run_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let digest = |id: i64| -> Option<String> {
+        db.conn()
+            .query_row(
+                "SELECT market_events_digest FROM runs WHERE run_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(snapshot(first), 4);
+    assert!(digest(first).is_some());
+    let view = |id: i64| -> Vec<(String, i64)> {
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT bucket, days FROM v_event_pnl_split WHERE run_id = ?1 ORDER BY bucket")
+            .unwrap();
+        stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    let before = (
+        report::summary(db.conn(), first).unwrap(),
+        report::events::event_split(db.conn(), first).unwrap(),
+        view(first),
+    );
+
+    // 後からイベントを直す: A の日程の公表を 1/12 に遅らせ、D を消し、期間を広げる
+    db.conn()
+        .execute_batch(&format!(
+            "UPDATE market_events SET known_at = {}, window_to = {} WHERE title = 'A';
+             DELETE FROM market_events WHERE title = 'D';",
+            day("2024-01-12").ms(),
+            day("2024-01-15").ms()
+        ))
+        .unwrap();
+
+    // 記録済みの実行は、要約・切り分け・ビュー・写しのどれも変わらない
+    let after = (
+        report::summary(db.conn(), first).unwrap(),
+        report::events::event_split(db.conn(), first).unwrap(),
+        view(first),
+    );
+    assert_eq!(before, after);
+    assert_eq!(snapshot(first), 4);
+
+    // 直したイベントで新しく実行すると、新しい写しを使う（A は公表前なので見送らない）
+    let catalog = Catalog::load(db.conn()).unwrap();
+    let (second, _) = run(&db, &catalog, "BTC", 1, &cfg);
+    assert_eq!(snapshot(second), 3);
+    assert_ne!(digest(first), digest(second));
+    assert!(!decision_times(&db, second, "skipped_event").contains(&day("2024-01-10")));
+    assert!(decision_times(&db, first, "skipped_event").contains(&day("2024-01-10")));
+    // 使ったイベントの版が違う実行は、ルールの比較に並べない
+    assert_eq!(report::rule_peers(db.conn(), first).unwrap(), vec![first]);
+}

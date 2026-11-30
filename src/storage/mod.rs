@@ -24,6 +24,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "withdrawal_fees",
     "yield_programs",
     "market_events",
+    "run_market_events",
     "watchlists",
     "watchlist_members",
     "candles",
@@ -161,17 +162,17 @@ fn verify_tables(conn: &Connection) -> Result<()> {
             missing.join(", ")
         )));
     }
-    // v1 に後から加えた列（#14 で runs.interval を追加。移行は用意しない、§10.1）
-    let has_interval: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM pragma_table_info('runs') WHERE name = 'interval'",
+    // v1 に後から加えた列（#14 で runs.interval・market_events_digest を追加。移行は用意しない、§10.1）
+    let added: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('interval', 'market_events_digest')",
         [],
         |r| r.get(0),
     )?;
-    if has_interval {
+    if added == 2 {
         Ok(())
     } else {
         Err(Error::Invalid(
-            "データベースのスキーマが古い版です（runs.interval がありません）。データベースを作り直してください".into(),
+            "データベースのスキーマが古い版です（runs.interval などがありません）。データベースを作り直してください".into(),
         ))
     }
 }

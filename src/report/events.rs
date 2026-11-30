@@ -3,8 +3,10 @@
 //! `v_event_pnl_split` と同じ定義で、日次損益を「イベント期間を含む日」と「含まない日」に分けて集計する。
 //! ビューは REAL で集計するため、`report` では保存した 10 進文字列を `Decimal` で読み直してここで計算する。
 //! - 日次損益: JST の日付ごとに、その日最後の評価額（`equity_snapshots.total_jpy`）の前日との差。初日は元手との差。
-//! - イベント期間を含む日: その日（JST の 0 時から 24 時間）と、いずれかの `market_events` の
+//! - イベント期間を含む日: その日（JST の 0 時から 24 時間）と、いずれかのイベントの
 //!   `[window_from, window_to)` が重なる日。予定・予定外の両方を使う（分析用。売買判断には使わない）。
+//! - イベントは、実行の開始時に保存した写し（`run_market_events`）を使う。後から `market_events` を
+//!   直しても、記録済みの実行の切り分けは変わらない。
 
 use rusqlite::Connection;
 use rust_decimal::Decimal;
@@ -45,11 +47,12 @@ pub struct EventSplit {
     pub other_days: DayBucket,
 }
 
-/// 実行の損益をイベント期間で切り分ける。市場イベントが 1 件も登録されていなければ `None`。
+/// 実行の損益をイベント期間で切り分ける。その実行の写しに市場イベントが 1 件もなければ `None`。
 pub fn event_split(conn: &Connection, run_id: i64) -> Result<Option<EventSplit>> {
-    let mut stmt = conn.prepare("SELECT window_from, window_to FROM market_events")?;
+    let mut stmt =
+        conn.prepare("SELECT window_from, window_to FROM run_market_events WHERE run_id = ?1")?;
     let windows = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+        .query_map([run_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
     if windows.is_empty() {
         return Ok(None);

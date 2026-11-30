@@ -676,6 +676,7 @@ pub struct Position {
 | `instrument_events` / `fee_schedules` / `withdrawal_fees` / `yield_programs` | `catalog::import` | 手入力ファイルの取り込み時 |
 | `watchlists` / `watchlist_members` | `catalog::import` | 手入力ファイルの取り込み時 |
 | `market_events` | `catalog::import` | 手入力ファイルの取り込み時 |
+| `run_market_events` | `recorder`（`Catalog` の市場イベントを写す） | 実行開始時 |
 | `candles` | `market_data` → `storage::candles` | 取得・取り込み時 |
 | `runs` / `benchmarks` | `recorder` | 実行開始時と終了時 |
 | `decisions` | `recorder` | 毎 tick（`hold`・`blocked`・`skipped_*` を含む） |
@@ -695,7 +696,7 @@ pub struct Position {
 ### 10.1 スキーマのバージョンと移行
 
 - `schema.sql` v0 は、どの環境のデータベースにも適用していない（実装前に v1 へ置き換えた）。**v1 を最初に適用するバージョン**とし、v0 からの移行手順は用意しない。万一 v0 で作ったデータベースがあれば、削除して v1 で作り直す。
-- v1 の `runs` には、#14 で `interval`（ローソク足の間隔）の列を加えた。デモ・本番の記録がまだない段階のため、移行は用意せず v1 のまま変更した。この列がない v1 のデータベースは、開くときに作り直しを求めるエラーにする。
+- v1 には、#14 で `runs.interval`（ローソク足の間隔）・`runs.market_events_digest` の列と `run_market_events` テーブルを加え、`v_daily_pnl_events` を写しを使う形に変えた。デモ・本番の記録がまだない段階のため、移行は用意せず v1 のまま変更した。これらがない v1 のデータベースは、開くときに作り直しを求めるエラーにする。
 - v1 以降の変更は、`schema_version` で現在のバージョンを確認し、`migrations/` 以下の移行 SQL（例: `0002_xxx.sql`）を順に適用する方式とする。`CREATE TABLE IF NOT EXISTS` は既存テーブルの定義を変えないため、列やキーの変更は必ず移行 SQL で行う。
 - 移行 SQL には、テーブルの再構築・既存行の値の補完・影響するビューの作り直しを含める。
 - 新規作成（`schema.sql`）も移行 SQL も、**全体を 1 つのトランザクションで適用し、`schema_version` への記録は最後に行う**。
@@ -863,7 +864,9 @@ source_url = "https://..."
 - 比較基準（ベンチマーク）にはルールを当てない（ルールの効果を比べる基準のため）。
 - 足の読み込み範囲（バックテストの初期読込、デモの取り直し）は、戦略の必要本数・異常な値動きの検出の必要本数（`lookback + 2`）・外した足を補う本数のうち最も多いものに合わせる（`history_from`。外した足の分は、足の時刻と範囲だけから求める）。ルールがなければ従来どおり。
 - ルールに該当する判断時刻は、どの経路（廃止に伴う売却を含む）でも、移送のための買いを出さない（保有中の BTC の移送は行う）。
-- 判断には、実行した時点で DB にある `market_events` を使う。実行ごとに複製は保存しないため、後から `known_at` などを直して再実行すると、見送り・除外の結果が変わりうる。見送りの根拠にしたイベントは `decisions.scores_json` に残る。
+- 実行の開始時に、`market_events` の全件を `run_market_events` に写し、その要約値を `runs.market_events_digest` に記録する。売買ルールの判断と成績の切り分け（`report`、`v_daily_pnl_events`・`v_event_pnl_split`）は、この写しを使う。後から `market_events` を直しても、記録済みの実行の判断・切り分けは変わらない。直したイベントを使うには新しく実行する（新しい写しが保存される）。
+- `compare --rule-peers-of`・`--peers-of` は、写しの要約値が同じ（同じ版のイベントを使った）実行だけを並べる。
+- 写しの各イベントには `known_at` も残すので、売買ルールが「その時点で日程が分かっていたイベントだけを使う」判定も写しから再現できる。イベントをいつ登録したか（取り込みの時刻）は判断に使わない。
 
 ### 13.3 C. 異常な値動きの検出
 

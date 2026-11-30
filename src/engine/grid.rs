@@ -71,6 +71,7 @@ pub fn run_grid(
             yield_json: base.yield_cfg.as_ref().map(|y| y.to_json().to_string()),
             event_rule_json: base.event_rule.as_ref().map(|r| r.to_json().to_string()),
             anomaly_rule_json: base.anomaly_rule.as_ref().map(|r| r.to_json().to_string()),
+            market_events_digest: crate::catalog::market_events_digest(catalog.market_events()),
             initial_jpy: base.initial_jpy,
             code_version: base.code_version.as_deref(),
             data_from: spec.train.from,

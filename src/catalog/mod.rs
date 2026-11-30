@@ -163,6 +163,40 @@ pub struct MarketEvent {
     pub title: String,
     /// 日程が公表された時刻（予定イベントのみ）。
     pub known_at: Option<Timestamp>,
+    /// 分析で「イベント期間」とみなす範囲 `[window_from, window_to)`。
+    pub window_from: Timestamp,
+    pub window_to: Timestamp,
+}
+
+/// 市場イベントの写しの要約値（`runs.market_events_digest`）。イベントがなければ `None`。
+///
+/// 全項目を決まった順（ID 順）に並べた文字列の FNV-1a（64 ビット）。改ざんの検出ではなく、
+/// 実行どうしで同じ版のイベントを使ったかを比べるためのもの。
+pub fn market_events_digest(events: &[MarketEvent]) -> Option<String> {
+    if events.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&MarketEvent> = events.iter().collect();
+    sorted.sort_by_key(|e| e.id);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for e in sorted {
+        let line = format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}\n",
+            e.id,
+            e.ts.ms(),
+            e.scheduled,
+            e.category,
+            e.title,
+            e.known_at.map(|k| k.ms().to_string()).unwrap_or_default(),
+            e.window_from.ms(),
+            e.window_to.ms()
+        );
+        for b in line.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some(format!("{h:016x}"))
 }
 
 #[derive(Debug, Default)]
@@ -379,7 +413,7 @@ impl Catalog {
             }
         }
         let mut stmt = conn.prepare(
-            "SELECT market_event_id, ts, schedule_type, category, title, known_at
+            "SELECT market_event_id, ts, schedule_type, category, title, known_at, window_from, window_to
              FROM market_events ORDER BY ts, market_event_id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -390,6 +424,8 @@ impl Catalog {
                 category: r.get(3)?,
                 title: r.get(4)?,
                 known_at: r.get::<_, Option<i64>>(5)?.map(Timestamp),
+                window_from: Timestamp(r.get(6)?),
+                window_to: Timestamp(r.get(7)?),
             })
         })?;
         for row in rows {
@@ -547,6 +583,11 @@ impl Catalog {
 
     pub fn watchlist_id(&self, name: &str) -> Option<i64> {
         self.watchlists.get(name).map(|(id, _)| *id)
+    }
+
+    /// 読み込んだ市場イベントすべて（実行の開始時に `run_market_events` へ写す）。
+    pub fn market_events(&self) -> &[MarketEvent] {
+        &self.market_events
     }
 
     /// 判断時刻 t の売買ルールに使える市場イベント: 予定イベント（`scheduled`）のうち、
