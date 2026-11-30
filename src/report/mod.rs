@@ -2,6 +2,7 @@
 
 pub mod book;
 pub mod events;
+pub mod risk;
 pub mod tax;
 
 use std::io::Write;
@@ -417,11 +418,29 @@ pub fn exchange_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
            AND p.scenario_json IS b.scenario_json
            AND p.market_events_digest IS b.market_events_digest
            AND p.event_rule_json IS b.event_rule_json AND p.anomaly_rule_json IS b.anomaly_rule_json
-           AND p.mode = b.mode AND p.strategy NOT LIKE 'grid:%'
+           AND p.mode = b.mode AND p.strategy NOT LIKE 'grid:%' AND p.strategy NOT LIKE 'set:%'
          ORDER BY p.run_id",
     )?;
     let ids = stmt
         .query_map([run_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(ids)
+}
+
+/// 親の実行（パラメータ総当たり・複数パターンの比較）に紐づく実行（実行 ID の順）。
+pub fn children_of(conn: &Connection, parent: i64) -> Result<Vec<i64>> {
+    let found: Option<i64> = conn
+        .query_row("SELECT run_id FROM runs WHERE run_id = ?1", [parent], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if found.is_none() {
+        return Err(Error::NotFound(format!("実行 {parent}")));
+    }
+    let mut stmt =
+        conn.prepare("SELECT run_id FROM runs WHERE parent_run_id = ?1 ORDER BY run_id")?;
+    let ids = stmt
+        .query_map([parent], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     Ok(ids)
 }
@@ -449,7 +468,7 @@ pub fn rule_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
            AND p.sweep_json IS b.sweep_json AND p.yield_json IS b.yield_json
            AND p.scenario_json IS b.scenario_json
            AND p.market_events_digest IS b.market_events_digest
-           AND p.mode = b.mode AND p.strategy NOT LIKE 'grid:%'
+           AND p.mode = b.mode AND p.strategy NOT LIKE 'grid:%' AND p.strategy NOT LIKE 'set:%'
          ORDER BY p.run_id",
     )?;
     let ids = stmt

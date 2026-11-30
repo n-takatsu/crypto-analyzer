@@ -7,6 +7,7 @@ pub mod clock;
 pub mod config;
 pub mod grid;
 pub mod rules;
+pub mod set;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -258,6 +259,13 @@ struct RuleSkip {
     reason: String,
 }
 
+/// 判断時刻を 1 回処理した結果。
+enum TickOutcome {
+    Done,
+    /// 中断の合図で、処理せずにやめた。
+    Stopped,
+}
+
 /// デモで判断時刻の足を待った結果。
 enum DataStatus {
     Ready,
@@ -497,110 +505,9 @@ impl<'a> Runner<'a> {
         // デモでは、実行を登録する前に直近の足を取得して、最初の判断時刻を決める
         let mut clock: Box<dyn Clock + 'a> = match paper.as_mut() {
             None => Box::new(HistoricalClock::new(self.ticks.clone())),
-            Some(opts) => {
-                let now = Timestamp(chrono::Utc::now().timestamp_millis());
-                match opts.clock.take() {
-                    Some(c) => c,
-                    None => {
-                        // 起動時の取得も、通信の失敗は再試行する
-                        let mut attempt = 0;
-                        loop {
-                            // 取得を始める前にも中断の合図を確かめる（起動前に中断された場合は取得しない）
-                            if opts.stop.load(Ordering::SeqCst) {
-                                return Err(Error::Invalid("起動中に中断しました".into()));
-                            }
-                            match self.refresh(opts.candles, now) {
-                                Ok(()) => break,
-                                Err(e) if is_retryable(&e) && attempt < opts.retries => {
-                                    eprintln!(
-                                        "起動時の足の取得に失敗しました（{e}）。再試行します"
-                                    );
-                                    attempt += 1;
-                                    if !sleep_unless_stopped(opts.retry_wait, &opts.stop) {
-                                        return Err(Error::Invalid("起動中に中断しました".into()));
-                                    }
-                                }
-                                Err(e) => return Err(e),
-                            }
-                        }
-                        let last = self
-                            .series
-                            .get(BTC)
-                            .and_then(|s| s.close_times.last().copied())
-                            .ok_or_else(|| {
-                                Error::NotFound(format!(
-                                    "{} の BTC の確定済みのローソク足（{}）",
-                                    self.cfg.exchange,
-                                    self.cfg.interval.as_str()
-                                ))
-                            })?;
-                        Box::new(RealtimeClock::new(
-                            self.cfg.interval,
-                            last.plus_ms(self.cfg.interval.duration_ms()),
-                            Some(self.cfg.range.to),
-                            opts.settle,
-                            opts.stop.clone(),
-                        ))
-                    }
-                }
-            }
+            Some(opts) => self.make_clock(opts)?,
         };
-        let (fee_mode, fee_exchange, fee_override) = match &self.cfg.fee {
-            FeeMode::Historical { fee_exchange } => ("historical", fee_exchange.as_deref(), None),
-            FeeMode::Fixed { maker, taker } => (
-                "fixed",
-                None,
-                Some(
-                    json!({ "maker_rate": fmt_dec(*maker), "taker_rate": fmt_dec(*taker) })
-                        .to_string(),
-                ),
-            ),
-        };
-        let params = self.strategy.params().to_string();
-        let tx = self.conn.unchecked_transaction()?;
-        self.run_id = recorder::insert_run(
-            &tx,
-            &RunRecord {
-                mode: if paper.is_some() { "paper" } else { "backtest" },
-                exchange: &self.cfg.exchange,
-                watchlist_id: Some(self.watchlist_id),
-                strategy: self.strategy.name(),
-                params_json: params,
-                fee_mode,
-                fee_exchange,
-                fee_override_json: fee_override,
-                exec_model_json: self.cfg.exec_model.to_json().to_string(),
-                sweep_json: self.cfg.sweep.as_ref().map(|s| s.to_json().to_string()),
-                yield_json: self.cfg.yield_cfg.as_ref().map(|y| y.to_json().to_string()),
-                event_rule_json: self
-                    .cfg
-                    .event_rule
-                    .as_ref()
-                    .map(|r| r.to_json().to_string()),
-                anomaly_rule_json: self
-                    .cfg
-                    .anomaly_rule
-                    .as_ref()
-                    .map(|r| r.to_json().to_string()),
-                market_events_digest: crate::catalog::market_events_digest(
-                    self.catalog.market_events(),
-                ),
-                initial_jpy: self.cfg.initial_jpy,
-                code_version: self.cfg.code_version.as_deref(),
-                data_from: self.cfg.range.from,
-                data_to: self.cfg.range.to,
-                interval: self.cfg.interval.as_str(),
-                split_role: self.cfg.split_role.as_deref(),
-                parent_run_id: self.cfg.parent_run_id,
-                note: self.cfg.note.as_deref(),
-            },
-        )?;
-        for b in &self.benches {
-            recorder::insert_benchmark(&tx, self.run_id, &b.name, &json!({ "spec": b.name }))?;
-        }
-        // 判断と切り分けに使う市場イベントの写し（後から market_events を直しても、この実行は変わらない）
-        recorder::insert_run_market_events(&tx, self.run_id, self.catalog.market_events())?;
-        tx.commit()?;
+        self.start(paper.is_some())?;
 
         let conn = self.conn;
         let (mut ticks, mut skipped) = (0usize, 0usize);
@@ -640,25 +547,10 @@ impl<'a> Runner<'a> {
                     break;
                 }
             }
-            // デモでは、売買しうるペアの板を書き込みトランザクションの外で先に取得しておく
-            // （取引所の応答を待つ間、DB の書き込みロックを持たない。docs/architecture.md §6.1）。
-            // 取得の途中や取得後に中断の合図があれば、この判断時刻を処理せずに中断する
-            if let Some(opts) = paper.as_ref() {
-                let pairs = self.book_pairs(t);
-                if !self.executor.prefetch_books(&pairs, &opts.stop) || stopped(&paper) {
-                    break;
-                }
-            }
-            // 開始・処理・コミットのどれが失敗しても同じ失敗処理に進む。
-            // トランザクションはこのブロックの中で解放（失敗時はロールバック）される。
-            let result = (|| -> Result<()> {
-                let tx = conn.unchecked_transaction()?;
-                self.tick(t)?;
-                tx.commit()?;
-                Ok(())
-            })();
-            if let Err(e) = result {
-                return Err(self.fail(t, e));
+            match self.process_tick(t, paper.as_ref().map(|o| o.stop.as_ref())) {
+                Ok(TickOutcome::Done) => {}
+                Ok(TickOutcome::Stopped) => break,
+                Err(e) => return Err(self.fail(t, e)),
             }
             ticks += 1;
             if paper
@@ -681,6 +573,134 @@ impl<'a> Runner<'a> {
             skipped,
             status,
         })
+    }
+
+    /// デモの時刻源を決める。渡されていなければ、直近の足を取得して最新の確定時刻の次から始める
+    /// `RealtimeClock` を作る（実行を登録する前に行う）。
+    fn make_clock<'c>(&mut self, opts: &mut PaperOptions<'c>) -> Result<Box<dyn Clock + 'c>> {
+        let now = Timestamp(chrono::Utc::now().timestamp_millis());
+        Ok(match opts.clock.take() {
+            Some(c) => c,
+            None => {
+                // 起動時の取得も、通信の失敗は再試行する
+                let mut attempt = 0;
+                loop {
+                    // 取得を始める前にも中断の合図を確かめる（起動前に中断された場合は取得しない）
+                    if opts.stop.load(Ordering::SeqCst) {
+                        return Err(Error::Invalid("起動中に中断しました".into()));
+                    }
+                    match self.refresh(opts.candles, now) {
+                        Ok(()) => break,
+                        Err(e) if is_retryable(&e) && attempt < opts.retries => {
+                            eprintln!("起動時の足の取得に失敗しました（{e}）。再試行します");
+                            attempt += 1;
+                            if !sleep_unless_stopped(opts.retry_wait, &opts.stop) {
+                                return Err(Error::Invalid("起動中に中断しました".into()));
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                let last = self
+                    .series
+                    .get(BTC)
+                    .and_then(|s| s.close_times.last().copied())
+                    .ok_or_else(|| {
+                        Error::NotFound(format!(
+                            "{} の BTC の確定済みのローソク足（{}）",
+                            self.cfg.exchange,
+                            self.cfg.interval.as_str()
+                        ))
+                    })?;
+                Box::new(RealtimeClock::new(
+                    self.cfg.interval,
+                    last.plus_ms(self.cfg.interval.duration_ms()),
+                    Some(self.cfg.range.to),
+                    opts.settle,
+                    opts.stop.clone(),
+                ))
+            }
+        })
+    }
+
+    /// 実行を登録する（`runs`・比較基準・市場イベントの写し）。
+    fn start(&mut self, paper: bool) -> Result<()> {
+        let (fee_mode, fee_exchange, fee_override) = match &self.cfg.fee {
+            FeeMode::Historical { fee_exchange } => ("historical", fee_exchange.as_deref(), None),
+            FeeMode::Fixed { maker, taker } => (
+                "fixed",
+                None,
+                Some(
+                    json!({ "maker_rate": fmt_dec(*maker), "taker_rate": fmt_dec(*taker) })
+                        .to_string(),
+                ),
+            ),
+        };
+        let params = self.strategy.params().to_string();
+        let tx = self.conn.unchecked_transaction()?;
+        self.run_id = recorder::insert_run(
+            &tx,
+            &RunRecord {
+                mode: if paper { "paper" } else { "backtest" },
+                exchange: &self.cfg.exchange,
+                watchlist_id: Some(self.watchlist_id),
+                strategy: self.strategy.name(),
+                params_json: params,
+                fee_mode,
+                fee_exchange,
+                fee_override_json: fee_override,
+                exec_model_json: self.cfg.exec_model.to_json().to_string(),
+                sweep_json: self.cfg.sweep.as_ref().map(|s| s.to_json().to_string()),
+                yield_json: self.cfg.yield_cfg.as_ref().map(|y| y.to_json().to_string()),
+                event_rule_json: self
+                    .cfg
+                    .event_rule
+                    .as_ref()
+                    .map(|r| r.to_json().to_string()),
+                anomaly_rule_json: self
+                    .cfg
+                    .anomaly_rule
+                    .as_ref()
+                    .map(|r| r.to_json().to_string()),
+                market_events_digest: crate::catalog::market_events_digest(
+                    self.catalog.market_events(),
+                ),
+                initial_jpy: self.cfg.initial_jpy,
+                code_version: self.cfg.code_version.as_deref(),
+                data_from: self.cfg.range.from,
+                data_to: self.cfg.range.to,
+                interval: self.cfg.interval.as_str(),
+                split_role: self.cfg.split_role.as_deref(),
+                parent_run_id: self.cfg.parent_run_id,
+                note: self.cfg.note.as_deref(),
+            },
+        )?;
+        for b in &self.benches {
+            recorder::insert_benchmark(&tx, self.run_id, &b.name, &json!({ "spec": b.name }))?;
+        }
+        // 判断と切り分けに使う市場イベントの写し（後から market_events を直しても、この実行は変わらない）
+        recorder::insert_run_market_events(&tx, self.run_id, self.catalog.market_events())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 判断時刻 t を 1 回処理する（デモでは板を先に取得してから、書き込みトランザクションで処理する）。
+    /// `stop` はデモの中断の合図。板の取得の途中や取得後に合図があれば、処理せずに `Stopped` を返す。
+    fn process_tick(&mut self, t: Timestamp, stop: Option<&AtomicBool>) -> Result<TickOutcome> {
+        // デモでは、売買しうるペアの板を書き込みトランザクションの外で先に取得しておく
+        // （取引所の応答を待つ間、DB の書き込みロックを持たない。docs/architecture.md §6.1）
+        if let Some(stop) = stop {
+            let pairs = self.book_pairs(t);
+            if !self.executor.prefetch_books(&pairs, stop) || stop.load(Ordering::SeqCst) {
+                return Ok(TickOutcome::Stopped);
+            }
+        }
+        // 開始・処理・コミットのどれが失敗しても呼び出し元の失敗処理に進む。
+        // トランザクションはこの中で解放（失敗時はロールバック）される
+        let tx = self.conn.unchecked_transaction()?;
+        self.tick(t)?;
+        tx.commit()?;
+        Ok(TickOutcome::Done)
     }
 
     /// tick の失敗を記録し、返すエラーを作る。
@@ -845,14 +865,7 @@ impl<'a> Runner<'a> {
             }
             match self.refresh(opts.candles, t) {
                 Ok(()) => {
-                    // 判断時刻の BTC の足と、戦略の必要本数の足が届いていること。指標から外す足を除いた本数や
-                    // 異常な値動きの検出の本数が足りないだけなら判断時刻の処理は進め、通常の判断だけを
-                    // 見送る（廃止に伴う売却は行う。`rule_skip` の skipped_data）
-                    let need = self.strategy.warmup_bars().max(1);
-                    let ready = self.series.get(BTC).is_some_and(|s| {
-                        s.close_times.last() == Some(&t) && s.candles.len() >= need
-                    });
-                    if ready {
+                    if self.data_ready(t) {
                         return Ok(DataStatus::Ready);
                     }
                 }
@@ -864,6 +877,16 @@ impl<'a> Runner<'a> {
             }
         }
         Ok(DataStatus::Missing)
+    }
+
+    /// 判断時刻 t の BTC の足と、戦略の必要本数の足が届いているか。指標から外す足を除いた本数や
+    /// 異常な値動きの検出の本数が足りないだけなら判断時刻の処理は進め、通常の判断だけを
+    /// 見送る（廃止に伴う売却は行う。`rule_skip` の skipped_data）。
+    fn data_ready(&self, t: Timestamp) -> bool {
+        let need = self.strategy.warmup_bars().max(1);
+        self.series
+            .get(BTC)
+            .is_some_and(|s| s.close_times.last() == Some(&t) && s.candles.len() >= need)
     }
 
     // ---- 参照 ----

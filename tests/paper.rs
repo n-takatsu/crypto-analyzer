@@ -253,6 +253,8 @@ struct Fixture {
     calls: Rc<Cell<usize>>,
     bid_qty: Rc<Cell<Decimal>>,
     fail_books: Rc<Cell<bool>>,
+    /// ローソク足の取得の回数（取得元への問い合わせ）。
+    fetches: Rc<Cell<usize>>,
     probe: Rc<RefCell<Option<rusqlite::Connection>>>,
     locked: Rc<Cell<usize>>,
     stop: Arc<AtomicBool>,
@@ -275,6 +277,7 @@ fn fixture_with(db: Db) -> Fixture {
         calls: Rc::new(Cell::new(0)),
         bid_qty: Rc::new(Cell::new(dec("0.002"))),
         fail_books: Rc::new(Cell::new(false)),
+        fetches: Rc::new(Cell::new(0)),
         probe: Rc::new(RefCell::new(None)),
         locked: Rc::new(Cell::new(0)),
         stop: Arc::new(AtomicBool::new(false)),
@@ -346,7 +349,7 @@ fn try_run_with(
         now: f.now.clone(),
         fails: f.fails.clone(),
         fail_pair: f.fail_pair.clone(),
-        fetches: Rc::new(Cell::new(0)),
+        fetches: f.fetches.clone(),
         stop_on_fetch: o.stop_on_fetch.map(|n| (n, f.stop.clone())),
         gaps: o.gaps.clone(),
         gaps_from: o.gaps_from,
@@ -1080,4 +1083,178 @@ fn forced_exit_runs_even_when_bars_for_the_decision_are_short() {
         ),
         1
     );
+}
+
+/// 複数の候補を 1 つのデモで動かす（架空の時刻源・足・板）。
+fn run_set(
+    f: &Fixture,
+    candidates: &mut [crypto_analyzer::engine::set::Candidate],
+    ticks: Vec<Timestamp>,
+) -> crypto_analyzer::engine::set::SetResult {
+    let candles = FakeCandles {
+        available: f.available.clone(),
+        now: f.now.clone(),
+        fails: f.fails.clone(),
+        fail_pair: f.fail_pair.clone(),
+        fetches: f.fetches.clone(),
+        stop_on_fetch: None,
+        gaps: vec![],
+        gaps_from: None,
+    };
+    let clock = ScriptClock {
+        ticks,
+        pos: 0,
+        available: f.available.clone(),
+        now: f.now.clone(),
+        hide: None,
+        stop: f.stop.clone(),
+        stop_after: None,
+    };
+    let books = FakeBooks {
+        calls: f.calls.clone(),
+        bid_qty: f.bid_qty.clone(),
+        fail: f.fail_books.clone(),
+        probe: f.probe.clone(),
+        locked: f.locked.clone(),
+        stop_on_book: None,
+    };
+    crypto_analyzer::engine::set::run_paper_set(
+        &f.db,
+        &f.catalog,
+        candidates,
+        PaperOptions {
+            candles: &candles,
+            books: Box::new(books),
+            clock: Some(Box::new(clock)),
+            stop: f.stop.clone(),
+            settle: Duration::ZERO,
+            retries: 0,
+            retry_wait: Duration::ZERO,
+            max_ticks: None,
+            snapshot_levels: 5,
+        },
+    )
+    .unwrap()
+}
+
+fn candidate(label: &str, s: Box<dyn Strategy>) -> crypto_analyzer::engine::set::Candidate {
+    crypto_analyzer::engine::set::Candidate {
+        label: label.into(),
+        strategy: s,
+        cfg: config(),
+    }
+}
+
+#[test]
+fn paper_set_shares_candles_and_books_across_candidates() {
+    // 候補 1 つの場合の取得の回数
+    let one = fixture();
+    let mut cs = vec![candidate("hold", Box::new(HoldStrategy::new("BTC")))];
+    let r = run_set(&one, &mut cs, vec![tick(1), tick(2), tick(3)]);
+    assert_eq!(r.candidates[0].ticks, 3);
+    let (fetches, books) = (one.fetches.get(), one.calls.get());
+    assert!(fetches > 0 && books > 0);
+
+    // 候補 3 つでも、足・板の取得の回数は増えない
+    let f = fixture();
+    let mut cs = vec![
+        candidate("hold", Box::new(HoldStrategy::new("BTC"))),
+        candidate("switch", Box::new(Switch { switch_at: tick(2) })),
+        candidate("eth", Box::new(HoldStrategy::new("ETH"))),
+    ];
+    let r = run_set(&f, &mut cs, vec![tick(1), tick(2), tick(3)]);
+    assert_eq!(f.fetches.get(), fetches);
+    assert_eq!(f.calls.get(), books);
+    // 候補ごとに別の実行として記録し、親に結び付ける
+    assert!(
+        r.candidates
+            .iter()
+            .all(|c| c.status == "finished" && c.ticks == 3)
+    );
+    let children = report::children_of(f.db.conn(), r.parent_run_id).unwrap();
+    assert_eq!(children.len(), 3);
+    for (id, expect) in children.iter().zip(["hold", "switch", "hold"]) {
+        let (mode, strategy, note): (String, String, String) =
+            f.db.conn()
+                .query_row(
+                    "SELECT mode, strategy, note FROM runs WHERE run_id = ?1",
+                    [id],
+                    |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+                )
+                .unwrap();
+        assert_eq!((mode.as_str(), strategy.as_str()), ("paper", expect));
+        assert!(note.starts_with("候補 "), "{note}");
+        assert_eq!(
+            count(
+                &f.db,
+                &format!("SELECT COUNT(*) FROM equity_snapshots WHERE run_id = {id}")
+            ),
+            3
+        );
+    }
+    // 各候補は同じ板でそれぞれ約定を模擬する（BTC を買う候補と ETH を買う候補がある）
+    let pairs: Vec<String> = {
+        let mut stmt =
+            f.db.conn()
+                .prepare("SELECT DISTINCT pair FROM fills ORDER BY pair")
+                .unwrap();
+        stmt.query_map([], |x| x.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    assert_eq!(pairs, vec!["btc_jpy".to_string(), "eth_jpy".to_string()]);
+    // tick(1) に BTC を買った 2 つの候補は同じ板を記録するが、板の集計では 1 件として数える。
+    // もう 1 件は、switch が tick(2) に BTC を売ったときの板（記録は BTC の約定 3 件分）
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT COUNT(*) FROM book_snapshots WHERE pair = 'btc_jpy'"
+        ),
+        3
+    );
+    let st = report::book::book_stats(f.db.conn(), "ex", "btc_jpy", dec("20000")).unwrap();
+    assert_eq!(st.snapshots, 2);
+}
+
+#[test]
+fn failure_of_one_candidate_does_not_stop_the_others() {
+    let mut f = fixture();
+    // 手数料の参照先に、売買ペアのない取引所を指定した候補は判断のたびに失敗する
+    import::import_str(
+        f.db.conn(),
+        "[[exchanges]]\nexchange = \"ex2\"\nname = \"Other\"\n",
+    )
+    .unwrap();
+    f.catalog = Catalog::load(f.db.conn()).unwrap();
+    let mut broken = candidate("broken", Box::new(HoldStrategy::new("BTC")));
+    broken.cfg.fee = FeeMode::Historical {
+        fee_exchange: Some("ex2".into()),
+    };
+    let mut cs = vec![
+        candidate("hold", Box::new(HoldStrategy::new("BTC"))),
+        broken,
+        candidate("eth", Box::new(HoldStrategy::new("ETH"))),
+    ];
+    let r = run_set(&f, &mut cs, vec![tick(1), tick(2)]);
+    let by = |l: &str| r.candidates.iter().find(|c| c.label == l).unwrap();
+    assert_eq!(by("broken").status, "failed");
+    assert!(by("broken").error.is_some());
+    assert_eq!(
+        (by("hold").status.as_str(), by("hold").ticks),
+        ("finished", 2)
+    );
+    assert_eq!(
+        (by("eth").status.as_str(), by("eth").ticks),
+        ("finished", 2)
+    );
+    let status: String =
+        f.db.conn()
+            .query_row(
+                "SELECT status FROM runs WHERE run_id = ?1",
+                [by("broken").run_id.unwrap()],
+                |x| x.get(0),
+            )
+            .unwrap();
+    assert_eq!(status, "failed");
 }

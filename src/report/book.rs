@@ -57,7 +57,8 @@ pub struct BookStats {
     pub insufficient_sell: usize,
 }
 
-/// 取引所・ペアごとに、記録した板を集計する。約定に結び付いた板（`fills.book_snapshot_id`）だけを使う。
+/// 取引所・ペアごとに、記録した板を集計する。約定に結び付いた板（`fills.book_snapshot_id`）だけを使い、
+/// 同じ時刻・内容の板（複数パターンの比較で候補ごとに記録したもの）は 1 件として数える。
 pub fn book_stats(
     conn: &Connection,
     exchange: &str,
@@ -65,7 +66,8 @@ pub fn book_stats(
     notional_jpy: Decimal,
 ) -> Result<BookStats> {
     let mut stmt = conn.prepare(
-        "SELECT b.ts, b.bids_json, b.asks_json FROM book_snapshots b
+        // 複数パターンの比較では、同じ板を候補ごとに記録するので、同じ時刻・内容の板は 1 件として数える
+        "SELECT DISTINCT b.ts, b.bids_json, b.asks_json FROM book_snapshots b
          WHERE b.exchange = ?1 AND b.pair = ?2
            AND EXISTS (SELECT 1 FROM fills f WHERE f.book_snapshot_id = b.snapshot_id)
          ORDER BY b.ts",

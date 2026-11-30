@@ -60,6 +60,14 @@ target/release/crypto-analyzer backtest --config run.local.toml            # [ev
 target/release/crypto-analyzer backtest --config run.rules.local.toml      # 同じ設定に [event_rule] などを加えたもの
 target/release/crypto-analyzer report --run 2                              # 見送りの回数と、イベント期間との切り分けを表示
 target/release/crypto-analyzer compare --rule-peers-of 1
+
+# 10. 複数パターン（順張り・逆張り・BTC 保有など）を同じ期間で並べ、損益とリスクで比べる
+#     比較は参考です。良し悪しの判断や推奨はせず、動いている候補の設定も自動で切り替えません
+target/release/crypto-analyzer backtest --config examples/run.hold_btc.example.toml \
+  --config examples/run.momentum.example.toml --config examples/run.mean_reversion.example.toml
+target/release/crypto-analyzer risk --children-of 10 --window-days 30 --levels 0.1,0.25 --out risk.csv
+# デモでも同時に動かせる（足と板の取得は候補の間で共有する）
+target/release/crypto-analyzer paper --config a.local.toml --config b.local.toml
 ```
 
 データベースの既定の場所は `data/crypto-analyzer.db`（`--db` で変更可）。閲覧ツール（Datasette など）では読み取り専用で開くこと。
@@ -72,4 +80,5 @@ target/release/crypto-analyzer compare --rule-peers-of 1
 - 実装済み（#6）: GMOコイン公開 API からのローソク足取得、取引所ごとの条件ファイルのひな形、取引所・手数料体系だけを変えた実行の比較（`compare --peers-of`、CSV 出力）
 - 実装済み（#12）: 板を使ったデモ運用（`paper`。公開 API の板で約定を模擬し、約定時の板を記録）、記録した板の集計（`book-stats`）
 - 実装済み（#14）: 市場イベントの登録と成績の切り分け（`report`）、予定イベントの前後の売買の見送り・指標からの除外（`[event_rule]`）、異常な値動きの検出による見送り（`[anomaly_rule]`）、ルールの有無だけを変えた実行の比較（`compare --rule-peers-of`）
+- 実装済み（#19）: 逆張り（平均回帰）戦略（`mean_reversion`、パラメータ総当たりにも対応）、複数パターンを並べた実行（`backtest`・`paper` に `--config` を複数指定。デモでは足と板の取得を共有）、リスク指標（日次の変動・下方偏差・最大ドローダウン・最悪の日・直近 N 日）と利用者の閾値によるリスク区分（`risk`）。比較は参考で、設定は自動で切り替えない
 - 予定: ストレスシナリオ（#15）、閲覧ツールの選定と接続（#16）、デモ運用の長期稼働（#17）
