@@ -1,0 +1,886 @@
+//! デモ執行（paper モード）の結合テスト（ネットワークを使わない）。
+//!
+//! 架空の時刻源・ローソク足の取得元・板の取得元を使う。取引所 `ex` と手数料はテスト用の架空の値。
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use rust_decimal::Decimal;
+
+use crypto_analyzer::catalog::{Catalog, import};
+use crypto_analyzer::domain::{Candle, Interval, TimeRange, Timestamp, dec, parse_dec};
+use crypto_analyzer::engine::{Clock, ExecModel, FeeMode, PaperOptions, RunConfig, run_paper};
+use crypto_analyzer::execution::PriceModel;
+use crypto_analyzer::market_data::CandleSource;
+use crypto_analyzer::market_data::book::{BookLevel, BookSource, OrderBook};
+use crypto_analyzer::report;
+use crypto_analyzer::storage::Db;
+use crypto_analyzer::strategy::hold::HoldStrategy;
+use crypto_analyzer::strategy::{CostView, Decision, HoldingView, MarketView, Strategy, Target};
+use crypto_analyzer::{Error, Result};
+
+const HOUR: i64 = 3_600_000;
+
+const CATALOG: &str = r#"
+[[exchanges]]
+exchange = "ex"
+name = "Test exchange"
+
+[[assets]]
+asset = "BTC"
+[[assets]]
+asset = "ETH"
+
+[[instruments]]
+exchange = "ex"
+pair = "eth_jpy"
+base = "ETH"
+min_order_qty = "0.0001"
+qty_step = "0.0001"
+
+[[instruments]]
+exchange = "ex"
+pair = "btc_jpy"
+base = "BTC"
+min_order_qty = "0.0001"
+qty_step = "0.0001"
+
+[[fee_schedules]]
+exchange = "ex"
+effective_from = "2023-01-01"
+maker_rate = "0"
+taker_rate = "0.001"
+
+[[watchlists]]
+name = "main"
+members = [
+  { asset = "BTC", added_at = "2023-01-01" },
+  { asset = "ETH", added_at = "2023-01-01" },
+]
+"#;
+
+fn t0() -> Timestamp {
+    Timestamp::parse("2024-06-01T00:00:00Z").unwrap()
+}
+
+/// 判断時刻 k（k 本目の 1 時間足の確定時刻）。
+fn tick(k: i64) -> Timestamp {
+    t0().plus_ms(k * HOUR)
+}
+
+/// 1 時間足を、確定済みとして見える分だけ返す取得元。`available` は見えている最後の確定時刻。
+struct FakeCandles {
+    available: Rc<Cell<Timestamp>>,
+    /// 現在の判断時刻（この時刻に始まる形成中の足も返す）。
+    now: Rc<Cell<Timestamp>>,
+    fails: Rc<Cell<u32>>,
+    /// このペアの取得は常に失敗させる。
+    fail_pair: Rc<RefCell<Option<String>>>,
+    /// 取得の回数。`stop_on_fetch` 回目の取得で中断の合図を立てる。
+    fetches: Rc<Cell<usize>>,
+    stop_on_fetch: Option<(usize, Arc<AtomicBool>)>,
+}
+
+impl CandleSource for FakeCandles {
+    fn exchange(&self) -> &str {
+        "ex"
+    }
+    fn fetch(&self, pair: &str, interval: Interval, range: TimeRange) -> Result<Vec<Candle>> {
+        self.fetches.set(self.fetches.get() + 1);
+        if let Some((n, stop)) = &self.stop_on_fetch
+            && self.fetches.get() >= *n
+        {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if self.fail_pair.borrow().as_deref() == Some(pair) {
+            return Err(Error::Fetch(format!("{pair} の取得の失敗（テスト）")));
+        }
+        if self.fails.get() > 0 {
+            self.fails.set(self.fails.get() - 1);
+            return Err(Error::Fetch("一時的な通信の失敗（テスト）".into()));
+        }
+        // 確定済みの足に加えて、現在の判断時刻に始まる形成中の足も返す（engine が捨てるはず）
+        let last_open = self.available.get();
+        let forming = self.now.get();
+        Ok((-48..=0)
+            .map(|i| last_open.plus_ms(i * HOUR))
+            .chain(std::iter::once(forming))
+            .map(|open_time| {
+                let i = (open_time.ms() - last_open.ms()) / HOUR;
+                let p = dec("10000000") + Decimal::from(i * 1000);
+                Candle {
+                    open_time,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: dec("1"),
+                }
+            })
+            .filter(|c| range.contains(c.open_time) && interval == Interval::Hour1)
+            .collect())
+    }
+}
+
+/// 最良売り気配 1,000 万円から 1 万円刻みで 0.002 ずつ並ぶ板。買い気配の各段の数量は `bid_qty`。
+struct FakeBooks {
+    calls: Rc<Cell<usize>>,
+    bid_qty: Rc<Cell<Decimal>>,
+    /// 板の取得を失敗させる。
+    fail: Rc<Cell<bool>>,
+    /// 同じ DB ファイルへの別の接続。取得のたびに書き込みを始められるか（ロックがないか）を確かめる。
+    probe: Rc<RefCell<Option<rusqlite::Connection>>>,
+    /// 取得中に DB の書き込みロックが取られていた回数。
+    locked: Rc<Cell<usize>>,
+    /// この回数目の取得で中断の合図を立てる。
+    stop_on_book: Option<(usize, Arc<AtomicBool>)>,
+}
+
+impl BookSource for FakeBooks {
+    fn exchange(&self) -> &str {
+        "ex"
+    }
+    fn order_book(&self, pair: &str) -> Result<OrderBook> {
+        self.calls.set(self.calls.get() + 1);
+        if let Some((n, stop)) = &self.stop_on_book
+            && self.calls.get() >= *n
+        {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(c) = self.probe.borrow().as_ref()
+            && c.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_err()
+        {
+            self.locked.set(self.locked.get() + 1);
+        }
+        if self.fail.get() {
+            return Err(Error::Fetch(format!("{pair} の板の取得の失敗（テスト）")));
+        }
+        let lv = |p: i64, q: Decimal| BookLevel {
+            price: Decimal::from(p),
+            qty: q,
+        };
+        let bid = self.bid_qty.get();
+        OrderBook::new(
+            "ex",
+            pair,
+            Timestamp(1_717_200_000_000 + self.calls.get() as i64),
+            (0..10)
+                .map(|i| lv(10_000_000 + i * 10_000, dec("0.002")))
+                .collect(),
+            (0..10).map(|i| lv(9_990_000 - i * 10_000, bid)).collect(),
+        )
+    }
+}
+
+/// 決めた判断時刻を順に返す時刻源。返すたびに、その時刻の足が見えるようにする（`hide` の時刻は見せない）。
+/// `stop_after` 回返したら中断の合図を立てる。
+struct ScriptClock {
+    ticks: Vec<Timestamp>,
+    pos: usize,
+    available: Rc<Cell<Timestamp>>,
+    now: Rc<Cell<Timestamp>>,
+    hide: Option<Timestamp>,
+    stop: Arc<AtomicBool>,
+    stop_after: Option<usize>,
+}
+
+impl Clock for ScriptClock {
+    fn next_tick(&mut self) -> Option<Timestamp> {
+        if self.stop_after.is_some_and(|n| self.pos >= n) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+        let t = *self.ticks.get(self.pos)?;
+        self.pos += 1;
+        self.now.set(t);
+        if self.hide != Some(t) {
+            // 確定時刻 t の足（開始時刻 t − 1 時間）まで見えるようにする
+            self.available.set(t.plus_ms(-HOUR));
+        }
+        Some(t)
+    }
+}
+
+fn config() -> RunConfig {
+    RunConfig {
+        exchange: "ex".into(),
+        interval: Interval::Hour1,
+        range: TimeRange::new(tick(0), tick(100)).unwrap(),
+        watchlist: "main".into(),
+        initial_jpy: dec("40000"),
+        fee: FeeMode::Historical { fee_exchange: None },
+        exec_model: ExecModel {
+            default: PriceModel {
+                half_spread_rate: dec("0.0005"),
+                slippage_rate: dec("0.0005"),
+            },
+            per_pair: HashMap::new(),
+            delist_slippage_rate: dec("0.02"),
+        },
+        sweep: None,
+        yield_cfg: None,
+        benchmarks: vec!["cash".into()],
+        split_role: None,
+        note: None,
+        code_version: None,
+        unsupported: vec![],
+        parent_run_id: None,
+    }
+}
+
+struct Fixture {
+    db: Db,
+    catalog: Catalog,
+    available: Rc<Cell<Timestamp>>,
+    now: Rc<Cell<Timestamp>>,
+    fails: Rc<Cell<u32>>,
+    fail_pair: Rc<RefCell<Option<String>>>,
+    calls: Rc<Cell<usize>>,
+    bid_qty: Rc<Cell<Decimal>>,
+    fail_books: Rc<Cell<bool>>,
+    probe: Rc<RefCell<Option<rusqlite::Connection>>>,
+    locked: Rc<Cell<usize>>,
+    stop: Arc<AtomicBool>,
+}
+
+fn fixture() -> Fixture {
+    fixture_with(Db::open_in_memory().unwrap())
+}
+
+fn fixture_with(db: Db) -> Fixture {
+    import::import_str(db.conn(), CATALOG).unwrap();
+    let catalog = Catalog::load(db.conn()).unwrap();
+    Fixture {
+        db,
+        catalog,
+        available: Rc::new(Cell::new(tick(0))),
+        now: Rc::new(Cell::new(tick(0))),
+        fails: Rc::new(Cell::new(0)),
+        fail_pair: Rc::new(RefCell::new(None)),
+        calls: Rc::new(Cell::new(0)),
+        bid_qty: Rc::new(Cell::new(dec("0.002"))),
+        fail_books: Rc::new(Cell::new(false)),
+        probe: Rc::new(RefCell::new(None)),
+        locked: Rc::new(Cell::new(0)),
+        stop: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+/// テストごとに変える実行の条件。
+struct Opts {
+    ticks: Vec<Timestamp>,
+    hide: Option<Timestamp>,
+    stop_after: Option<usize>,
+    stop_on_fetch: Option<usize>,
+    stop_on_book: Option<usize>,
+    retries: u32,
+    max_ticks: Option<usize>,
+    snapshot_levels: usize,
+    books_exchange: &'static str,
+    /// 時刻源を渡さず、実時間の時刻源を使う（起動時の取得を通す）。
+    realtime: bool,
+}
+
+impl Opts {
+    fn new(ticks: Vec<Timestamp>) -> Self {
+        Opts {
+            ticks,
+            hide: None,
+            stop_after: None,
+            stop_on_fetch: None,
+            stop_on_book: None,
+            retries: 0,
+            max_ticks: None,
+            snapshot_levels: 5,
+            books_exchange: "ex",
+            realtime: false,
+        }
+    }
+}
+
+/// 取引所の名前を差し替えた板の取得元（取引所の照合のテスト用）。
+struct Renamed(&'static str, FakeBooks);
+
+impl BookSource for Renamed {
+    fn exchange(&self) -> &str {
+        self.0
+    }
+    fn order_book(&self, pair: &str) -> Result<OrderBook> {
+        self.1.order_book(pair)
+    }
+}
+
+fn try_run_with(
+    f: &Fixture,
+    strategy: &mut dyn Strategy,
+    o: Opts,
+) -> Result<crypto_analyzer::engine::RunResult> {
+    let candles = FakeCandles {
+        available: f.available.clone(),
+        now: f.now.clone(),
+        fails: f.fails.clone(),
+        fail_pair: f.fail_pair.clone(),
+        fetches: Rc::new(Cell::new(0)),
+        stop_on_fetch: o.stop_on_fetch.map(|n| (n, f.stop.clone())),
+    };
+    let clock = ScriptClock {
+        ticks: o.ticks,
+        pos: 0,
+        available: f.available.clone(),
+        now: f.now.clone(),
+        hide: o.hide,
+        stop: f.stop.clone(),
+        stop_after: o.stop_after,
+    };
+    let books = FakeBooks {
+        calls: f.calls.clone(),
+        bid_qty: f.bid_qty.clone(),
+        fail: f.fail_books.clone(),
+        probe: f.probe.clone(),
+        locked: f.locked.clone(),
+        stop_on_book: o.stop_on_book.map(|n| (n, f.stop.clone())),
+    };
+    run_paper(
+        &f.db,
+        &f.catalog,
+        strategy,
+        &config(),
+        PaperOptions {
+            candles: &candles,
+            books: Box::new(Renamed(o.books_exchange, books)),
+            clock: if o.realtime {
+                None
+            } else {
+                Some(Box::new(clock))
+            },
+            stop: f.stop.clone(),
+            settle: Duration::ZERO,
+            retries: o.retries,
+            retry_wait: Duration::ZERO,
+            max_ticks: o.max_ticks,
+            snapshot_levels: o.snapshot_levels,
+        },
+    )
+}
+
+fn run(
+    f: &Fixture,
+    ticks: Vec<Timestamp>,
+    hide: Option<Timestamp>,
+    stop_after: Option<usize>,
+    retries: u32,
+) -> crypto_analyzer::engine::RunResult {
+    let mut s = HoldStrategy::new("BTC");
+    try_run_with(
+        f,
+        &mut s,
+        Opts {
+            hide,
+            stop_after,
+            retries,
+            ..Opts::new(ticks)
+        },
+    )
+    .unwrap()
+}
+
+/// `switch_at` より前は BTC、以降は ETH を保有したがる戦略。
+struct Switch {
+    switch_at: Timestamp,
+}
+
+impl Strategy for Switch {
+    fn name(&self) -> &str {
+        "switch"
+    }
+    fn params(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    fn decide(&mut self, m: &MarketView, _h: &HoldingView, _c: &CostView) -> Decision {
+        let a = if m.now() < self.switch_at {
+            "BTC"
+        } else {
+            "ETH"
+        };
+        Decision {
+            target: Target::Hold {
+                asset: a.into(),
+                use_yield: false,
+            },
+            scores: serde_json::json!({}),
+            reason: "switch".into(),
+        }
+    }
+}
+
+fn count(db: &Db, sql: &str) -> i64 {
+    db.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn paper_run_fills_on_the_book_and_records_snapshots() {
+    let f = fixture();
+    let r = run(&f, vec![tick(1), tick(2), tick(3)], None, None, 0);
+    assert_eq!((r.ticks, r.skipped, r.status), (3, 0, "finished"));
+
+    let (mode, status): (String, String) =
+        f.db.conn()
+            .query_row(
+                "SELECT mode, status FROM runs WHERE run_id = ?1",
+                [r.run_id],
+                |x| Ok((x.get(0)?, x.get(1)?)),
+            )
+            .unwrap();
+    assert_eq!((mode.as_str(), status.as_str()), ("paper", "finished"));
+
+    // 最初の判断で 1 回だけ買う。板の 1 段目 0.002 BTC（1,000 万円）と 2 段目 0.0019 BTC（1,001 万円）
+    let (qty, price, ref_price, fee): (String, String, String, String) =
+        f.db.conn()
+            .query_row(
+                "SELECT qty, price, ref_price, fee_jpy FROM fills",
+                [],
+                |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)),
+            )
+            .unwrap();
+    let (qty, price) = (parse_dec(&qty).unwrap(), parse_dec(&price).unwrap());
+    assert_eq!(qty, dec("0.0039"));
+    assert_eq!(parse_dec(&ref_price).unwrap(), dec("10000000"));
+    let notional = dec("20000") + dec("0.0019") * dec("10010000");
+    assert_eq!((price * qty).round_dp(6), notional);
+    assert!(price * qty + parse_dec(&fee).unwrap() <= dec("40000"));
+
+    // 約定 1 件に板 1 件（上位 5 段）
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM book_snapshots"), 1);
+    let asks: String =
+        f.db.conn()
+            .query_row("SELECT asks_json FROM book_snapshots", [], |x| x.get(0))
+            .unwrap();
+    assert_eq!(OrderBook::levels_from_json(&asks).unwrap().len(), 5);
+    // 板は判断時刻ごとに、売買しうるペア（BTC・ETH）の分を先に取得する: 3 回 × 2 ペア
+    assert_eq!(f.calls.get(), 6);
+
+    // 判断時刻ごとに残高を記録し、形成中の足は保存しない
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM equity_snapshots"), 3);
+    let max_open: i64 =
+        f.db.conn()
+            .query_row("SELECT MAX(open_time) FROM candles", [], |x| x.get(0))
+            .unwrap();
+    assert_eq!(max_open, tick(2).ms());
+
+    // 記録した板の集計
+    let st = report::book::book_stats(f.db.conn(), "ex", "btc_jpy", dec("20000")).unwrap();
+    assert_eq!(st.snapshots, 1);
+    let hs = st.half_spread.unwrap();
+    assert_eq!(hs.median, dec("5000") / dec("9995000"));
+    // 2 万円の買いは 1 段目 0.002 BTC でちょうど消化できるので滑りは 0
+    assert_eq!(st.buy_slippage.unwrap().median, Decimal::ZERO);
+    let text = report::book::book_stats_text(&st);
+    assert!(text.contains("ex btc_jpy の板: 1 件"), "{text}");
+}
+
+#[test]
+fn missing_candles_skip_the_tick_after_retries() {
+    let f = fixture();
+    // 2 回目の判断時刻の足がいつまでも出ない
+    let r = run(&f, vec![tick(1), tick(2), tick(3)], Some(tick(2)), None, 2);
+    assert_eq!((r.ticks, r.skipped), (2, 1));
+    let ts: Vec<i64> = {
+        let mut stmt =
+            f.db.conn()
+                .prepare("SELECT ts FROM equity_snapshots ORDER BY ts")
+                .unwrap();
+        stmt.query_map([], |x| x.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    assert_eq!(ts, vec![tick(1).ms(), tick(3).ms()]);
+}
+
+#[test]
+fn transient_fetch_errors_are_retried() {
+    let f = fixture();
+    f.fails.set(2);
+    let r = run(&f, vec![tick(1)], None, None, 3);
+    assert_eq!((r.ticks, r.skipped), (1, 0));
+}
+
+#[test]
+fn stop_signal_aborts_the_run() {
+    let f = fixture();
+    let r = run(&f, vec![tick(1), tick(2), tick(3)], None, Some(1), 0);
+    assert_eq!((r.ticks, r.status), (1, "aborted"));
+    let status: String =
+        f.db.conn()
+            .query_row(
+                "SELECT status FROM runs WHERE run_id = ?1",
+                [r.run_id],
+                |x| x.get(0),
+            )
+            .unwrap();
+    assert_eq!(status, "aborted");
+}
+
+#[test]
+fn partial_sell_defers_the_switch_buy() {
+    let f = fixture();
+    // 買い気配は各段 0.0001 しかない（10 段で 0.001）ので、0.0039 BTC の売りは一部しか約定しない
+    f.bid_qty.set(dec("0.0001"));
+    let mut s = Switch { switch_at: tick(2) };
+    let r = try_run_with(&f, &mut s, Opts::new(vec![tick(1), tick(2)])).unwrap();
+    assert_eq!(r.ticks, 2);
+    let sides: Vec<(String, String, String)> = {
+        let mut stmt =
+            f.db.conn()
+                .prepare("SELECT pair, side, qty FROM fills ORDER BY fill_id")
+                .unwrap();
+        stmt.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    // 1 回目に BTC を買い、2 回目は 0.001 BTC だけ売れて ETH は買わない
+    assert_eq!(sides.len(), 2, "{sides:?}");
+    assert_eq!(
+        (sides[1].0.as_str(), sides[1].1.as_str()),
+        ("btc_jpy", "sell")
+    );
+    assert_eq!(parse_dec(&sides[1].2).unwrap(), dec("0.001"));
+    // 約定には根拠にした板が結び付く
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT COUNT(*) FROM fills f JOIN book_snapshots b ON b.snapshot_id = f.book_snapshot_id"
+        ),
+        2
+    );
+}
+
+#[test]
+fn failed_fetch_of_another_asset_does_not_block_the_tick() {
+    let f = fixture();
+    *f.fail_pair.borrow_mut() = Some("eth_jpy".into());
+    // ETH の足が取れなくても、BTC が揃えば判断する（ETH は購入対象にしない）
+    let mut s = Switch { switch_at: tick(1) };
+    let r = try_run_with(&f, &mut s, Opts::new(vec![tick(1)])).unwrap();
+    assert_eq!((r.ticks, r.skipped), (1, 0));
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM fills"), 0);
+    let universe: String =
+        f.db.conn()
+            .query_row("SELECT universe_json FROM decisions", [], |x| x.get(0))
+            .unwrap();
+    assert_eq!(universe, r#"["BTC"]"#);
+}
+
+#[test]
+fn stored_forming_candle_does_not_hide_the_tick() {
+    use crypto_analyzer::storage::candles::upsert_candles;
+    let f = fixture();
+    // CSV の末尾などで、判断時刻 tick(1) に始まる形成中の足が DB に入っている
+    let forming = Candle {
+        open_time: tick(1),
+        open: dec("1"),
+        high: dec("1"),
+        low: dec("1"),
+        close: dec("1"),
+        volume: dec("1"),
+    };
+    upsert_candles(
+        f.db.conn(),
+        "ex",
+        "btc_jpy",
+        Interval::Hour1,
+        &[forming],
+        "csv",
+        Timestamp(0),
+    )
+    .unwrap();
+    let r = run(&f, vec![tick(1)], None, None, 0);
+    assert_eq!((r.ticks, r.skipped), (1, 0));
+}
+
+#[test]
+fn stop_while_waiting_for_data_is_not_counted_as_skipped() {
+    let f = fixture();
+    let mut s = HoldStrategy::new("BTC");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            // tick(2) の足が出ないまま待っている間（3 回目の取得）に中断の合図
+            hide: Some(tick(2)),
+            retries: 5,
+            stop_on_fetch: Some(3),
+            ..Opts::new(vec![tick(1), tick(2), tick(3)])
+        },
+    )
+    .unwrap();
+    assert_eq!((r.ticks, r.skipped, r.status), (1, 0, "aborted"));
+}
+
+#[test]
+fn invalid_options_are_rejected() {
+    let f = fixture();
+    let mut s = HoldStrategy::new("BTC");
+    let e = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            books_exchange: "other",
+            ..Opts::new(vec![tick(1)])
+        },
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("一致しません"), "{e}");
+    for o in [
+        Opts {
+            max_ticks: Some(0),
+            ..Opts::new(vec![tick(1)])
+        },
+        Opts {
+            snapshot_levels: 0,
+            ..Opts::new(vec![tick(1)])
+        },
+    ] {
+        assert!(try_run_with(&f, &mut s, o).is_err());
+    }
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM runs"), 0);
+}
+
+#[test]
+fn stop_before_startup_fetch_does_not_fetch() {
+    let f = fixture();
+    f.stop.store(true, Ordering::SeqCst);
+    let mut s = HoldStrategy::new("BTC");
+    let e = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            realtime: true,
+            retries: 3,
+            ..Opts::new(vec![])
+        },
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("中断"), "{e}");
+    // 取得していないので足は保存されず、実行も登録されない
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM candles"), 0);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM runs"), 0);
+}
+
+#[test]
+fn unreadable_stored_candle_fails_the_run_instead_of_skipping() {
+    let f = fixture();
+    // 解釈できない値の行。実行の準備は期間の開始の 2 本前から読み、判断時刻 tick(0) の取り直しは
+    // 3 本前から読むので、開始時刻 tick(-3) の行は取り直しでだけ読む。
+    // 保存元が違う確定済みの行（確定後に保存）なので、取得した足で上書きされない
+    f.db.conn()
+        .execute(
+            "INSERT INTO candles (exchange, pair, interval, open_time, open, high, low, close, volume, source, fetched_at)
+             VALUES ('ex', 'btc_jpy', '1hour', ?1, 'x', 'x', 'x', 'x', 'x', 'test', ?2)",
+            [tick(-3).ms(), tick(50).ms()],
+        )
+        .unwrap();
+    let mut s = HoldStrategy::new("BTC");
+    let e = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            retries: 3,
+            ..Opts::new(vec![tick(0)])
+        },
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("解釈できません"), "{e}");
+    let status: String =
+        f.db.conn()
+            .query_row("SELECT status FROM runs", [], |x| x.get(0))
+            .unwrap();
+    assert_eq!(status, "failed");
+}
+
+fn candle_at(open_time: Timestamp, price: &str) -> Candle {
+    Candle {
+        open_time,
+        open: dec(price),
+        high: dec(price),
+        low: dec(price),
+        close: dec(price),
+        volume: dec("1"),
+    }
+}
+
+fn stored(db: &Db, pair: &str, open_time: Timestamp) -> (String, String) {
+    db.conn()
+        .query_row(
+            "SELECT close, source FROM candles WHERE pair = ?1 AND open_time = ?2",
+            rusqlite::params![pair, open_time.ms()],
+            |x| Ok((x.get(0)?, x.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn refresh_keeps_imported_closed_candles_but_replaces_forming_ones() {
+    use crypto_analyzer::storage::candles::upsert_candles;
+    let f = fixture();
+    // BTC: 確定後に CSV で取り込んだ足（tick(1) に確定、取り込みは tick(5)）
+    upsert_candles(
+        f.db.conn(),
+        "ex",
+        "btc_jpy",
+        Interval::Hour1,
+        &[candle_at(tick(0), "12345")],
+        "csv",
+        tick(5),
+    )
+    .unwrap();
+    // ETH: 形成中に CSV で取り込んだ足（tick(1) に確定、取り込みは確定前）
+    upsert_candles(
+        f.db.conn(),
+        "ex",
+        "eth_jpy",
+        Interval::Hour1,
+        &[candle_at(tick(0), "1")],
+        "csv",
+        tick(0).plus_ms(HOUR / 2),
+    )
+    .unwrap();
+    let r = run(&f, vec![tick(1)], None, None, 0);
+    assert_eq!((r.ticks, r.skipped), (1, 0));
+    // 確定済みの取り込み値は残し、形成中だった値は取引所の確定値で置き換える
+    assert_eq!(
+        stored(&f.db, "btc_jpy", tick(0)),
+        ("12345".into(), "csv".into())
+    );
+    assert_eq!(
+        stored(&f.db, "eth_jpy", tick(0)),
+        ("10000000".into(), "ex_paper".into())
+    );
+}
+
+#[test]
+fn books_are_fetched_outside_the_write_transaction() {
+    let path = std::env::temp_dir().join(format!(
+        "crypto-analyzer-paper-lock-{}.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let f = fixture_with(Db::open(&path).unwrap());
+    let probe = rusqlite::Connection::open(&path).unwrap();
+    probe.busy_timeout(Duration::ZERO).unwrap();
+    *f.probe.borrow_mut() = Some(probe);
+    let r = run(&f, vec![tick(1), tick(2)], None, None, 0);
+    assert_eq!((r.ticks, r.status), (2, "finished"));
+    assert!(f.calls.get() > 0);
+    // 板の取得中に、DB の書き込みロックを持っていない
+    assert_eq!(f.locked.get(), 0);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM fills"), 1);
+    f.probe.borrow_mut().take();
+    drop(f);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn failed_book_fetch_rejects_the_order_without_failing_the_run() {
+    let f = fixture();
+    f.fail_books.set(true);
+    let r = run(&f, vec![tick(1)], None, None, 0);
+    assert_eq!((r.ticks, r.status), (1, "finished"));
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM fills"), 0);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM book_snapshots"), 0);
+    let reason: String =
+        f.db.conn()
+            .query_row("SELECT reject_reason FROM orders", [], |x| x.get(0))
+            .unwrap();
+    assert!(reason.contains("板を取得できませんでした"), "{reason}");
+}
+
+#[test]
+fn ticks_after_the_configured_range_end_the_run() {
+    let f = fixture();
+    // 設定の期間は tick(100) まで。外から渡した時刻源が期間外の判断時刻を返しても扱わない
+    let r = run(&f, vec![tick(1), tick(101), tick(102)], None, None, 0);
+    assert_eq!((r.ticks, r.skipped, r.status), (1, 0, "finished"));
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM decisions"), 1);
+}
+
+#[test]
+fn refresh_does_not_overwrite_candles_saved_by_fetch() {
+    use crypto_analyzer::storage::candles::upsert_candles;
+    let f = fixture();
+    // `fetch` コマンドで保存した確定済みの足（保存元 ex_public、確定後に保存）
+    upsert_candles(
+        f.db.conn(),
+        "ex",
+        "btc_jpy",
+        Interval::Hour1,
+        &[candle_at(tick(0), "12345")],
+        "ex_public",
+        tick(5),
+    )
+    .unwrap();
+    let r = run(&f, vec![tick(1)], None, None, 0);
+    assert_eq!(r.ticks, 1);
+    assert_eq!(
+        stored(&f.db, "btc_jpy", tick(0)),
+        ("12345".into(), "ex_public".into())
+    );
+    // デモが保存した足は別の保存元になる
+    assert_eq!(stored(&f.db, "btc_jpy", tick(-1)).1, "ex_paper".to_string());
+}
+
+#[test]
+fn only_books_of_filled_orders_are_recorded_and_counted() {
+    let f = fixture();
+    // 買い気配がない: 1 回目の BTC の買いは約定し、2 回目の乗り換えの売りは約定しない
+    f.bid_qty.set(Decimal::ZERO);
+    let mut s = Switch { switch_at: tick(2) };
+    let r = try_run_with(&f, &mut s, Opts::new(vec![tick(1), tick(2)])).unwrap();
+    assert_eq!(r.ticks, 2);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM orders"), 2);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM fills"), 1);
+    // 約定しなかった売りの板は記録しない
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM book_snapshots"), 1);
+
+    // 約定に結び付かない板（以前の実行で記録されたものなど）は集計に含めない
+    let book = OrderBook::new(
+        "ex",
+        "btc_jpy",
+        Timestamp(0),
+        vec![BookLevel {
+            price: dec("20000000"),
+            qty: dec("1"),
+        }],
+        vec![BookLevel {
+            price: dec("1"),
+            qty: dec("1"),
+        }],
+    )
+    .unwrap();
+    crypto_analyzer::recorder::insert_book_snapshot(f.db.conn(), &book).unwrap();
+    let st = report::book::book_stats(f.db.conn(), "ex", "btc_jpy", dec("20000")).unwrap();
+    assert_eq!(st.snapshots, 1);
+}
+
+#[test]
+fn stop_during_book_prefetch_does_not_process_the_tick() {
+    let f = fixture();
+    let mut s = HoldStrategy::new("BTC");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            // 最初の板の取得中に中断の合図。残りのペアは取得せず、この判断時刻は処理しない
+            stop_on_book: Some(1),
+            ..Opts::new(vec![tick(1), tick(2)])
+        },
+    )
+    .unwrap();
+    assert_eq!((r.ticks, r.status), (0, "aborted"));
+    assert_eq!(f.calls.get(), 1);
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM decisions"), 0);
+}

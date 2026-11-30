@@ -3,6 +3,9 @@
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -11,7 +14,7 @@ use crypto_analyzer::catalog::{Catalog, import};
 use crypto_analyzer::config::RunFile;
 use crypto_analyzer::domain::{Interval, TimeRange, Timestamp, parse_dec};
 use crypto_analyzer::engine::grid::run_grid;
-use crypto_analyzer::engine::run_backtest;
+use crypto_analyzer::engine::{PaperOptions, run_backtest, run_paper};
 use crypto_analyzer::market_data;
 use crypto_analyzer::report;
 use crypto_analyzer::storage::{Db, candles::upsert_candles};
@@ -73,6 +76,43 @@ enum Command {
         /// 実行設定ファイル（TOML）
         #[arg(long)]
         config: PathBuf,
+    },
+    /// デモ運用（paper モード）: 実時間で判断し、公開 API の板で約定を模擬する（API キー不要）
+    ///
+    /// 実行設定の [run] の from / to は使わず、起動時から --until（省略時は中断するまで）動く。
+    /// Ctrl+C で中断すると、実行の状態を aborted にして終える。
+    Paper {
+        /// 実行設定ファイル（TOML）
+        #[arg(long)]
+        config: PathBuf,
+        /// この時刻を過ぎたら終える（YYYY-MM-DD は JST の 0 時、または RFC 3339）
+        #[arg(long)]
+        until: Option<String>,
+        /// 処理する判断時刻の上限（動作確認用）
+        #[arg(long)]
+        max_ticks: Option<usize>,
+        /// 足の確定時刻から取得を始めるまでに待つ秒数
+        #[arg(long, default_value_t = 30)]
+        settle_secs: u64,
+        /// 足が揃わないときの再試行回数
+        #[arg(long, default_value_t = 10)]
+        retries: u32,
+        /// 再試行の間隔（秒）
+        #[arg(long, default_value_t = 30)]
+        retry_secs: u64,
+        /// 約定ごとに記録する板の段数
+        #[arg(long, default_value_t = 50)]
+        snapshot_levels: usize,
+    },
+    /// デモ運用で記録した板から、半スプレッド率と成行の滑り率を集計する
+    BookStats {
+        #[arg(long)]
+        exchange: String,
+        #[arg(long)]
+        pair: String,
+        /// 滑り率を計算する約定金額（円）
+        #[arg(long, default_value = "50000")]
+        notional: String,
     },
     /// パラメータを総当たりで実行する（探索用・確認用の期間を分けて実行）
     Grid {
@@ -213,6 +253,89 @@ fn main() -> Result<()> {
             let r = run_backtest(&db, &catalog, strategy.as_mut(), &cfg)?;
             println!("実行 {} を記録しました（判断 {} 回）\n", r.run_id, r.ticks);
             print!("{}", report::summary(db.conn(), r.run_id)?);
+        }
+        Command::Paper {
+            config,
+            until,
+            max_ticks,
+            settle_secs,
+            retries,
+            retry_secs,
+            snapshot_levels,
+        } => {
+            let db = Db::open(&cli.db)?;
+            let text = std::fs::read_to_string(&config)
+                .with_context(|| format!("{} を読めません", config.display()))?;
+            let file = RunFile::parse(&text)?;
+            if file.grid.is_some() || file.split.is_some() {
+                bail!("[grid] / [split] を含む設定ファイルはデモ運用に使えません");
+            }
+            let mut cfg =
+                file.to_run_config(option_env!("CRYPTO_ANALYZER_GIT_HASH").map(str::to_string))?;
+            if cfg.split_role.is_some() {
+                bail!("デモ運用では split_role を指定できません");
+            }
+            let now = Timestamp(chrono::Utc::now().timestamp_millis());
+            let to = match until.as_deref() {
+                Some(u) => Timestamp::parse(u)?,
+                // 期限なし（中断するまで）
+                None => now.plus_ms(100 * 366 * 86_400_000),
+            };
+            cfg.range = TimeRange::new(now, to)
+                .context("--until には現在より後の時刻を指定してください")?;
+            let mut strategy = file.build_strategy()?;
+            let catalog = Catalog::load(db.conn())?;
+            let candles = market_data::public_source(&cfg.exchange)?;
+            let books = market_data::public_book_source(&cfg.exchange)?;
+            let stop = Arc::new(AtomicBool::new(false));
+            {
+                let stop = stop.clone();
+                ctrlc::set_handler(move || {
+                    eprintln!("中断の合図を受け取りました。次の区切りで終了します");
+                    stop.store(true, Ordering::SeqCst);
+                })
+                .context("Ctrl+C の受け付けを設定できません")?;
+            }
+            eprintln!(
+                "デモ運用を開始します（{} {}、{}）。Ctrl+C で中断できます",
+                cfg.exchange,
+                cfg.interval.as_str(),
+                match until {
+                    Some(_) => format!("{} まで", to.to_jst_string()),
+                    None => "中断するまで".to_string(),
+                }
+            );
+            let r = run_paper(
+                &db,
+                &catalog,
+                strategy.as_mut(),
+                &cfg,
+                PaperOptions {
+                    candles: candles.as_ref(),
+                    books,
+                    clock: None,
+                    stop,
+                    settle: Duration::from_secs(settle_secs),
+                    retries,
+                    retry_wait: Duration::from_secs(retry_secs),
+                    max_ticks,
+                    snapshot_levels,
+                },
+            )?;
+            println!(
+                "実行 {} を {} で終えました（判断 {} 回、足が揃わず見送り {} 回）\n",
+                r.run_id, r.status, r.ticks, r.skipped
+            );
+            print!("{}", report::summary(db.conn(), r.run_id)?);
+        }
+        Command::BookStats {
+            exchange,
+            pair,
+            notional,
+        } => {
+            let db = Db::open(&cli.db)?;
+            let st = report::book::book_stats(db.conn(), &exchange, &pair, parse_dec(&notional)?)?;
+            print!("{}", report::book::book_stats_text(&st));
         }
         Command::Grid { config, out } => {
             let db = Db::open(&cli.db)?;

@@ -30,6 +30,7 @@ use chrono::{Datelike, Duration as ChronoDuration};
 use serde::Deserialize;
 
 use super::CandleSource;
+use super::book::{BookLevel, BookSource, OrderBook};
 use crate::domain::{Candle, Interval, TimeRange, Timestamp, parse_dec};
 use crate::{Error, Result};
 
@@ -240,6 +241,80 @@ fn aligned(c: &Candle, interval: Interval) -> bool {
     !interval.is_hourly_or_shorter() || c.open_time.ms() % interval.duration_ms() == 0
 }
 
+#[derive(Deserialize)]
+struct BookEnvelope {
+    status: i64,
+    #[serde(default)]
+    data: Option<BookData>,
+    #[serde(default)]
+    messages: Vec<Message>,
+}
+
+#[derive(Deserialize)]
+struct BookData {
+    asks: Vec<BookEntry>,
+    bids: Vec<BookEntry>,
+}
+
+#[derive(Deserialize)]
+struct BookEntry {
+    price: String,
+    size: String,
+}
+
+/// 板情報（`GET /public/v1/orderbooks?symbol=BTC`）の応答を解釈する。
+///
+/// 応答 `{"status":0,"data":{"asks":[{"price":"..","size":".."}],"bids":[..],"symbol":"BTC"},"responsetime":".."}`
+/// （公式ドキュメントと実際の応答で確認。2026-11-30、上位 500 段）。
+pub fn parse_orderbooks(body: &str, pair: &str, ts: Timestamp) -> Result<OrderBook> {
+    let env: BookEnvelope = serde_json::from_str(body)?;
+    if env.status != 0 {
+        let msg = env
+            .messages
+            .iter()
+            .map(|m| format!("{} {}", m.message_code, m.message_string))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::Fetch(format!(
+            "GMOコインがエラーを返しました（status {}: {msg}）",
+            env.status
+        )));
+    }
+    let d = env
+        .data
+        .ok_or_else(|| Error::Parse("GMOコインの板の応答に data がありません".into()))?;
+    let conv = |v: Vec<BookEntry>| -> Result<Vec<BookLevel>> {
+        v.into_iter()
+            .map(|e| {
+                Ok(BookLevel {
+                    price: parse_dec(&e.price)?,
+                    qty: parse_dec(&e.size)?,
+                })
+            })
+            .collect()
+    };
+    OrderBook::new(EXCHANGE_ID, pair, ts, conv(d.asks)?, conv(d.bids)?)
+}
+
+impl BookSource for GmoCoinPublic {
+    fn exchange(&self) -> &str {
+        EXCHANGE_ID
+    }
+
+    fn order_book(&self, pair: &str) -> Result<OrderBook> {
+        let symbol = symbol_for_pair(pair)?;
+        let body = self.get(&format!(
+            "{}/public/v1/orderbooks?symbol={symbol}",
+            self.base_url
+        ))?;
+        parse_orderbooks(
+            &body,
+            pair,
+            Timestamp(chrono::Utc::now().timestamp_millis()),
+        )
+    }
+}
+
 impl CandleSource for GmoCoinPublic {
     fn exchange(&self) -> &str {
         EXCHANGE_ID
@@ -296,6 +371,18 @@ mod tests {
         assert_eq!(candles[0].open, dec("6010000"));
         assert_eq!(candles[2].close, dec("6160000"));
         assert_eq!(candles[1].volume, dec("75.1234"));
+    }
+
+    #[test]
+    fn parse_recorded_orderbooks() {
+        // 実際の応答（2026-11-30 取得、上位 8 段に切り詰め）
+        let body = include_str!("../../tests/fixtures/gmocoin_orderbooks_btc.json");
+        let b = parse_orderbooks(body, "btc_jpy", Timestamp(1)).unwrap();
+        assert_eq!((b.asks.len(), b.bids.len()), (8, 8));
+        assert_eq!(b.best_ask(), Some(dec("9627520")));
+        assert_eq!(b.best_bid(), Some(dec("9627519")));
+        assert_eq!(b.exchange, EXCHANGE_ID);
+        assert!(parse_orderbooks(r#"{"status":5,"messages":[{"message_code":"ERR-5201","message_string":"MAINTENANCE."}]}"#, "btc_jpy", Timestamp(1)).is_err());
     }
 
     #[test]

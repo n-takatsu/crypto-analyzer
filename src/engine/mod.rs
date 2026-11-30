@@ -8,6 +8,9 @@ pub mod config;
 pub mod grid;
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use rust_decimal::Decimal;
@@ -20,15 +23,21 @@ use crate::domain::{
     Timestamp, fmt_dec,
 };
 use crate::execution::backtest::BacktestExecutor;
+use crate::execution::paper::PaperExecutor;
 use crate::execution::planner::{PlanStep, plan};
 use crate::execution::{ExecContext, Executor, PriceModel};
+use crate::market_data::CandleSource;
+use crate::market_data::book::BookSource;
 use crate::portfolio::{LotPurpose, Portfolio, YieldLot};
 use crate::recorder::{self, CostRefs, DecisionRecord, EquityRecord, RunRecord, YieldEventRecord};
-use crate::storage::{Db, candles::load_candles};
+use crate::storage::{
+    Db,
+    candles::{load_candles, store_refreshed_candles},
+};
 use crate::strategy::{CostView, HoldingView, MarketView, Strategy, Target};
 use crate::{Error, Result};
 
-pub use clock::{Clock, HistoricalClock};
+pub use clock::{Clock, HistoricalClock, RealtimeClock};
 pub use config::{ExecModel, FeeMode, OnExit, RunConfig, SweepConfig, YieldConfig};
 
 const BTC: &str = "BTC";
@@ -42,7 +51,33 @@ fn floor8(d: Decimal) -> Decimal {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunResult {
     pub run_id: i64,
+    /// 処理した判断時刻の数。
     pub ticks: usize,
+    /// 判断に使う足が揃わず見送った判断時刻の数（デモのみ）。
+    pub skipped: usize,
+    /// 実行の最終状態（`finished` または `aborted`）。
+    pub status: &'static str,
+}
+
+/// デモ執行（paper モード）の設定（docs/architecture.md §6）。
+pub struct PaperOptions<'a> {
+    /// ローソク足の取得元（公開 API）。判断時刻ごとに直近の足を取り直す。
+    pub candles: &'a dyn CandleSource,
+    /// 板情報の取得元（公開 API）。約定価格の根拠に使う。
+    pub books: Box<dyn BookSource>,
+    /// 時刻源。`None` なら、取得済みの最新の足から `RealtimeClock` を作る。
+    pub clock: Option<Box<dyn Clock + 'a>>,
+    /// 中断の合図（Ctrl+C など）。立つと、その時点で実行を `aborted` にして終える。
+    pub stop: Arc<AtomicBool>,
+    /// 足の確定時刻から、取得を始めるまでに待つ時間（`RealtimeClock` を作る場合）。
+    pub settle: Duration,
+    /// 判断に使う足が揃わないときの再試行回数と間隔。
+    pub retries: u32,
+    pub retry_wait: Duration,
+    /// 処理する判断時刻の上限（見送りは数えない）。
+    pub max_ticks: Option<usize>,
+    /// `book_snapshots` に保存する板の段数。
+    pub snapshot_levels: usize,
 }
 
 struct Series {
@@ -83,6 +118,120 @@ pub fn run_backtest(
     strategy: &mut dyn Strategy,
     cfg: &RunConfig,
 ) -> Result<RunResult> {
+    validate(cfg)?;
+    let mut runner = Runner::prepare(db.conn(), catalog, strategy, cfg, true)?;
+    runner.run(None)
+}
+
+/// デモ執行（paper モード）で実行し、結果を DB に記録する。
+///
+/// バックテストと同じ実行ループで、時刻源・執行・データの取り直しだけを差し替える。
+/// 約定は公開 API の板で模擬し（`PaperExecutor`）、約定の瞬間の板を `book_snapshots` に記録する。
+/// 比較基準は仮想の保有なので、最新の終値に約定モデルを当てて評価する。
+pub fn run_paper(
+    db: &Db,
+    catalog: &Catalog,
+    strategy: &mut dyn Strategy,
+    cfg: &RunConfig,
+    mut opts: PaperOptions<'_>,
+) -> Result<RunResult> {
+    validate(cfg)?;
+    if cfg.split_role.is_some() || cfg.parent_run_id.is_some() {
+        return Err(Error::Invalid(
+            "デモ執行では探索用・確認用の区別やパラメータ総当たりは使えません".into(),
+        ));
+    }
+    // 別の取引所の足・板で、この取引所の行を上書きしたり約定させたりしない
+    for (what, ex) in [
+        ("ローソク足", opts.candles.exchange()),
+        ("板", opts.books.exchange()),
+    ] {
+        if ex != cfg.exchange {
+            return Err(Error::Invalid(format!(
+                "{what}の取得元の取引所 {ex} が実行設定の取引所 {} と一致しません",
+                cfg.exchange
+            )));
+        }
+    }
+    if opts.max_ticks == Some(0) {
+        return Err(Error::Invalid(
+            "判断時刻の上限（max_ticks）は 1 以上にしてください".into(),
+        ));
+    }
+    if opts.snapshot_levels == 0 {
+        return Err(Error::Invalid(
+            "記録する板の段数（snapshot_levels）は 1 以上にしてください".into(),
+        ));
+    }
+    let books = std::mem::replace(&mut opts.books, Box::new(NoBooks));
+    let mut executor = PaperExecutor::new(books);
+    executor.snapshot_levels = opts.snapshot_levels;
+    let mut runner = Runner::prepare(db.conn(), catalog, strategy, cfg, false)?;
+    runner.executor = Box::new(executor);
+    runner.run(Some(opts))
+}
+
+/// `PaperOptions` から板の取得元を取り出した後の置き場所（呼ばれない）。
+struct NoBooks;
+
+impl BookSource for NoBooks {
+    fn exchange(&self) -> &str {
+        ""
+    }
+    fn order_book(&self, pair: &str) -> Result<crate::market_data::book::OrderBook> {
+        Err(Error::Invalid(format!("{pair} の板の取得元がありません")))
+    }
+}
+
+/// デモで判断時刻の足を待った結果。
+enum DataStatus {
+    Ready,
+    Missing,
+    Stopped,
+}
+
+/// 再試行すれば直る見込みのあるエラー（通信・応答の解析）か。DB のエラーなどは再試行しない。
+fn is_retryable(e: &Error) -> bool {
+    matches!(e, Error::Fetch(_) | Error::Parse(_))
+}
+
+/// 売却できる最小の保有量（これ未満は端数）。
+///
+/// 執行は数量を `qty_step` に切り捨ててから `min_order_qty` と比べるので、
+/// `min_order_qty` を刻みに切り上げた値と 1 刻みの大きい方になる。保有量がこれ以上なら、
+/// 切り捨てた数量も最小注文数量以上になる。どちらも未登録なら `None`（0 を超えれば売却できる）。
+fn sell_threshold_of(min_order_qty: Option<Decimal>, qty_step: Option<Decimal>) -> Option<Decimal> {
+    let Some(step) = qty_step.filter(|s| *s > Decimal::ZERO) else {
+        return min_order_qty;
+    };
+    let min = min_order_qty.unwrap_or_default();
+    // 割り算の丸めで 1 刻み多く切り上がった場合は戻す（「min 以上の最小の step の倍数」）
+    let mut r = (min / step).ceil() * step;
+    while r - step >= min {
+        r -= step;
+    }
+    while r < min {
+        r += step;
+    }
+    Some(step.max(r))
+}
+
+/// `wait` だけ待つ。中断の合図があれば途中でやめて false を返す。
+fn sleep_unless_stopped(wait: Duration, stop: &AtomicBool) -> bool {
+    let end = std::time::Instant::now() + wait;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return true;
+        }
+        std::thread::sleep((end - now).min(Duration::from_millis(200)));
+    }
+}
+
+fn validate(cfg: &RunConfig) -> Result<()> {
     if !cfg.unsupported.is_empty() {
         return Err(Error::Unsupported(format!(
             "次の設定はまだ実装されていません: {}",
@@ -100,8 +249,7 @@ pub fn run_backtest(
     if cfg.initial_jpy <= Decimal::ZERO {
         return Err(Error::Invalid("元手は 0 より大きくしてください".into()));
     }
-    let mut runner = Runner::prepare(db.conn(), catalog, strategy, cfg)?;
-    runner.run()
+    Ok(())
 }
 
 struct Runner<'a> {
@@ -112,7 +260,9 @@ struct Runner<'a> {
     watchlist_id: i64,
     series: HashMap<Asset, Series>,
     ticks: Vec<Timestamp>,
-    executor: BacktestExecutor,
+    executor: Box<dyn Executor + 'a>,
+    /// デモ執行か（約定の基準価格に最新の終値を使い、足を取り直す）。
+    paper: bool,
     portfolio: Portfolio,
     benches: Vec<BenchState>,
     run_id: i64,
@@ -124,6 +274,7 @@ impl<'a> Runner<'a> {
         catalog: &'a Catalog,
         strategy: &'a mut dyn Strategy,
         cfg: &'a RunConfig,
+        require_data: bool,
     ) -> Result<Self> {
         let watchlist_id = catalog
             .watchlist_id(&cfg.watchlist)
@@ -184,7 +335,7 @@ impl<'a> Runner<'a> {
                 },
             );
         }
-        if series.get(BTC).is_none_or(|s| s.candles.is_empty()) {
+        if require_data && series.get(BTC).is_none_or(|s| s.candles.is_empty()) {
             return Err(Error::NotFound(format!(
                 "{} の BTC のローソク足（{}）。先に fetch か import-csv で取り込んでください",
                 cfg.exchange,
@@ -198,7 +349,7 @@ impl<'a> Runner<'a> {
             .collect();
         ticks.sort();
         ticks.dedup();
-        if ticks.is_empty() {
+        if require_data && ticks.is_empty() {
             return Err(Error::NotFound(
                 "期間内に確定したローソク足がありません".into(),
             ));
@@ -233,14 +384,66 @@ impl<'a> Runner<'a> {
             watchlist_id,
             series,
             ticks,
-            executor: BacktestExecutor,
+            executor: Box::new(BacktestExecutor),
+            paper: !require_data,
             portfolio: Portfolio::new(cfg.initial_jpy),
             benches,
             run_id: 0,
         })
     }
 
-    fn run(&mut self) -> Result<RunResult> {
+    fn run(&mut self, mut paper: Option<PaperOptions<'a>>) -> Result<RunResult> {
+        // デモでは、実行を登録する前に直近の足を取得して、最初の判断時刻を決める
+        let mut clock: Box<dyn Clock + 'a> = match paper.as_mut() {
+            None => Box::new(HistoricalClock::new(self.ticks.clone())),
+            Some(opts) => {
+                let now = Timestamp(chrono::Utc::now().timestamp_millis());
+                match opts.clock.take() {
+                    Some(c) => c,
+                    None => {
+                        // 起動時の取得も、通信の失敗は再試行する
+                        let mut attempt = 0;
+                        loop {
+                            // 取得を始める前にも中断の合図を確かめる（起動前に中断された場合は取得しない）
+                            if opts.stop.load(Ordering::SeqCst) {
+                                return Err(Error::Invalid("起動中に中断しました".into()));
+                            }
+                            match self.refresh(opts.candles, now) {
+                                Ok(()) => break,
+                                Err(e) if is_retryable(&e) && attempt < opts.retries => {
+                                    eprintln!(
+                                        "起動時の足の取得に失敗しました（{e}）。再試行します"
+                                    );
+                                    attempt += 1;
+                                    if !sleep_unless_stopped(opts.retry_wait, &opts.stop) {
+                                        return Err(Error::Invalid("起動中に中断しました".into()));
+                                    }
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        let last = self
+                            .series
+                            .get(BTC)
+                            .and_then(|s| s.close_times.last().copied())
+                            .ok_or_else(|| {
+                                Error::NotFound(format!(
+                                    "{} の BTC の確定済みのローソク足（{}）",
+                                    self.cfg.exchange,
+                                    self.cfg.interval.as_str()
+                                ))
+                            })?;
+                        Box::new(RealtimeClock::new(
+                            self.cfg.interval,
+                            last.plus_ms(self.cfg.interval.duration_ms()),
+                            Some(self.cfg.range.to),
+                            opts.settle,
+                            opts.stop.clone(),
+                        ))
+                    }
+                }
+            }
+        };
         let (fee_mode, fee_exchange, fee_override) = match &self.cfg.fee {
             FeeMode::Historical { fee_exchange } => ("historical", fee_exchange.as_deref(), None),
             FeeMode::Fixed { maker, taker } => (
@@ -257,7 +460,7 @@ impl<'a> Runner<'a> {
         self.run_id = recorder::insert_run(
             &tx,
             &RunRecord {
-                mode: "backtest",
+                mode: if paper.is_some() { "paper" } else { "backtest" },
                 exchange: &self.cfg.exchange,
                 watchlist_id: Some(self.watchlist_id),
                 strategy: self.strategy.name(),
@@ -282,10 +485,53 @@ impl<'a> Runner<'a> {
         }
         tx.commit()?;
 
-        let mut clock = HistoricalClock::new(self.ticks.clone());
-        let n = clock.len();
         let conn = self.conn;
+        let (mut ticks, mut skipped) = (0usize, 0usize);
+        let stopped = |p: &Option<PaperOptions<'a>>| {
+            p.as_ref().is_some_and(|o| o.stop.load(Ordering::SeqCst))
+        };
         while let Some(t) = clock.next_tick() {
+            if stopped(&paper) {
+                break;
+            }
+            // 設定の期間より後の判断時刻は扱わない（期間内の銘柄しか準備していないため）。
+            // 実時間の時刻源はこの時刻を返さない。外から渡された時刻源でも同じ扱いにする
+            if paper.is_some() && t > self.cfg.range.to {
+                eprintln!(
+                    "{} は設定の期間（{} まで）より後のため、ここで終えます",
+                    t.to_jst_string(),
+                    self.cfg.range.to.to_jst_string()
+                );
+                break;
+            }
+            if let Some(opts) = paper.as_ref() {
+                match self.wait_for_data(opts, t) {
+                    Ok(DataStatus::Ready) => {}
+                    // 中断の合図で待つのをやめた回は、見送りに数えず中断に進む
+                    Ok(DataStatus::Stopped) => break,
+                    Ok(DataStatus::Missing) => {
+                        skipped += 1;
+                        eprintln!(
+                            "{} の足が揃わないため、この判断時刻を見送ります",
+                            t.to_jst_string()
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(self.fail(t, e)),
+                }
+                if stopped(&paper) {
+                    break;
+                }
+            }
+            // デモでは、売買しうるペアの板を書き込みトランザクションの外で先に取得しておく
+            // （取引所の応答を待つ間、DB の書き込みロックを持たない。docs/architecture.md §6.1）。
+            // 取得の途中や取得後に中断の合図があれば、この判断時刻を処理せずに中断する
+            if let Some(opts) = paper.as_ref() {
+                let pairs = self.book_pairs(t);
+                if !self.executor.prefetch_books(&pairs, &opts.stop) || stopped(&paper) {
+                    break;
+                }
+            }
             // 開始・処理・コミットのどれが失敗しても同じ失敗処理に進む。
             // トランザクションはこのブロックの中で解放（失敗時はロールバック）される。
             let result = (|| -> Result<()> {
@@ -295,21 +541,181 @@ impl<'a> Runner<'a> {
                 Ok(())
             })();
             if let Err(e) = result {
-                return Err(match recorder::finish_run(conn, self.run_id, "failed") {
-                    Ok(()) => e,
-                    Err(update) => Error::Invalid(format!(
-                        "実行 {} の tick {} が失敗しました（{e}）。さらに状態を failed に更新できませんでした（{update}）",
-                        self.run_id,
-                        t.to_jst_string()
-                    )),
-                });
+                return Err(self.fail(t, e));
+            }
+            ticks += 1;
+            if paper
+                .as_ref()
+                .and_then(|o| o.max_ticks)
+                .is_some_and(|m| ticks >= m)
+            {
+                break;
             }
         }
-        recorder::finish_run(conn, self.run_id, "finished")?;
+        let status = if stopped(&paper) {
+            "aborted"
+        } else {
+            "finished"
+        };
+        recorder::finish_run(conn, self.run_id, status)?;
         Ok(RunResult {
             run_id: self.run_id,
-            ticks: n,
+            ticks,
+            skipped,
+            status,
         })
+    }
+
+    /// tick の失敗を記録し、返すエラーを作る。
+    fn fail(&self, t: Timestamp, e: Error) -> Error {
+        match recorder::finish_run(self.conn, self.run_id, "failed") {
+            Ok(()) => e,
+            Err(update) => Error::Invalid(format!(
+                "実行 {} の tick {} が失敗しました（{e}）。さらに状態を failed に更新できませんでした（{update}）",
+                self.run_id,
+                t.to_jst_string()
+            )),
+        }
+    }
+
+    // ---- デモ: 足の取り直し ----
+
+    /// 時刻 t に足が必要な銘柄: BTC、その時点の銘柄リスト、保有中（利回りサービス中を含む）の銘柄、
+    /// 比較基準が保有中・購入予定の銘柄。銘柄リストから外れても、保有中なら取得を続ける。
+    fn needed_assets(&self, t: Timestamp) -> BTreeSet<Asset> {
+        let mut need: BTreeSet<Asset> = BTreeSet::new();
+        need.insert(BTC.to_string());
+        if let Ok(w) = self.catalog.watchlist_at(&self.cfg.watchlist, t) {
+            need.extend(w);
+        }
+        need.extend(self.portfolio.positions.keys().cloned());
+        need.extend(self.portfolio.lots.iter().map(|l| l.asset.clone()));
+        for b in &self.benches {
+            need.extend(b.portfolio.positions.keys().cloned());
+            need.extend(b.pending.iter().cloned());
+            if let Some(w) = &b.resolve_watchlist
+                && let Ok(a) = self.catalog.watchlist_at(w, t)
+            {
+                need.extend(a);
+            }
+        }
+        need.retain(|a| self.series.contains_key(a));
+        need
+    }
+
+    /// 判断時刻 t に確定した足を取得して保存し、読み込み直す。確定前の足（形成中）は保存しない。
+    ///
+    /// 取得するのは、その時点で足が必要な銘柄だけ（`needed_assets`）。BTC 以外の取得の失敗は
+    /// 警告にとどめ、その銘柄は古い足のまま（最新の足がないので購入対象にならない）とする。
+    /// BTC の取得の失敗と、DB の保存・読込のエラーは呼び出し元に返す。
+    ///
+    /// 全銘柄を取得し終えてから、1 つのトランザクションでまとめて保存する（途中で失敗すれば何も保存しない）。
+    /// 保存元が違う確定済みの行（`import-csv` で取り込んだ足など）は上書きしない
+    /// （`store_refreshed_candles`、docs/architecture.md §6.1）。
+    fn refresh(&mut self, src: &dyn CandleSource, t: Timestamp) -> Result<()> {
+        let iv = self.cfg.interval;
+        let warmup = self.strategy.warmup_bars().max(1) as i64;
+        let range = TimeRange::new(t.plus_ms(-(warmup + 2) * iv.duration_ms()), t.plus_ms(1))?;
+        let fetched_at = Timestamp(chrono::Utc::now().timestamp_millis());
+        // `fetch` コマンド（`<取引所>_public`）とは別の保存元にし、`fetch` で保存した確定足を上書きしない
+        let source = format!("{}_paper", self.cfg.exchange);
+        let pairs: Vec<(Asset, String)> = self
+            .needed_assets(t)
+            .into_iter()
+            .filter_map(|a| self.series.get(&a).map(|s| (a, s.pair.clone())))
+            .collect();
+        let mut fetched: Vec<(Asset, String, Vec<Candle>)> = Vec::new();
+        for (asset, pair) in pairs {
+            let mut candles = match src.fetch(&pair, iv, range) {
+                Ok(c) => c,
+                Err(e) if asset != BTC && is_retryable(&e) => {
+                    eprintln!(
+                        "{asset} の足の取得に失敗しました（{e}）。この判断時刻では古い足のまま扱います"
+                    );
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            candles.retain(|c| c.close_time(iv) <= t);
+            fetched.push((asset, pair, candles));
+        }
+        let batch: Vec<(String, Vec<Candle>)> = fetched
+            .iter()
+            .map(|(_, pair, candles)| (pair.clone(), candles.clone()))
+            .collect();
+        store_refreshed_candles(
+            self.conn,
+            &self.cfg.exchange,
+            iv,
+            &batch,
+            &source,
+            fetched_at,
+        )?;
+        for (asset, pair, _) in fetched {
+            // DB に以前から形成中の足（CSV の末尾など）があっても、判断時刻より後に確定する足は使わない
+            // 保存済みの値を解釈できないのは取得元の問題ではないので、再試行しないエラーにする
+            let mut candles = load_candles(self.conn, &self.cfg.exchange, &pair, iv, range)
+                .map_err(|e| match e {
+                    Error::Parse(m) => {
+                        Error::Invalid(format!("保存済みの {pair} の足を解釈できません（{m}）"))
+                    }
+                    other => other,
+                })?;
+            candles.retain(|c| c.close_time(iv) <= t);
+            let close_times = candles.iter().map(|c| c.close_time(iv)).collect();
+            if let Some(s) = self.series.get_mut(&asset) {
+                s.candles = candles;
+                s.close_times = close_times;
+            }
+        }
+        Ok(())
+    }
+
+    /// 判断時刻 t に売買しうる銘柄のペア（板を事前に取得する対象）: BTC（利確分の移送）、
+    /// その時点の銘柄リスト、保有中（利回りサービス中を含む）の銘柄。
+    fn book_pairs(&self, t: Timestamp) -> Vec<String> {
+        let mut assets: BTreeSet<Asset> = BTreeSet::new();
+        assets.insert(BTC.to_string());
+        if let Ok(w) = self.catalog.watchlist_at(&self.cfg.watchlist, t) {
+            assets.extend(w);
+        }
+        assets.extend(self.portfolio.positions.keys().cloned());
+        assets.extend(self.portfolio.lots.iter().map(|l| l.asset.clone()));
+        assets
+            .into_iter()
+            .filter_map(|a| self.series.get(&a).map(|s| s.pair.clone()))
+            .collect()
+    }
+
+    /// 判断時刻 t に確定する BTC の足と、戦略が判断に必要とする本数が揃うまで取り直す。
+    /// 通信の失敗も再試行し、最後まで揃わなければ `Missing`（見送り）。DB のエラーは呼び出し元に返す。
+    /// 待っている間に中断の合図があれば `Stopped`。
+    fn wait_for_data(&mut self, opts: &PaperOptions<'a>, t: Timestamp) -> Result<DataStatus> {
+        let need = self.strategy.warmup_bars().max(1);
+        for attempt in 0..=opts.retries {
+            if attempt > 0 && !sleep_unless_stopped(opts.retry_wait, &opts.stop) {
+                return Ok(DataStatus::Stopped);
+            }
+            if opts.stop.load(Ordering::SeqCst) {
+                return Ok(DataStatus::Stopped);
+            }
+            match self.refresh(opts.candles, t) {
+                Ok(()) => {
+                    let ready = self.series.get(BTC).is_some_and(|s| {
+                        s.close_times.last() == Some(&t) && s.candles.len() >= need
+                    });
+                    if ready {
+                        return Ok(DataStatus::Ready);
+                    }
+                }
+                Err(e) if is_retryable(&e) => eprintln!(
+                    "{} の足の取得に失敗しました（{e}）。再試行します",
+                    t.to_jst_string()
+                ),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(DataStatus::Missing)
     }
 
     // ---- 参照 ----
@@ -335,6 +741,12 @@ impl<'a> Runner<'a> {
         self.catalog
             .instrument(&self.cfg.exchange, asset)
             .and_then(|i| i.min_order_qty)
+    }
+
+    /// 売却できる最小の保有量（これ未満は端数）。`sell_threshold_of` を参照。
+    fn sell_threshold(&self, asset: &str) -> Option<Decimal> {
+        let inst = self.catalog.instrument(&self.cfg.exchange, asset)?;
+        sell_threshold_of(inst.min_order_qty, inst.qty_step)
     }
 
     fn fee_for(&self, asset: &str, t: Timestamp) -> Result<FeeRate> {
@@ -377,8 +789,10 @@ impl<'a> Runner<'a> {
     /// 判断に必要な本数が確定済みで、上場状態が取引可能（廃止発表・停止・廃止でない）。
     fn tradable(&self, asset: &str, t: Timestamp) -> bool {
         let need = self.strategy.warmup_bars().max(1);
-        self.series.get(asset).is_some_and(|s| s.visible(t) >= need)
-            && self.listing(asset, t) == ListingStatus::Active
+        self.series.get(asset).is_some_and(|s| {
+            // デモでは、判断時刻に確定した最新の足がない（取得に失敗した）銘柄は古い足で判断しない
+            s.visible(t) >= need && (!self.paper || s.close_times.last() == Some(&t))
+        }) && self.listing(asset, t) == ListingStatus::Active
     }
 
     fn exec_ctx(&self, asset: &str, t: Timestamp, model: PriceModel) -> Result<ExecContext> {
@@ -387,9 +801,16 @@ impl<'a> Runner<'a> {
             .get(asset)
             .ok_or_else(|| Error::NotFound(format!("{asset} のローソク足")))?;
         let inst = self.catalog.instrument(&self.cfg.exchange, asset);
+        // バックテストは次の足の始値、デモは最新の終値（板で約定させる本体以外の見積もり・比較基準に使う）
+        let ref_price = if self.paper {
+            let n = s.visible(t);
+            (n > 0).then(|| s.candles[n - 1].close)
+        } else {
+            s.open_at(t)
+        };
         Ok(ExecContext {
             fill_ts: t,
-            ref_price: s.open_at(t),
+            ref_price,
             fee: self.fee_for(asset, t)?,
             price_model: model,
             qty_step: inst.and_then(|i| i.qty_step),
@@ -417,6 +838,13 @@ impl<'a> Runner<'a> {
             size,
         };
         let outcome = self.executor.submit(&order, &ctx)?;
+        // 板は約定した注文の分だけ記録する（約定に結び付かない板を book-stats の集計に混ぜない）
+        let snapshot_id = match self.executor.take_book_snapshot() {
+            Some(book) if matches!(outcome, ExecOutcome::Filled(_)) => {
+                Some(recorder::insert_book_snapshot(self.conn, &book)?)
+            }
+            _ => None,
+        };
         let fill_id = recorder::insert_order_and_fill(
             self.conn,
             self.run_id,
@@ -426,6 +854,9 @@ impl<'a> Runner<'a> {
             &order,
             &outcome,
         )?;
+        if let (Some(fid), Some(sid)) = (fill_id, snapshot_id) {
+            recorder::link_fill_book_snapshot(self.conn, fid, sid)?;
+        }
         let ExecOutcome::Filled(f) = outcome else {
             return Ok(None);
         };
@@ -511,7 +942,7 @@ impl<'a> Runner<'a> {
             }
         }
 
-        let sellable = self.portfolio.sellable(&prices, |a| self.min_qty(a));
+        let sellable = self.portfolio.sellable(&prices, |a| self.sell_threshold(a));
         let (primary, _) = self.holding_primary(t, &sellable);
 
         // 2. 廃止発表済みの保有は売却する（見送りルール・通常の判断より優先）。
@@ -557,7 +988,7 @@ impl<'a> Runner<'a> {
                 for id in self.lot_ids(|l| l.asset == *a && !l.exit_requested()) {
                     self.exit_lot(t, Some(did), id, true)?;
                 }
-                let sellable = self.portfolio.sellable(&prices, |x| self.min_qty(x));
+                let sellable = self.portfolio.sellable(&prices, |x| self.sell_threshold(x));
                 if sellable.contains(a) {
                     let model = self.cfg.exec_model.for_delist(self.pair(a)?);
                     let qty = self.portfolio.qty(a);
@@ -1125,7 +1556,7 @@ impl<'a> Runner<'a> {
             }
         }
         // 解除で売却可能に戻った分を含めて計画する
-        let sellable = self.portfolio.sellable(prices, |a| self.min_qty(a));
+        let sellable = self.portfolio.sellable(prices, |a| self.sell_threshold(a));
         // 保有目的の口だけを保有済みとみなす（利確分の貸出は取引資金の保有ではない）
         let target_locked = target_name.as_ref().is_some_and(|a| {
             self.portfolio
@@ -1153,9 +1584,14 @@ impl<'a> Runner<'a> {
                     let qty = self.portfolio.qty(&a);
                     let filled =
                         self.execute(t, did, &a, Side::Sell, OrderSize::BaseQty(qty), model)?;
-                    if filled.is_none() {
-                        // 売却が約定しなければ、この tick の残りの手順（買い）は行わない。
-                        // 買いの金額は売却の約定結果が確定してから決める前提のため。
+                    // 売却が約定しない、または一部しか約定せず売却可能な量が残る（板の厚み不足）なら、
+                    // この tick の残りの手順（買い）は行わない。買いの金額は売却が済んでから決める前提のため。
+                    // 売却できない端数だけが残る場合は買いに進む。
+                    let still_sellable = self
+                        .portfolio
+                        .sellable(&self.prices(t), |x| self.sell_threshold(x))
+                        .contains(&a);
+                    if filled.is_none() || still_sellable {
                         break;
                     }
                 }
@@ -1214,7 +1650,7 @@ impl<'a> Runner<'a> {
         if excess < cfg.threshold_jpy || excess <= Decimal::ZERO {
             return Ok(());
         }
-        let sellable = self.portfolio.sellable(&prices, |a| self.min_qty(a));
+        let sellable = self.portfolio.sellable(&prices, |a| self.sell_threshold(a));
         // BTC 以外を保有していれば（利回りサービス中を含む）、移送のためだけの売却はしない。
         if sellable.iter().any(|a| a != BTC)
             || self
@@ -1275,7 +1711,21 @@ impl<'a> Runner<'a> {
             if ref_price <= Decimal::ZERO || unit <= Decimal::ZERO {
                 return Ok(());
             }
-            let est_bought = crate::domain::money::floor_to_step(budget / unit, ctx.qty_step);
+            let est_bought = if self.paper {
+                // デモでは板で見積もる（見積もりに使った板で、直後の買いも約定させる）
+                let order = OrderRequest {
+                    asset: BTC.to_string(),
+                    pair: self.pair(BTC)?.to_string(),
+                    side: Side::Buy,
+                    size: OrderSize::QuoteBudget(budget),
+                };
+                match self.executor.preview(&order, &ctx)? {
+                    ExecOutcome::Filled(f) => f.qty,
+                    ExecOutcome::Rejected(_) => return Ok(()),
+                }
+            } else {
+                crate::domain::money::floor_to_step(budget / unit, ctx.qty_step)
+            };
             let est_transfer = floor8((est_bought - fee_qty).min(cap_by_excess));
             if est_transfer < min_transfer || est_transfer <= Decimal::ZERO {
                 return Ok(());
@@ -1549,7 +1999,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
             parent_run_id: None,
         };
         let mut strategy = HoldStrategy::new("NONE");
-        let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg).unwrap();
+        let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
         runner.run_id = recorder::insert_run(
             db.conn(),
             &RunRecord {
@@ -1589,7 +2039,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
         assert!(
             runner
                 .portfolio
-                .sellable(&prices, |a| runner.min_qty(a))
+                .sellable(&prices, |a| runner.sell_threshold(a))
                 .is_empty(),
             "端数は売却対象外"
         );
@@ -1603,5 +2053,162 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
         assert_eq!(transfers, 1, "移送が行われる");
         let hot = runner.portfolio.hot_value(&runner.prices(t));
         assert!(hot >= dec("10000"), "移送後の評価額 {hot} が元手を下回った");
+    }
+
+    /// 乗り換えの売りで、刻み未満（最小注文数量以上）の端数が残っても、同じ判断時刻に買いへ進む。
+    #[test]
+    fn sub_step_remainder_does_not_block_the_switch_buy() {
+        const CAT: &str = r#"
+[[exchanges]]
+exchange = "ex"
+name = "Test exchange"
+
+[[assets]]
+asset = "BTC"
+[[assets]]
+asset = "ETH"
+
+[[instruments]]
+exchange = "ex"
+pair = "btc_jpy"
+base = "BTC"
+min_order_qty = "0.0001"
+qty_step = "0.0001"
+
+# 刻みが最小注文数量より大きい
+[[instruments]]
+exchange = "ex"
+pair = "eth_jpy"
+base = "ETH"
+min_order_qty = "0.0001"
+qty_step = "0.001"
+
+[[fee_schedules]]
+exchange = "ex"
+effective_from = "2023-01-01"
+maker_rate = "0"
+taker_rate = "0.001"
+
+[[watchlists]]
+name = "main"
+members = [
+  { asset = "BTC", added_at = "2023-01-01" },
+  { asset = "ETH", added_at = "2023-01-01" },
+]
+"#;
+        let db = Db::open_in_memory().unwrap();
+        import::import_str(db.conn(), CAT).unwrap();
+        let day = Interval::Day1.duration_ms();
+        let t0 = Timestamp::parse("2024-01-01T00:00:00Z").unwrap();
+        for (pair, price) in [("btc_jpy", "10000000"), ("eth_jpy", "500000")] {
+            let candles: Vec<Candle> = (0..10)
+                .map(|i| Candle {
+                    open_time: t0.plus_ms(i * day),
+                    open: dec(price),
+                    high: dec(price),
+                    low: dec(price),
+                    close: dec(price),
+                    volume: dec("1"),
+                })
+                .collect();
+            upsert_candles(
+                db.conn(),
+                "ex",
+                pair,
+                Interval::Day1,
+                &candles,
+                "test",
+                Timestamp(0),
+            )
+            .unwrap();
+        }
+        let catalog = Catalog::load(db.conn()).unwrap();
+        let cfg = RunConfig {
+            exchange: "ex".into(),
+            interval: Interval::Day1,
+            range: TimeRange::new(t0.plus_ms(day), t0.plus_ms(9 * day)).unwrap(),
+            watchlist: "main".into(),
+            initial_jpy: dec("10000"),
+            fee: FeeMode::Historical { fee_exchange: None },
+            exec_model: ExecModel {
+                default: PriceModel {
+                    half_spread_rate: dec("0"),
+                    slippage_rate: dec("0"),
+                },
+                per_pair: HashMap::new(),
+                delist_slippage_rate: dec("0"),
+            },
+            sweep: None,
+            yield_cfg: None,
+            benchmarks: vec![],
+            split_role: None,
+            note: None,
+            code_version: None,
+            unsupported: vec![],
+            parent_run_id: None,
+        };
+        let mut strategy = HoldStrategy::new("BTC");
+        let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
+        runner.run_id = recorder::insert_run(
+            db.conn(),
+            &RunRecord {
+                mode: "backtest",
+                exchange: "ex",
+                watchlist_id: Some(runner.watchlist_id),
+                strategy: "test",
+                params_json: "{}".into(),
+                fee_mode: "historical",
+                fee_exchange: None,
+                fee_override_json: None,
+                exec_model_json: "{}".into(),
+                sweep_json: None,
+                yield_json: None,
+                initial_jpy: dec("10000"),
+                code_version: None,
+                data_from: cfg.range.from,
+                data_to: cfg.range.to,
+                split_role: None,
+                parent_run_id: None,
+                note: None,
+            },
+        )
+        .unwrap();
+        for b in &runner.benches {
+            recorder::insert_benchmark(db.conn(), runner.run_id, &b.name, &serde_json::json!({}))
+                .unwrap();
+        }
+        // ETH 0.0105: 売りは刻み 0.001 に切り捨てて 0.010、0.0005 が残る（最小注文数量以上・刻み未満）
+        runner.portfolio.jpy = Decimal::ZERO;
+        runner.portfolio.positions.insert(
+            "ETH".to_string(),
+            Position {
+                qty: dec("0.0105"),
+                avg_cost: dec("500000"),
+                ..Default::default()
+            },
+        );
+        runner.tick(t0.plus_ms(2 * day)).unwrap();
+        assert_eq!(runner.portfolio.qty("ETH"), dec("0.0005"));
+        assert!(
+            runner.portfolio.qty(BTC) > Decimal::ZERO,
+            "売りの後、同じ判断時刻に BTC を買う"
+        );
+    }
+
+    #[test]
+    fn sell_threshold_accounts_for_qty_step() {
+        use super::sell_threshold_of as th;
+        let d = |x: &str| Some(dec(x));
+        // 刻みが最小注文数量より大きい: 1 刻み未満は売れない
+        assert_eq!(th(d("0.0001"), d("0.001")), d("0.001"));
+        // 最小注文数量が刻みの倍数でない: 切り上げた刻みの倍数
+        assert_eq!(th(d("0.00015"), d("0.0001")), d("0.0002"));
+        // 最小注文数量が刻みの倍数
+        assert_eq!(th(d("0.0003"), d("0.0001")), d("0.0003"));
+        // 最小注文数量が未登録でも、1 刻み未満は売れない
+        assert_eq!(th(None, d("0.0001")), d("0.0001"));
+        // 刻みが未登録なら最小注文数量のまま
+        assert_eq!(th(d("0.0001"), None), d("0.0001"));
+        assert_eq!(th(None, None), None);
     }
 }

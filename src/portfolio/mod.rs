@@ -452,7 +452,7 @@ impl Portfolio {
     }
 
     /// 売却可能な（端数でない）保有を評価額の大きい順に返す。
-    /// `min_qty` は銘柄ごとの最小注文数量（未登録なら 0 を超えれば端数ではない）。
+    /// `min_qty` は銘柄ごとの売却できる最小の保有量（未登録なら 0 を超えれば端数ではない）。
     pub fn sellable(
         &self,
         prices: &HashMap<Asset, Decimal>,

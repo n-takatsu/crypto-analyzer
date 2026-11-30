@@ -49,6 +49,10 @@ target/release/crypto-analyzer catalog import examples/catalog.gmocoin.template.
 target/release/crypto-analyzer fetch --exchange gmocoin --pair btc_jpy --interval 1day --from 2024-01-01 --to 2025-01-01
 target/release/crypto-analyzer backtest --config examples/run.momentum.gmocoin.example.toml
 target/release/crypto-analyzer compare --peers-of 1 --out compare.csv
+
+# 8. デモ運用（実時間で判断し、公開 API の板で約定を模擬する。API キー不要、Ctrl+C で中断）
+target/release/crypto-analyzer paper --config examples/run.hold_btc.example.toml
+target/release/crypto-analyzer book-stats --exchange bitbank --pair btc_jpy --notional 50000
 ```
 
 データベースの既定の場所は `data/crypto-analyzer.db`（`--db` で変更可）。閲覧ツール（Datasette など）では読み取り専用で開くこと。
@@ -59,4 +63,5 @@ target/release/crypto-analyzer compare --peers-of 1 --out compare.csv
 - 実装済み（#4）: モメンタム・ローテーション戦略、パラメータ総当たり（探索用・確認用の期間を分けて実行し、試した組み合わせの数を表示）、結果の一覧と CSV 出力
 - 実装済み（#5）: 利回りサービス（ステーキング・貸出）の条件の取り込み、ロック期間・解除待ち・途中解約、報酬・貸借料の付与と年別の所得、利確分の移し先としての貸出、取引所破綻時に保全されない評価額の記録、実行の比較（`compare`）
 - 実装済み（#6）: GMOコイン公開 API からのローソク足取得、取引所ごとの条件ファイルのひな形、取引所・手数料体系だけを変えた実行の比較（`compare --peers-of`、CSV 出力）
-- 予定: 板を使ったデモ執行
+- 実装済み（#12）: 板を使ったデモ運用（`paper`。公開 API の板で約定を模擬し、約定時の板を記録）、記録した板の集計（`book-stats`）
+- 予定: 市場イベントの切り分け、ストレスシナリオ
