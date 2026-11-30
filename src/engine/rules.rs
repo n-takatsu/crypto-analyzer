@@ -125,6 +125,58 @@ pub fn history_start(
     }
 }
 
+/// 判断時刻 t の判断に必要な足の本数。
+#[derive(Debug, Clone, Copy)]
+pub struct HistoryNeed<'w> {
+    /// t までに確定した足の本数（異常な値動きの検出など、範囲で外さずに数える）。
+    pub plain: usize,
+    /// t までに確定した足のうち、範囲に重ならない足の本数（戦略の指標）。
+    pub kept: usize,
+    pub windows: &'w [(Timestamp, Timestamp)],
+}
+
+impl HistoryNeed<'_> {
+    /// `candles`（古い順）のうち t までに確定した足で、`plain` と `kept` がそれぞれ何本足りないか。
+    pub fn deficits(&self, candles: &[Candle], iv: Interval, t: Timestamp) -> (usize, usize) {
+        let (mut plain, mut kept) = (0usize, 0usize);
+        for c in candles.iter().filter(|c| c.close_time(iv) <= t) {
+            plain += 1;
+            if !overlaps(c, iv, self.windows) {
+                kept += 1;
+            }
+        }
+        (
+            self.plain.saturating_sub(plain),
+            self.kept.saturating_sub(kept),
+        )
+    }
+
+    /// `candles` の前に足す古い足（`older` は新しい順）を、不足が埋まるところまで選んで古い順に返す。
+    /// 足りなければ、ある分をすべて返す（履歴が尽きた場合）。
+    pub fn fill_from(
+        &self,
+        candles: &[Candle],
+        iv: Interval,
+        t: Timestamp,
+        older: Vec<Candle>,
+    ) -> Vec<Candle> {
+        let (mut plain, mut kept) = self.deficits(candles, iv, t);
+        let mut taken = Vec::new();
+        for c in older {
+            if plain == 0 && kept == 0 {
+                break;
+            }
+            plain = plain.saturating_sub(1);
+            if !overlaps(&c, iv, self.windows) {
+                kept = kept.saturating_sub(1);
+            }
+            taken.push(c);
+        }
+        taken.reverse();
+        taken
+    }
+}
+
 /// 異常な値動きの判定結果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Anomaly {

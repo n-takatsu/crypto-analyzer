@@ -435,6 +435,19 @@ fn exclude_from_signal_drops_bars_around_events_known_at_the_time() {
         calls[0].1,
         ["2024-01-05", "2024-01-06", "2024-01-07"].map(day).to_vec()
     );
+
+    // 足が欠けていても（1/5・1/6 がない）、DB にある古い足を遡って 3 本そろえる
+    db.conn()
+        .execute(
+            "DELETE FROM candles WHERE pair = 'btc_jpy' AND open_time IN (?1, ?2)",
+            [day("2024-01-05").ms(), day("2024-01-06").ms()],
+        )
+        .unwrap();
+    let (_, calls) = run(&db, &catalog, "BTC", 3, &late);
+    assert_eq!(
+        calls[0].1,
+        ["2024-01-03", "2024-01-04", "2024-01-07"].map(day).to_vec()
+    );
 }
 
 #[test]

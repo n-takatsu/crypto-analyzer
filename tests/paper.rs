@@ -85,6 +85,8 @@ struct FakeCandles {
     /// 取得の回数。`stop_on_fetch` 回目の取得で中断の合図を立てる。
     fetches: Rc<Cell<usize>>,
     stop_on_fetch: Option<(usize, Arc<AtomicBool>)>,
+    /// 返さない足（足の欠けを再現する）の、最新の確定済みの足から数えた位置（0 が最新）。
+    gaps: Vec<i64>,
 }
 
 impl CandleSource for FakeCandles {
@@ -109,6 +111,7 @@ impl CandleSource for FakeCandles {
         let last_open = self.available.get();
         let forming = self.now.get();
         Ok((-48..=0)
+            .filter(|i| !self.gaps.contains(&-i))
             .map(|i| last_open.plus_ms(i * HOUR))
             .chain(std::iter::once(forming))
             .map(|open_time| {
@@ -288,6 +291,8 @@ struct Opts {
     realtime: bool,
     /// 異常な値動きの検出ルール。
     anomaly: Option<AnomalyRule>,
+    /// 取得元が返さない足（`FakeCandles::gaps`）。
+    gaps: Vec<i64>,
 }
 
 impl Opts {
@@ -304,6 +309,7 @@ impl Opts {
             books_exchange: "ex",
             realtime: false,
             anomaly: None,
+            gaps: vec![],
         }
     }
 }
@@ -332,6 +338,7 @@ fn try_run_with(
         fail_pair: f.fail_pair.clone(),
         fetches: Rc::new(Cell::new(0)),
         stop_on_fetch: o.stop_on_fetch.map(|n| (n, f.stop.clone())),
+        gaps: o.gaps.clone(),
     };
     let clock = ScriptClock {
         ticks: o.ticks,
@@ -686,13 +693,17 @@ fn unreadable_stored_candle_fails_the_run_instead_of_skipping() {
     let f = fixture();
     // 解釈できない値の行。実行の準備は期間の開始の 2 本前から読み、判断時刻 tick(0) の取り直しは
     // 3 本前から読むので、開始時刻 tick(-3) の行は取り直しでだけ読む。
-    // 保存元が違う確定済みの行（確定後に保存）なので、取得した足で上書きされない
+    // （準備で必要な 1 本は tick(-1) の正常な行でそろうので、準備では古い足を遡って読まない）
+    // どちらも保存元が違う確定済みの行（確定後に保存）なので、取得した足で上書きされない
     f.db.conn()
-        .execute(
+        .execute_batch(&format!(
             "INSERT INTO candles (exchange, pair, interval, open_time, open, high, low, close, volume, source, fetched_at)
-             VALUES ('ex', 'btc_jpy', '1hour', ?1, 'x', 'x', 'x', 'x', 'x', 'test', ?2)",
-            [tick(-3).ms(), tick(50).ms()],
-        )
+             VALUES ('ex', 'btc_jpy', '1hour', {bad}, 'x', 'x', 'x', 'x', 'x', 'test', {at}),
+                    ('ex', 'btc_jpy', '1hour', {ok}, '1', '1', '1', '1', '1', 'test', {at});",
+            bad = tick(-3).ms(),
+            ok = tick(-1).ms(),
+            at = tick(50).ms()
+        ))
         .unwrap();
     let mut s = HoldStrategy::new("BTC");
     let e = try_run_with(
@@ -914,6 +925,32 @@ fn refresh_fetches_enough_history_for_the_anomaly_rule() {
     assert_eq!(r.ticks, 1);
     // 異常な値動きの判定には直近 lookback + 2 = 32 本が要る。戦略（必要 1 本）の分だけでなく、
     // その本数を取得して保存し、判断に使えるようにする
+    let n = count(
+        &f.db,
+        "SELECT COUNT(*) FROM candles WHERE pair = 'btc_jpy' AND source = 'ex_paper'",
+    );
+    assert!(n >= 32, "{n}");
+}
+
+#[test]
+fn refresh_widens_the_fetch_when_bars_are_missing() {
+    let f = fixture();
+    let mut s = HoldStrategy::new("BTC");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            anomaly: Some(AnomalyRule {
+                lookback: 30,
+                multiplier: dec("3"),
+            }),
+            // 直近の 34 本のうち 5 本が欠けている（時刻だけで決めた取得範囲では 32 本に届かない）
+            gaps: vec![3, 4, 10, 11, 20],
+            ..Opts::new(vec![tick(1)])
+        },
+    )
+    .unwrap();
+    assert_eq!(r.ticks, 1);
     let n = count(
         &f.db,
         "SELECT COUNT(*) FROM candles WHERE pair = 'btc_jpy' AND source = 'ex_paper'",

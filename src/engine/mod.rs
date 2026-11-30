@@ -33,7 +33,7 @@ use crate::portfolio::{LotPurpose, Portfolio, YieldLot};
 use crate::recorder::{self, CostRefs, DecisionRecord, EquityRecord, RunRecord, YieldEventRecord};
 use crate::storage::{
     Db,
-    candles::{load_candles, store_refreshed_candles},
+    candles::{load_candles, load_candles_before, store_refreshed_candles},
 };
 use crate::strategy::{CostView, HoldingView, MarketView, Strategy, Target};
 use crate::{Error, Result};
@@ -217,6 +217,40 @@ fn history_from(
     from
 }
 
+/// 判断に必要な足の本数を数えるときに外す範囲（`exclude_from_signal` のときだけ）。
+/// `known_at` までに日程が分かる予定イベントの前後。
+fn signal_windows(
+    cfg: &RunConfig,
+    catalog: &Catalog,
+    known_at: Timestamp,
+) -> Vec<(Timestamp, Timestamp)> {
+    match &cfg.event_rule {
+        Some(r) if r.mode == EventRuleMode::ExcludeFromSignal => {
+            rules::exclusion_windows(catalog, r, known_at)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// 判断に必要な足の本数: 範囲で外さずに数える本数（戦略の必要本数と異常な値動きの検出の `lookback + 2`
+/// の多い方）と、範囲に重ならない足の本数（戦略の必要本数）。
+fn history_need<'w>(
+    cfg: &RunConfig,
+    warmup: usize,
+    windows: &'w [(Timestamp, Timestamp)],
+) -> rules::HistoryNeed<'w> {
+    let warmup = warmup.max(1);
+    let anomaly = cfg.anomaly_rule.as_ref().map_or(0, |a| a.lookback + 2);
+    rules::HistoryNeed {
+        plain: warmup.max(anomaly),
+        kept: warmup,
+        windows,
+    }
+}
+
+/// 足の欠けを補うために遡って読む古い足の上限（本数）。
+const MAX_EXTRA_BARS: usize = 100_000;
+
 /// ルールで判断を見送るときに記録する内容。
 struct RuleSkip {
     action: &'static str,
@@ -362,6 +396,8 @@ impl<'a> Runner<'a> {
             ),
             cfg.range.to.plus_ms(1),
         )?;
+        let windows = signal_windows(cfg, catalog, cfg.range.to);
+        let need = history_need(cfg, strategy.warmup_bars(), &windows);
         let mut series = HashMap::new();
         for a in &assets {
             let Some(inst) = catalog.instrument(&cfg.exchange, a) else {
@@ -373,7 +409,23 @@ impl<'a> Runner<'a> {
                 }
                 continue; // その取引所で扱っていない銘柄は対象外
             };
-            let candles = load_candles(conn, &cfg.exchange, &inst.pair, iv, load_range)?;
+            let mut candles = load_candles(conn, &cfg.exchange, &inst.pair, iv, load_range)?;
+            // 足の欠けなどで期間の最初の判断に必要な本数がそろわなければ、DB にある古い足を遡って足す
+            // （時刻から求めた読み込み範囲は、足が欠けなく並ぶことを前提にしているため）
+            let (plain, kept) = need.deficits(&candles, iv, cfg.range.from);
+            if plain > 0 || kept > 0 {
+                let older = load_candles_before(
+                    conn,
+                    &cfg.exchange,
+                    &inst.pair,
+                    iv,
+                    load_range.from,
+                    MAX_EXTRA_BARS,
+                )?;
+                let mut extra = need.fill_from(&candles, iv, cfg.range.from, older);
+                extra.append(&mut candles);
+                candles = extra;
+            }
             let close_times = candles.iter().map(|c| c.close_time(iv)).collect();
             series.insert(
                 a.clone(),
@@ -680,7 +732,8 @@ impl<'a> Runner<'a> {
     fn refresh(&mut self, src: &dyn CandleSource, t: Timestamp) -> Result<()> {
         let iv = self.cfg.interval;
         let from = history_from(self.cfg, self.catalog, self.strategy.warmup_bars(), t, t, 2);
-        let range = TimeRange::new(from, t.plus_ms(1))?;
+        let windows = signal_windows(self.cfg, self.catalog, t);
+        let need = history_need(self.cfg, self.strategy.warmup_bars(), &windows);
         let fetched_at = Timestamp(chrono::Utc::now().timestamp_millis());
         // `fetch` コマンド（`<取引所>_public`）とは別の保存元にし、`fetch` で保存した確定足を上書きしない
         let source = format!("{}_paper", self.cfg.exchange);
@@ -689,9 +742,10 @@ impl<'a> Runner<'a> {
             .into_iter()
             .filter_map(|a| self.series.get(&a).map(|s| (a, s.pair.clone())))
             .collect();
-        let mut fetched: Vec<(Asset, String, Vec<Candle>)> = Vec::new();
+        let mut fetched: Vec<(Asset, String, Vec<Candle>, Timestamp)> = Vec::new();
         for (asset, pair) in pairs {
-            let mut candles = match src.fetch(&pair, iv, range) {
+            let mut from = from;
+            let mut candles = match src.fetch(&pair, iv, TimeRange::new(from, t.plus_ms(1))?) {
                 Ok(c) => c,
                 Err(e) if asset != BTC && is_retryable(&e) => {
                     eprintln!(
@@ -702,11 +756,36 @@ impl<'a> Runner<'a> {
                 Err(e) => return Err(e),
             };
             candles.retain(|c| c.close_time(iv) <= t);
-            fetched.push((asset, pair, candles));
+            // 足の欠けなどで必要な本数がそろわなければ、取得する範囲を倍ずつ広げて取り直す（3 回まで）。
+            // 広げても古い足が増えなければ、それ以上の履歴はないものとしてやめる
+            for _ in 0..3 {
+                let (plain, kept) = need.deficits(&candles, iv, t);
+                if plain == 0 && kept == 0 {
+                    break;
+                }
+                let wider = t.plus_ms(-2 * (t.ms() - from.ms()));
+                let mut more = match src.fetch(&pair, iv, TimeRange::new(wider, t.plus_ms(1))?) {
+                    Ok(c) => c,
+                    Err(e) if is_retryable(&e) => {
+                        eprintln!(
+                            "{asset} の古い足の取得に失敗しました（{e}）。取得できた分で判断します"
+                        );
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                more.retain(|c| c.close_time(iv) <= t);
+                if more.len() <= candles.len() {
+                    break;
+                }
+                candles = more;
+                from = wider;
+            }
+            fetched.push((asset, pair, candles, from));
         }
         let batch: Vec<(String, Vec<Candle>)> = fetched
             .iter()
-            .map(|(_, pair, candles)| (pair.clone(), candles.clone()))
+            .map(|(_, pair, candles, _)| (pair.clone(), candles.clone()))
             .collect();
         store_refreshed_candles(
             self.conn,
@@ -716,9 +795,10 @@ impl<'a> Runner<'a> {
             &source,
             fetched_at,
         )?;
-        for (asset, pair, _) in fetched {
+        for (asset, pair, _, from) in fetched {
             // DB に以前から形成中の足（CSV の末尾など）があっても、判断時刻より後に確定する足は使わない
             // 保存済みの値を解釈できないのは取得元の問題ではないので、再試行しないエラーにする
+            let range = TimeRange::new(from, t.plus_ms(1))?;
             let mut candles = load_candles(self.conn, &self.cfg.exchange, &pair, iv, range)
                 .map_err(|e| match e {
                     Error::Parse(m) => {
