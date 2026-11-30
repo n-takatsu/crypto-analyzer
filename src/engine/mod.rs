@@ -2506,7 +2506,14 @@ impl<'a> Runner<'a> {
                     };
                     match BacktestExecutor.submit(&order, &ctx)? {
                         ExecOutcome::Filled(f) => {
+                            let before = b.portfolio.jpy;
                             b.portfolio.apply_buy(&a, f.qty, f.price, f.fee_jpy)?;
+                            // 数量の刻みに切り捨てて使い切れなかった予算は、次の買いに持ち越す
+                            // （本体の積立と同じく予算を捨てない）
+                            let left = budget - (before - b.portfolio.jpy);
+                            if left > Decimal::ZERO {
+                                b.pending.push((a, left));
+                            }
                         }
                         // 約定しなかった予算は捨てずに次の判断時刻へ持ち越す（入金のたびに合算して買い直す）
                         ExecOutcome::Rejected(_) => b.pending.push((a, budget)),
