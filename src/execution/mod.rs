@@ -1,6 +1,7 @@
 //! 執行（docs/architecture.md §5.4、§5.5、§8.2）。
 
 pub mod backtest;
+pub mod paper;
 pub mod planner;
 
 use rust_decimal::Decimal;
@@ -37,4 +38,10 @@ pub struct ExecContext {
 
 pub trait Executor {
     fn submit(&mut self, order: &OrderRequest, ctx: &ExecContext) -> Result<ExecOutcome>;
+
+    /// 直前の `submit` で約定価格の根拠にした板（上位の段）。板を使わない執行では `None`。
+    /// engine が `book_snapshots` に記録する。
+    fn take_book_snapshot(&mut self) -> Option<crate::market_data::book::OrderBook> {
+        None
+    }
 }

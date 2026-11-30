@@ -12,6 +12,7 @@ use chrono::Datelike;
 use serde::Deserialize;
 
 use super::CandleSource;
+use super::book::{BookLevel, BookSource, OrderBook};
 use crate::domain::{Candle, Interval, TimeRange, Timestamp, parse_dec};
 use crate::{Error, Result};
 
@@ -150,18 +151,76 @@ pub fn parse_candlestick(body: &str, interval: Interval) -> Result<Vec<Candle>> 
     Ok(out)
 }
 
+#[derive(Deserialize)]
+struct DepthData {
+    asks: Vec<(String, String)>,
+    bids: Vec<(String, String)>,
+}
+
+/// 板の応答 JSON を解釈する（ネットワークを使わないテストのため分離）。
+///
+/// 応答 `{"success":1,"data":{"asks":[["価格","数量"],...],"bids":[...],"timestamp":..,...}}`
+/// （実際の応答で確認。2026-11-30、上位 200 段）。`asks_over` などの集計値は使わない。
+pub fn parse_depth(body: &str, pair: &str, ts: Timestamp) -> Result<OrderBook> {
+    let env: Envelope = serde_json::from_str(body)?;
+    if env.success != 1 {
+        let code = env
+            .data
+            .get("code")
+            .map(|c| c.to_string())
+            .unwrap_or_default();
+        return Err(Error::Fetch(format!(
+            "bitbank がエラーを返しました（code {code}）"
+        )));
+    }
+    let d: DepthData = serde_json::from_value(env.data)?;
+    let conv = |v: Vec<(String, String)>| -> Result<Vec<BookLevel>> {
+        v.into_iter()
+            .map(|(p, q)| {
+                Ok(BookLevel {
+                    price: parse_dec(&p)?,
+                    qty: parse_dec(&q)?,
+                })
+            })
+            .collect()
+    };
+    OrderBook::new("bitbank", pair, ts, conv(d.asks)?, conv(d.bids)?)
+}
+
+impl BookSource for BitbankPublic {
+    fn exchange(&self) -> &str {
+        "bitbank"
+    }
+
+    fn order_book(&self, pair: &str) -> Result<OrderBook> {
+        check_pair(pair)?;
+        let body = self.get(&format!("{}/{pair}/depth", self.base_url))?;
+        parse_depth(
+            &body,
+            pair,
+            Timestamp(chrono::Utc::now().timestamp_millis()),
+        )
+    }
+}
+
+fn check_pair(pair: &str) -> Result<()> {
+    if pair.is_empty()
+        || !pair
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(Error::Invalid(format!("ペアの表記が不正です: {pair}")));
+    }
+    Ok(())
+}
+
 impl CandleSource for BitbankPublic {
     fn exchange(&self) -> &str {
         "bitbank"
     }
 
     fn fetch(&self, pair: &str, interval: Interval, range: TimeRange) -> Result<Vec<Candle>> {
-        if !pair
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        {
-            return Err(Error::Invalid(format!("ペアの表記が不正です: {pair}")));
-        }
+        check_pair(pair)?;
         let mut all = Vec::new();
         let now = Timestamp(chrono::Utc::now().timestamp_millis());
         for (i, key) in period_keys(interval, range, now)?.iter().enumerate() {
@@ -198,6 +257,27 @@ mod tests {
         assert_eq!(candles[0].open, dec("6000000"));
         assert_eq!(candles[2].close, dec("6150000"));
         assert!(parse_candlestick(body, Interval::Hour1).is_err());
+    }
+
+    #[test]
+    fn parse_recorded_depth() {
+        // 実際の応答（2026-11-30 取得、上位 8 段に切り詰め）
+        let body = include_str!("../../tests/fixtures/bitbank_depth_btc_jpy.json");
+        let b = parse_depth(body, "btc_jpy", Timestamp(1)).unwrap();
+        assert_eq!((b.asks.len(), b.bids.len()), (8, 8));
+        assert_eq!(b.best_ask(), Some(dec("9633108")));
+        assert_eq!(b.best_bid(), Some(dec("9633107")));
+        assert!(b.asks.windows(2).all(|w| w[0].price < w[1].price));
+        assert!(b.bids.windows(2).all(|w| w[0].price > w[1].price));
+        assert_eq!(b.ts, Timestamp(1));
+        assert!(
+            parse_depth(
+                r#"{"success":0,"data":{"code":10000}}"#,
+                "btc_jpy",
+                Timestamp(1)
+            )
+            .is_err()
+        );
     }
 
     #[test]

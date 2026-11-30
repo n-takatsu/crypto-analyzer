@@ -367,3 +367,22 @@ pub fn insert_income(
     )?;
     Ok(conn.last_insert_rowid())
 }
+
+/// 約定の根拠にした板を記録する（デモ執行）。
+pub fn insert_book_snapshot(
+    conn: &Connection,
+    book: &crate::market_data::book::OrderBook,
+) -> Result<i64> {
+    use crate::market_data::book::OrderBook;
+    conn.execute(
+        "INSERT INTO book_snapshots (exchange, pair, ts, bids_json, asks_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            book.exchange,
+            book.pair,
+            book.ts.ms(),
+            OrderBook::levels_json(&book.bids).to_string(),
+            OrderBook::levels_json(&book.asks).to_string(),
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}

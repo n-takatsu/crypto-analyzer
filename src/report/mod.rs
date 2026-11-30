@@ -1,5 +1,6 @@
 //! 実行結果の要約と CSV 出力。
 
+pub mod book;
 pub mod tax;
 
 use std::io::Write;
