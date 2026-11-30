@@ -457,8 +457,8 @@ pub fn run_paper_set(
                             "{} の足の取得に失敗しました（{e}）。再試行します",
                             t.to_jst_string()
                         );
+                        // 残りの候補の取得はこの回のうちに試す（取得できた足は共有され、次の回にも使える）
                         retry = true;
-                        break;
                     }
                     Err(e) => {
                         let e = r.fail(t, e);
@@ -548,6 +548,12 @@ pub fn run_paper_set(
                     results[*i].error = Some(e.to_string());
                     first_err.get_or_insert(e);
                 }
+            }
+        } else if results[*i].run_id.is_some() {
+            // 途中で失敗した候補は、失敗の時点で failed を書けなかった場合に備えてもう一度書く
+            // （running のまま残っているものだけ）。書けなければ親も failed にする
+            if let Err(e) = recorder::fail_if_running(db.conn(), r.run_id) {
+                first_err.get_or_insert(e);
             }
         }
     }
