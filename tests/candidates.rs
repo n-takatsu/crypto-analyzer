@@ -450,4 +450,10 @@ fn failed_candidate_does_not_stop_the_others_and_conditions_must_match() {
     let mut cs = candidates();
     cs[2].label = "hold".into();
     assert!(run_backtest_set(&db, &catalog, &mut cs).is_err());
+    // 表の区切りや制御文字を含む名前は認めない
+    for bad in ["a|b", "a\nb", " "] {
+        let mut cs = candidates();
+        cs[2].label = bad.into();
+        assert!(run_backtest_set(&db, &catalog, &mut cs).is_err(), "{bad:?}");
+    }
 }

@@ -289,6 +289,12 @@ fn main() -> Result<()> {
                 let mut candidates = load_candidates(&config, "バックテスト", None)?;
                 let r = run_backtest_set(&db, &catalog, &mut candidates)?;
                 print_set_result(&r);
+                if r.all_failed() {
+                    bail!(
+                        "すべての候補が失敗しました（親の実行 {} は failed）",
+                        r.parent_run_id
+                    );
+                }
                 print!(
                     "{}",
                     report::risk::risk_table(
@@ -368,6 +374,12 @@ fn main() -> Result<()> {
             } else {
                 let r = run_paper_set(&db, &catalog, &mut candidates, opts)?;
                 print_set_result(&r);
+                if r.all_failed() {
+                    bail!(
+                        "すべての候補が失敗しました（親の実行 {} は failed）",
+                        r.parent_run_id
+                    );
+                }
                 print!(
                     "{}",
                     report::risk::risk_table(

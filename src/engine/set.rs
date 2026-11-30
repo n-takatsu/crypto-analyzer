@@ -64,6 +64,13 @@ pub struct SetResult {
     pub skipped: usize,
 }
 
+impl SetResult {
+    /// すべての候補が失敗したか（成功した候補が 1 つもない）。
+    pub fn all_failed(&self) -> bool {
+        self.candidates.iter().all(|c| c.error.is_some())
+    }
+}
+
 /// 候補どうしを比べられるように、条件をそろえているか確かめる。
 fn validate_candidates(candidates: &[Candidate]) -> Result<()> {
     let Some(first) = candidates.first() else {
@@ -72,6 +79,13 @@ fn validate_candidates(candidates: &[Candidate]) -> Result<()> {
     let mut labels = std::collections::HashSet::new();
     for c in candidates {
         validate(&c.cfg)?;
+        // 名前は表示・表・CSV に出すので、空や制御文字・表の区切り（|）を含む名前は認めない
+        if c.label.trim().is_empty() || c.label.chars().any(|ch| ch.is_control() || ch == '|') {
+            return Err(Error::Invalid(format!(
+                "候補の名前に使えない文字が含まれています（空・制御文字・| は使えません）: {:?}",
+                c.label
+            )));
+        }
         if !labels.insert(c.label.as_str()) {
             return Err(Error::Invalid(format!(
                 "候補の名前が重複しています: {}",
@@ -537,8 +551,9 @@ pub fn run_paper_set(
             }
         }
     }
-    // 動き続けた候補が 1 つもなければ（全候補が失敗した）、親も failed にする
-    let parent_status = if active.iter().any(|a| *a) {
+    // 動き続けた候補が 1 つもない（全候補が失敗した）か、候補の状態を更新できなかったなら、
+    // 親も failed にする（親だけが終わった状態に見えないようにする）
+    let parent_status = if active.iter().any(|a| *a) && first_err.is_none() {
         status
     } else {
         "failed"

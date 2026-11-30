@@ -405,6 +405,14 @@ fn csv_text(v: &str) -> String {
     }
 }
 
+/// 表のセルに入れる文字列。制御文字は空白に、表の区切り `|` は `\|` にする。
+fn cell(v: &str) -> String {
+    v.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .replace('|', "\\|")
+}
+
 fn opt_yen(v: Option<Decimal>) -> String {
     v.map(|x| format!("{} 円", x.round_dp(0)))
         .unwrap_or_else(|| "-".into())
@@ -430,10 +438,10 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
         s.push_str(&format!(
             "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
             r.run_id,
-            r.label.as_deref().unwrap_or("-"),
-            r.status,
-            r.strategy,
-            r.params_json,
+            r.label.as_deref().map(cell).unwrap_or_else(|| "-".into()),
+            cell(&r.status),
+            cell(&r.strategy),
+            cell(&r.params_json),
             opt_yen(r.total_jpy),
             opt_pct(r.total_return),
             opt_yen(r.diff_vs_hold_btc),
@@ -598,6 +606,11 @@ mod tests {
             stats(dec("100"), &[dec("100")]).max_drawdown,
             Some(dec("0"))
         );
+    }
+
+    #[test]
+    fn table_cells_escape_delimiters_and_control_chars() {
+        assert_eq!(cell("a|b\nc"), "a\\|b c");
     }
 
     #[test]
