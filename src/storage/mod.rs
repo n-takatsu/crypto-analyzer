@@ -27,6 +27,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "run_market_events",
     "deposits",
     "phase_events",
+    "run_checkpoints",
     "watchlists",
     "watchlist_members",
     "candles",

@@ -530,6 +530,14 @@ CREATE TABLE IF NOT EXISTS phase_events (
 );
 CREATE INDEX IF NOT EXISTS idx_phase_events_run_ts ON phase_events (run_id, ts);
 
+-- デモの実行の状態の写し（#17）。判断時刻ごとに、その判断時刻の記録と同じトランザクションで書き換える。
+-- 中断した実行の再開（paper --resume）に使う。保有・利回りサービスの口・比較基準・入金・段階・戦略の状態を持つ
+CREATE TABLE IF NOT EXISTS run_checkpoints (
+    run_id          INTEGER PRIMARY KEY REFERENCES runs(run_id),
+    ts              INTEGER NOT NULL,           -- 写しを取った判断時刻（equity_snapshots の最後の ts と同じ）
+    state_json      TEXT NOT NULL
+);
+
 -- 比較基準の評価額の推移
 CREATE TABLE IF NOT EXISTS benchmark_snapshots (
     run_id      INTEGER NOT NULL,

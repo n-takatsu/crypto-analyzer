@@ -9,7 +9,7 @@ use crate::domain::{Asset, Timestamp};
 use crate::{Error, Result};
 
 /// 1 銘柄の保有。取得単価は取引所内（`qty`・`locked_qty`）と移送済み（`cold_qty`）で共通の移動平均とする。
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Position {
     /// 取引所内で売却可能な数量（端数を含む）。
     pub qty: Decimal,
@@ -28,7 +28,7 @@ impl Position {
 }
 
 /// 利回りサービスに入れた理由。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LotPurpose {
     /// 戦略が保有している銘柄を、保有中に利回りサービスへ入れたもの。
     Holding,
@@ -37,7 +37,7 @@ pub enum LotPurpose {
 }
 
 /// 利回りサービス中の 1 口（docs/architecture.md §9.1 の LockedLot）。条件は開始時のものを固定で使う。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct YieldLot {
     pub lot_id: u64,
     pub asset: Asset,
@@ -92,7 +92,7 @@ pub struct CostBasisChange {
     pub realized_pnl_jpy: Decimal,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Portfolio {
     pub jpy: Decimal,
     pub positions: BTreeMap<Asset, Position>,

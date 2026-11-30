@@ -54,6 +54,10 @@ target/release/crypto-analyzer compare --peers-of 1 --out compare.csv
 
 # 8. デモ運用（実時間で判断し、公開 API の板で約定を模擬する。API キー不要、Ctrl+C で中断）
 target/release/crypto-analyzer paper --config examples/run.hold_btc.example.toml
+#    ログをファイルにも残す（logs/ は .gitignore 済み）。中断した実行は、同じ設定で同じ実行 ID のまま続けられる
+target/release/crypto-analyzer --log-file logs/paper.log paper --config examples/run.hold_btc.example.toml
+target/release/crypto-analyzer --log-file logs/paper.log paper --config examples/run.hold_btc.example.toml --resume <実行ID>
+#    停電などで running のまま残った実行は、別のプロセスで動いていないことを確かめてから --force-running を付ける
 target/release/crypto-analyzer book-stats --exchange bitbank --pair btc_jpy --notional 50000
 
 # 9. 市場イベントを登録して、成績を切り分ける・売買ルールの有無を比べる
@@ -97,4 +101,5 @@ target/release/crypto-analyzer report --run <実行ID>   # 段階ごとの成績
 - 実装済み（#19）: 逆張り（平均回帰）戦略（`mean_reversion`、パラメータ総当たりにも対応）、複数パターンを並べた実行（`backtest`・`paper` に `--config` を複数指定。デモでは足と板の取得を共有）、リスク指標（日次の変動・下方偏差・最大ドローダウン・最悪の日・直近 N 日）と利用者の閾値によるリスク区分（`risk`）。比較は参考で、設定は自動で切り替えない
 - 実装済み（#22）: 積立専用モデル（`accumulate`。週または N 日ごとの予算を入金として記録し、急騰後は遅らせる・平均を下回れば前倒し・期限には必ず買う。売らない）、入金を考えた時間加重の損益率（`report`・`compare`・`risk`）、単純な積立・一括購入の比較基準（`dca:first_day`・`lump:<銘柄>`）、利用者が指定した税率での税額の見込み（`[tax]`）
 - 実装済み（#23）: 段階の切替（`[[phases]]`。例: 積立から予定日に売買へ。保有は売らずに引き継ぐ）、含み損による切替の延期（日時指定・無期限。無期限は明示したときだけ）、延期と含み損の期間の見える化（`report`・`risk`）、税率の期間（`[[tax.periods]]`）
+- 実装済み（#17）: デモの再開（`paper --resume <実行ID>`。判断時刻ごとに保存した状態の写しから、保有・取得単価・利回りサービスの口・比較基準・積立と入金・段階の切替・戦略の状態を戻し、同じ実行 ID のまま続ける。設定が違う・写しが残高の記録と一致しない場合は拒否）、ログのファイル出力（`--log-file`）
 - 予定: ストレスシナリオ（#15）、閲覧ツールの選定と接続（#16）、デモ運用の長期稼働（#17）

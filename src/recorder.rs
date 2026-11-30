@@ -130,6 +130,30 @@ pub fn finish_run(conn: &Connection, run_id: i64, status: &str) -> Result<()> {
     Ok(())
 }
 
+/// 中断した実行を再開する（#17）。状態を `running` に戻し、期間の終わりを置き換える。
+pub fn resume_run(conn: &Connection, run_id: i64, data_to: Timestamp) -> Result<()> {
+    conn.execute(
+        "UPDATE runs SET status = 'running', finished_at = NULL, data_to = ?2 WHERE run_id = ?1",
+        params![run_id, data_to.ms()],
+    )?;
+    Ok(())
+}
+
+/// デモの実行の状態の写しを保存する（#17。1 実行に 1 行で、判断時刻ごとに書き換える）。
+pub fn upsert_checkpoint(
+    conn: &Connection,
+    run_id: i64,
+    ts: Timestamp,
+    state_json: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO run_checkpoints (run_id, ts, state_json) VALUES (?1, ?2, ?3)
+         ON CONFLICT (run_id) DO UPDATE SET ts = excluded.ts, state_json = excluded.state_json",
+        params![run_id, ts.ms(), state_json],
+    )?;
+    Ok(())
+}
+
 /// 実行が `running` のままなら `failed` にする（すでに終わった状態は変えない）。
 pub fn fail_if_running(conn: &Connection, run_id: i64) -> Result<()> {
     conn.execute(

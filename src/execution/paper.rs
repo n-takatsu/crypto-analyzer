@@ -156,7 +156,9 @@ impl Executor for PaperExecutor {
                 return false;
             }
             let book = self.books.order_book(pair).map_err(|e| {
-                eprintln!("{pair} の板の取得に失敗しました（{e}）。この判断時刻では約定させません");
+                tracing::warn!(
+                    "{pair} の板の取得に失敗しました（{e}）。この判断時刻では約定させません"
+                );
                 e.to_string()
             });
             books.insert(pair.clone(), book);

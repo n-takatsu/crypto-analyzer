@@ -438,7 +438,7 @@ pub fn run_paper_set(
             break;
         }
         if t > range_to {
-            eprintln!(
+            tracing::info!(
                 "{} は設定の期間（{} まで）より後のため、ここで終えます",
                 t.to_jst_string(),
                 range_to.to_jst_string()
@@ -467,7 +467,7 @@ pub fn run_paper_set(
                 match r.refresh(&shared_candles, t) {
                     Ok(()) => {}
                     Err(e) if is_retryable(&e) => {
-                        eprintln!(
+                        tracing::warn!(
                             "{} の足の取得に失敗しました（{e}）。再試行します",
                             t.to_jst_string()
                         );
@@ -508,7 +508,7 @@ pub fn run_paper_set(
                 ready.push(k);
             } else {
                 results[*i].skipped += 1;
-                eprintln!(
+                tracing::warn!(
                     "{} の足が揃わないため、候補 {} はこの判断時刻を見送ります",
                     t.to_jst_string(),
                     results[*i].label
@@ -541,7 +541,7 @@ pub fn run_paper_set(
                 // 1 つの候補の失敗で、ほかの候補を止めない
                 Err(e) => {
                     let e = r.fail(t, e);
-                    eprintln!("候補 {} が失敗しました（{e}）", results[*i].label);
+                    tracing::warn!("候補 {} が失敗しました（{e}）", results[*i].label);
                     results[*i].error = Some(e.to_string());
                     active[k] = false;
                 }

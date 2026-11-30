@@ -120,6 +120,14 @@ pub trait Strategy {
     /// `Target::Accumulate` で指定した銘柄の買いで使った金額（手数料込み。約定しなければ 0）を知らせる
     /// （積立だけが使う）。
     fn on_buy_result(&mut self, _asset: &str, _spent_jpy: Decimal) {}
+    /// 判断の間に持ち越す内部の状態（デモの再開に使う、#17）。状態を持たない戦略は `null`。
+    fn state(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    /// `state` で保存した状態を戻す（デモの再開、#17）。形が合わなければエラー。
+    fn restore_state(&mut self, _state: &serde_json::Value) -> crate::Result<()> {
+        Ok(())
+    }
     /// 段階の切替（#23）を持つ戦略だけが返す。いまの段階の番号（0 から）と戦略の名前。
     fn current_phase(&self) -> Option<(usize, String)> {
         None
