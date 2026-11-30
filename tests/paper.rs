@@ -2304,3 +2304,43 @@ fn resume_records_history_and_warnings() {
     assert!(summary.contains("再開 1 回"), "{summary}");
     assert!(summary.contains("失敗の理由: 取得に失敗"), "{summary}");
 }
+
+/// 再開して最初の判断時刻の足が揃わず見送った場合は、実際に処理した判断時刻で中断と見送りを確定する（#17）。
+#[test]
+fn resume_settles_the_gap_at_the_first_processed_tick() {
+    let f = fixture();
+    let r = try_run_with(
+        &f,
+        &mut resume_acc("20000"),
+        Opts {
+            stop_after: Some(1),
+            ..Opts::new(vec![tick(1), tick(2)])
+        },
+    )
+    .unwrap();
+    f.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    // 6/4 の tick(73) は足が揃わず見送り、6/5 の tick(97) で初めて処理する
+    let r2 = try_resume_with(
+        &f,
+        &mut resume_acc("20000"),
+        Opts {
+            hide: Some(tick(73)),
+            ..Opts::new(vec![tick(73), tick(97)])
+        },
+        r.run_id,
+        false,
+    )
+    .unwrap();
+    assert_eq!((r2.ticks, r2.skipped), (1, 1));
+    // 入金は 6/1 と、処理した 6/5 の 1 回分だけ
+    assert_eq!(
+        rows(
+            &f.db,
+            "SELECT periods FROM deposits WHERE run_id = ?1 ORDER BY ts",
+            r.run_id
+        ),
+        vec![1, 1]
+    );
+    let g = report::gaps::gap_summary(f.db.conn(), r.run_id, None).unwrap();
+    assert_eq!((g.gaps[0].to, g.gaps[0].missed), (tick(97), 95));
+}

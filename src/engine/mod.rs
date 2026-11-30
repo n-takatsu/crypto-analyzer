@@ -541,7 +541,12 @@ struct Runner<'a> {
 
 /// 実行の条件（手数料・送金手数料・利回りサービス・銘柄と上場廃止の記録・銘柄リスト）の要約値（#17）。
 /// 再開したときに、元の実行から条件が変わったかを知らせるために使う（市場イベントは `market_events_digest`）。
-fn conditions_digest(conn: &Connection, exchange: &str, watchlist_id: i64) -> Result<String> {
+fn conditions_digest(
+    conn: &Connection,
+    exchange: &str,
+    fee_exchange: Option<&str>,
+    watchlist_id: i64,
+) -> Result<String> {
     let queries: [(&str, bool); 6] = [
         (
             "SELECT * FROM fee_schedules WHERE exchange = ?1 ORDER BY 1",
@@ -584,6 +589,19 @@ fn conditions_digest(conn: &Connection, exchange: &str, watchlist_id: i64) -> Re
             text.push('\n');
         }
         text.push_str("--\n");
+    }
+    // 手数料を別の取引所の履歴で当てる設定なら、その取引所の手数料の履歴も含める
+    if let Some(fx) = fee_exchange.filter(|f| *f != exchange) {
+        let mut stmt =
+            conn.prepare("SELECT * FROM fee_schedules WHERE exchange = ?1 ORDER BY 1")?;
+        let cols = stmt.column_count();
+        let mut rows = stmt.query([fx])?;
+        while let Some(row) = rows.next()? {
+            for k in 0..cols {
+                text.push_str(&format!("{:?}|", row.get_ref(k)?));
+            }
+            text.push('\n');
+        }
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in text.bytes() {
@@ -814,7 +832,15 @@ impl<'a> Runner<'a> {
             resumed_from: None,
             resume_force: false,
             pending_gap: None,
-            conditions_digest: Some(conditions_digest(conn, &cfg.exchange, watchlist_id)?),
+            conditions_digest: Some(conditions_digest(
+                conn,
+                &cfg.exchange,
+                match &cfg.fee {
+                    FeeMode::Historical { fee_exchange } => fee_exchange.as_deref(),
+                    FeeMode::Fixed { .. } => None,
+                },
+                watchlist_id,
+            )?),
             resume_note: None,
         })
     }
@@ -828,7 +854,9 @@ impl<'a> Runner<'a> {
         match self.resumed_from {
             None => self.start(paper.is_some())?,
             Some(_) => {
-                // 状態の確認と running への切り替えを 1 回の更新で行う（同じ実行の二重の再開を防ぐ）
+                // 状態の確認と running への切り替えを 1 回の更新で行う（同じ実行の二重の再開を防ぐ）。
+                // 再開の履歴の記録と同じトランザクションにし、片方だけが残らないようにする
+                let tx = self.conn.unchecked_transaction()?;
                 if !recorder::resume_run(
                     self.conn,
                     self.run_id,
@@ -858,6 +886,7 @@ impl<'a> Runner<'a> {
                         },
                     )?;
                 }
+                tx.commit()?;
             }
         }
 
@@ -874,29 +903,6 @@ impl<'a> Runner<'a> {
             // 再開した実行: 写しを取った判断時刻以前は処理しない（記録済みの判断を繰り返さない）
             if self.resumed_from.is_some_and(|from| t <= from) {
                 continue;
-            }
-            // 中断していた間の判断時刻は後から埋めず、数だけ示す（#17）
-            if std::mem::take(&mut first)
-                && let Some(from) = self.resumed_from
-            {
-                let iv = self.cfg.interval.duration_ms();
-                missed = usize::try_from(((t.ms() - from.ms()) / iv - 1).max(0)).unwrap_or(0);
-                // 中断した区間は、その判断時刻の処理と同じトランザクションで記録する
-                if missed > 0 {
-                    let mut notes = self.skip_gap_periods(from, t);
-                    notes.extend(self.gap_notes(from, t));
-                    for n in &notes {
-                        tracing::warn!(run_id = self.run_id, "{n}");
-                    }
-                    self.pending_gap = Some((from, missed, notes));
-                }
-                tracing::info!(
-                    run_id = self.run_id,
-                    "実行 {} を {} から再開します（中断していた間の判断時刻 {} 回は処理しません）",
-                    self.run_id,
-                    t.to_jst_string(),
-                    missed
-                );
             }
             // 設定の期間より後の判断時刻は扱わない（期間内の銘柄しか準備していないため）。
             // 実時間の時刻源はこの時刻を返さない。外から渡された時刻源でも同じ扱いにする
@@ -926,6 +932,30 @@ impl<'a> Runner<'a> {
                 if stopped(&paper) {
                     break;
                 }
+            }
+            // 中断していた間の判断時刻は後から埋めず、数だけ示す（#17）。足が揃って実際に処理する
+            // 最初の判断時刻で確定する（足が揃わず見送った判断時刻も、処理しなかった数に含める）
+            if std::mem::take(&mut first)
+                && let Some(from) = self.resumed_from
+            {
+                let iv = self.cfg.interval.duration_ms();
+                missed = usize::try_from(((t.ms() - from.ms()) / iv - 1).max(0)).unwrap_or(0);
+                // 中断した区間は、その判断時刻の処理と同じトランザクションで記録する
+                if missed > 0 {
+                    let mut notes = self.skip_gap_periods(from, t);
+                    notes.extend(self.gap_notes(from, t));
+                    for n in &notes {
+                        tracing::warn!(run_id = self.run_id, "{n}");
+                    }
+                    self.pending_gap = Some((from, missed, notes));
+                }
+                tracing::info!(
+                    run_id = self.run_id,
+                    "実行 {} を {} から再開します（中断していた間の判断時刻 {} 回は処理しません）",
+                    self.run_id,
+                    t.to_jst_string(),
+                    missed
+                );
             }
             match self.process_tick(t, paper.as_ref().map(|o| o.stop.as_ref())) {
                 Ok(TickOutcome::Done) => {}
