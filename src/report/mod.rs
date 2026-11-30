@@ -191,6 +191,8 @@ impl TwrIndex {
                 if base <= Decimal::ZERO {
                     return None;
                 }
+                // 入金直前の点でも高値と下落を更新する（入金前の高値からの下落を取りこぼさない）
+                self.mark(self.index * before);
                 before * (value / base)
             }
             _ => {
@@ -203,12 +205,17 @@ impl TwrIndex {
         };
         let r = factor - Decimal::ONE;
         self.index *= Decimal::ONE + r;
-        self.peak = self.peak.max(self.index);
-        if self.peak > Decimal::ZERO {
-            self.max_drawdown = self.max_drawdown.max((self.peak - self.index) / self.peak);
-        }
+        self.mark(self.index);
         self.steps += 1;
         Some((r, pnl))
+    }
+
+    /// 指数の点で高値と最大ドローダウンを更新する。
+    fn mark(&mut self, index: Decimal) {
+        self.peak = self.peak.max(index);
+        if self.peak > Decimal::ZERO {
+            self.max_drawdown = self.max_drawdown.max((self.peak - index) / self.peak);
+        }
     }
 
     /// ここまでの指数（起点を 1 とする）。
@@ -1045,6 +1052,17 @@ pub fn grid_csv<W: Write>(conn: &Connection, parent_run_id: i64, out: W) -> Resu
 mod tests {
     use super::*;
     use crate::storage::Db;
+
+    #[test]
+    fn drawdown_counts_the_peak_just_before_a_deposit() {
+        use crate::domain::dec;
+        // 100 → 入金直前に 200 → 100 を入金して 285。入金直前の指数 2.0 から 1.9 への 5% の下落
+        let mut t = TwrIndex::new(dec("100"), dec("100"));
+        t.push(dec("285"), dec("200"), Some(dec("200")));
+        assert_eq!(t.index(), dec("1.9"));
+        assert_eq!(t.max_drawdown, dec("0.05"));
+        assert_eq!(t.total_return(), Some(dec("0.9")));
+    }
 
     #[test]
     fn drawdown_starts_from_initial_capital_and_reads_in_a_savepoint() {
