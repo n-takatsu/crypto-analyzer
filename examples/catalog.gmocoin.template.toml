@@ -21,7 +21,8 @@ name = "Bitcoin"
 asset = "ETH"
 name = "Ethereum"
 
-# 売買ペア（取引所の現物）。最小注文数量・数量の刻みは公式の API ドキュメント（取引ルール）で確認する。
+# 売買ペア（取引所の現物）。最小注文数量・数量の刻みは公開 API の取引ルール（GET /public/v1/symbols）の
+# minOrderSize・sizeStep で確認できる（現物は symbol = BTC など。BTC_JPY はレバレッジ取引なので使わない）。
 [[instruments]]
 exchange = "gmocoin"
 pair = "btc_jpy"
@@ -36,6 +37,8 @@ base = "ETH"
 
 # 売買手数料。改定があれば effective_to で区切り、新しい行を足す（適用期間は [from, to)）。
 # 銘柄ごとに料率が違う場合は pair を指定した行を足す（pair 指定の行が優先される）。
+# 現在の料率は取引ルール（GET /public/v1/symbols）の takerFee・makerFee でも確認できるが、返るのは現在の値だけ。
+# 過去の改定履歴は公式のお知らせ・手数料ページで確認し、適用期間ごとに記入する。
 [[fee_schedules]]
 exchange = "gmocoin"
 effective_from = "要確認"   # 例: "2024-01-01"

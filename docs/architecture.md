@@ -167,7 +167,7 @@ flowchart TD
   | 識別子（`exchanges.exchange`） | 取得元 | 備考 |
   |---|---|---|
   | `bitbank` | `market_data::bitbank`（公開 API） | |
-  | `gmocoin` | `market_data::gmo`（公開 API） | 取引所（板取引）の現物。ペア `btc_jpy` を API の銘柄 `BTC` に変換して取得する |
+  | `gmocoin` | `market_data::gmo`（公開 API） | 取引所（板取引）の現物。ペア `btc_jpy` を API の銘柄 `BTC` に変換して取得する。1 時間足以下は 2021-04-15 以降のみ |
 
   取引所の識別子から取得元を選ぶのは `market_data::public_source`。ひな形は `examples/catalog.<取引所>.template.toml`。
 - 約定モデル（半スプレッド・滑り）は実行設定の `[exec_model]` に持つので、取引所ごとに別の実行設定ファイルを用意して値を変える（例: `examples/run.momentum.gmocoin.example.toml`）。
@@ -844,8 +844,8 @@ source_url = "https://..."
 | 項目 | 影響 | 確認先 |
 |---|---|---|
 | bitbank API の現行仕様（エンドポイント、レート制限、取得可能期間） | `market_data::bitbank` | 公式ドキュメント |
-| GMOコイン公開 API の現行仕様（`/public/v1/klines` の銘柄・間隔の表記、`date` の区切りが UTC か JST か、応答形式、レート制限、取得可能期間） | `market_data::gmo` | 公式ドキュメント／実際の応答 |
-| GMOコインの取引所（板取引）の手数料率と改定履歴、送金手数料、最小注文数量・数量の刻み | `fee_schedules` / `withdrawal_fees` / `instruments` | 公式の手数料ページ・取引ルール |
+| GMOコイン公開 API の未確認の点（公式ドキュメントで確認済み: `/public/v1/klines` の銘柄・間隔・`date` の形式、日単位は 20210415 以降で朝 6 時（JST）切り替え、応答形式とエラーコード。未確認: 応答例と朝 6 時切り替えの食い違い、年単位の区切り、Public REST API の呼び出し上限） | `market_data::gmo`（前後 1 単位を余分に要求して期間で絞り込む） | 実際の応答 |
+| GMOコインの取引所（板取引）の手数料率の改定履歴、送金手数料（現在の手数料率・最小注文数量・数量の刻みは `GET /public/v1/symbols` で確認できる） | `fee_schedules` / `withdrawal_fees` / `instruments` | 公式の手数料ページ・お知らせ、取引ルール API |
 | 廃止された銘柄の過去ローソク足を取得できるか | 生存者バイアス対策 | 公式ドキュメント／実際の応答 |
 | 日足の区切りが UTC か JST か | 判断時刻・日次集計 | 公式ドキュメント／実データ |
 | 手数料率と徴収通貨、BTC 送金手数料、過去の改定履歴 | `fee_schedules` / `withdrawal_fees` | 公式の手数料ページ・お知らせ |

@@ -1,14 +1,22 @@
 //! GMOコイン 公開 API（API キー不要）からのローソク足取得。
 //!
-//! 想定している仕様（実装時点で公式ドキュメントでの確認が必要。docs/architecture.md §15）:
-//! - `GET {base}/public/v1/klines?symbol={SYMBOL}&interval={間隔}&date={YYYYMMDD または YYYY}`
+//! 公式の API ドキュメント（KLine情報の取得）で確認した仕様:
+//! - `GET https://api.coin.z.com/public/v1/klines?symbol={SYMBOL}&interval={間隔}&date={YYYYMMDD または YYYY}`
 //! - 現物の銘柄は `BTC`・`ETH` のように基軸通貨の記号で指定する（`BTC_JPY` はレバレッジ取引）。
 //!   本ツールのペア表記 `btc_jpy` から `BTC` に変換する。
-//! - 1 時間足以下は日単位（`YYYYMMDD`）、4 時間足以上は年単位（`YYYY`）で取得する。
-//!   日単位の区切りが UTC か JST（朝 6 時区切りの可能性もある）かは未確認のため、
-//!   期間の前後 1 単位を余分に要求し、取得後に期間で絞り込む。未来の単位は要求しない。
+//! - `YYYYMMDD` で指定できるのは 1min・5min・10min・15min・30min・1hour で、20210415 以降。
+//!   日付は日本時間の朝 6 時に切り替わる。
+//! - `YYYY` で指定できるのは 4hour・8hour・12hour・1day・1week・1month で、取扱開始年以降。
 //! - 応答 `{"status":0,"data":[{"openTime":"開始時刻ms","open":"..","high":"..","low":"..","close":"..","volume":".."}],"responsetime":".."}`
-//!   エラー時は `status` が 0 以外で、`messages` に `message_code` と `message_string` が入る。
+//!   （開始時刻の昇順）。エラー時は `status` が 0 以外で、`messages` に `message_code` と `message_string` が入る。
+//!   `symbol`・`interval`・`date` が不正なら `ERR-5207`、メンテナンス中は `ERR-5201`・`ERR-5202`。
+//!
+//! 未確認の点と、その扱い:
+//! - ドキュメントの応答例（`date=20210417` に対し 2021-04-17 01:00 JST 始まりの 1 分足）は朝 6 時の切り替えと
+//!   合わないため、日単位は前後 1 日を余分に要求する。年単位の区切り（JST の 1 月 1 日 0 時か 6 時か）も
+//!   記載がないため、前後 1 年を余分に要求する。余分に要求した単位の `ERR-5207`（取扱開始前など）は無視し、
+//!   取得後に期間で絞り込む。
+//! - Public API（REST）の呼び出し上限は記載がないため、リクエストの間隔を空ける（`request_interval`）。
 
 use std::thread::sleep;
 use std::time::Duration;
@@ -83,37 +91,79 @@ pub fn symbol_for_pair(pair: &str) -> Result<String> {
     Ok(base.to_uppercase())
 }
 
-/// 取得単位の文字列を列挙する。日付の区切りが未確認のため、期間の前後 1 単位を含める。
-/// 現在の日付（JST）より後の単位は含めない。
-pub fn period_keys(interval: Interval, range: TimeRange, now: Timestamp) -> Result<Vec<String>> {
+/// `YYYYMMDD` で指定できる最初の日付（公式ドキュメント: 20210415 以降）。
+pub const FIRST_DAILY_KEY: &str = "20210415";
+
+/// 取得単位。`margin` は区切りの不確かさに備えて余分に要求する単位（取扱開始前などのエラーは無視する）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeriodKey {
+    pub key: String,
+    pub margin: bool,
+}
+
+/// 取得単位を列挙する。
+///
+/// - 日単位: 朝 6 時（JST）切り替えの日付（UTC の時刻に 3 時間を足した日付）で期間を覆い、前後 1 日を余分に加える。
+///   20210415 より前と、現在の日付より後は含めない。
+/// - 年単位: JST の年で期間を覆い、前後 1 日がまたぐ年も余分に加える。現在の年より後は含めない。
+pub fn period_keys(interval: Interval, range: TimeRange, now: Timestamp) -> Result<Vec<PeriodKey>> {
     let to_excl = range.to.min(now.plus_ms(1));
     if to_excl <= range.from {
         return Ok(Vec::new());
     }
-    let jst = |t: Timestamp| {
-        t.plus_ms(9 * 3_600_000)
+    let shifted = |t: Timestamp, hours: i64| {
+        t.plus_ms(hours * 3_600_000)
             .to_utc()
             .map(|d| d.date_naive())
             .ok_or_else(|| Error::Invalid("時刻が範囲外です".into()))
     };
-    let today = jst(now)?;
-    let first = jst(range.from)? - ChronoDuration::days(1);
-    let last = (jst(to_excl.plus_ms(-1))? + ChronoDuration::days(1)).min(today);
+    let last_ms = to_excl.plus_ms(-1);
     let mut keys = Vec::new();
     if interval.is_hourly_or_shorter() {
-        let mut d = first;
-        while d <= last {
-            keys.push(d.format("%Y%m%d").to_string());
+        // 朝 6 時（JST = UTC+9）切り替えの日付 = UTC + 3 時間の日付
+        let (first, last, today) = (
+            shifted(range.from, 3)?,
+            shifted(last_ms, 3)?,
+            shifted(now, 3)?,
+        );
+        let min_day = chrono::NaiveDate::parse_from_str(FIRST_DAILY_KEY, "%Y%m%d")
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        if last < min_day {
+            return Err(Error::Invalid(format!(
+                "GMOコインの {} 足は {FIRST_DAILY_KEY} 以降の日付しか取得できません",
+                interval.as_str()
+            )));
+        }
+        let mut d = (first - ChronoDuration::days(1)).max(min_day);
+        let end = (last + ChronoDuration::days(1)).min(today);
+        while d <= end {
+            keys.push(PeriodKey {
+                key: d.format("%Y%m%d").to_string(),
+                margin: d < first || d > last,
+            });
             d = d
                 .succ_opt()
                 .ok_or_else(|| Error::Invalid("日付が範囲外です".into()))?;
         }
     } else {
-        for y in first.year()..=last.year() {
-            keys.push(format!("{y:04}"));
+        let (first, last) = (shifted(range.from, 9)?.year(), shifted(last_ms, 9)?.year());
+        let lo = (shifted(range.from, 9)? - ChronoDuration::days(1)).year();
+        let hi = (shifted(last_ms, 9)? + ChronoDuration::days(1))
+            .year()
+            .min(shifted(now, 9)?.year());
+        for y in lo..=hi {
+            keys.push(PeriodKey {
+                key: format!("{y:04}"),
+                margin: y < first || y > last,
+            });
         }
     }
     Ok(keys)
+}
+
+/// 応答が `symbol`・`interval`・`date` の不正（`ERR-5207`）を示すエラーか。
+fn is_invalid_date_error(e: &Error) -> bool {
+    matches!(e, Error::Fetch(m) if m.contains("ERR-5207"))
 }
 
 #[derive(Deserialize)]
@@ -192,17 +242,23 @@ impl CandleSource for GmoCoinPublic {
         let symbol = symbol_for_pair(pair)?;
         let mut all = Vec::new();
         let now = Timestamp(chrono::Utc::now().timestamp_millis());
-        for (i, key) in period_keys(interval, range, now)?.iter().enumerate() {
+        for (i, pk) in period_keys(interval, range, now)?.iter().enumerate() {
             if i > 0 {
                 sleep(self.request_interval);
             }
             let url = format!(
-                "{}/public/v1/klines?symbol={symbol}&interval={}&date={key}",
+                "{}/public/v1/klines?symbol={symbol}&interval={}&date={}",
                 self.base_url,
-                interval.as_str()
+                interval.as_str(),
+                pk.key
             );
             let body = self.get(&url)?;
-            let candles = parse_klines(&body)?;
+            let candles = match parse_klines(&body) {
+                Ok(c) => c,
+                // 余分に要求した単位が取扱開始前などで指定できない場合は飛ばす
+                Err(e) if pk.margin && is_invalid_date_error(&e) => continue,
+                Err(e) => return Err(e),
+            };
             if let Some(c) = candles.iter().find(|c| !aligned(c, interval)) {
                 return Err(Error::Parse(format!(
                     "要求した間隔 {} に合わない開始時刻の足が返りました（{}）",
@@ -254,27 +310,113 @@ mod tests {
     }
 
     #[test]
-    fn keys_cover_one_unit_before_and_after() {
+    fn parse_documented_example() {
+        // 公式ドキュメントの応答例（1 分足）をそのまま記録したもの
+        let body = include_str!("../../tests/fixtures/gmocoin_klines_1min_doc.json");
+        let candles = parse_klines(body).unwrap();
+        assert_eq!(candles.len(), 2);
+        assert_eq!(candles[0].open_time, Timestamp(1_618_588_800_000));
+        assert_eq!(
+            candles[1].open_time.ms() - candles[0].open_time.ms(),
+            60_000
+        );
+        assert_eq!(candles[0].close, dec("6418253"));
+        assert_eq!(candles[1].volume, dec("0.0001"));
+        assert!(candles.iter().all(|c| aligned(c, Interval::Min1)));
+    }
+
+    #[test]
+    fn invalid_date_error_is_recognized() {
+        let body = r#"{"status":1,"messages":[{"message_code":"ERR-5207","message_string":"The symbol, interval, or date is invalid."}],"responsetime":"2024-01-01T00:00:00.000Z"}"#;
+        assert!(is_invalid_date_error(&parse_klines(body).unwrap_err()));
+        let other = r#"{"status":5,"messages":[{"message_code":"ERR-5201","message_string":"MAINTENANCE."}]}"#;
+        assert!(!is_invalid_date_error(&parse_klines(other).unwrap_err()));
+    }
+
+    fn keys(v: Vec<PeriodKey>) -> Vec<(String, bool)> {
+        v.into_iter().map(|k| (k.key, k.margin)).collect()
+    }
+
+    #[test]
+    fn daily_keys_follow_the_6am_jst_switch_with_margins() {
         let t = |s: &str| Timestamp::parse(s).unwrap();
         let now = t("2026-11-29T12:00:00Z");
+        // JST 2024-01-01 00:00 〜 01-03 00:00。朝 6 時切り替えでは 12/31・1/1・1/2 にまたがる
         let r = TimeRange::new(t("2024-01-01"), t("2024-01-03")).unwrap();
-        // JST の 1/1〜1/2 を含む期間。前後 1 日を足す
         assert_eq!(
-            period_keys(Interval::Hour1, r, now).unwrap(),
-            vec!["20231231", "20240101", "20240102", "20240103"]
+            keys(period_keys(Interval::Hour1, r, now).unwrap()),
+            vec![
+                ("20231230".to_string(), true),
+                ("20231231".to_string(), false),
+                ("20240101".to_string(), false),
+                ("20240102".to_string(), false),
+                ("20240103".to_string(), true),
+            ]
         );
+        // 朝 6 時（JST）ちょうどからの 1 日は、その日付だけで覆える
+        let r = TimeRange::new(
+            t("2024-01-01T06:00:00+09:00"),
+            t("2024-01-02T06:00:00+09:00"),
+        )
+        .unwrap();
         assert_eq!(
-            period_keys(Interval::Day1, r, now).unwrap(),
-            vec!["2023", "2024"]
+            keys(period_keys(Interval::Min5, r, now).unwrap()),
+            vec![
+                ("20231231".to_string(), true),
+                ("20240101".to_string(), false),
+                ("20240102".to_string(), true),
+            ]
         );
-        // 未来の日付は要求しない（今日の JST の日付まで）
+        // 20210415 より前は要求しない。期間がすべて前ならエラー
+        let r = TimeRange::new(
+            t("2021-04-15T06:00:00+09:00"),
+            t("2021-04-16T06:00:00+09:00"),
+        )
+        .unwrap();
+        assert_eq!(
+            keys(period_keys(Interval::Min1, r, now).unwrap()),
+            vec![
+                ("20210415".to_string(), false),
+                ("20210416".to_string(), true)
+            ]
+        );
+        let r = TimeRange::new(t("2020-01-01"), t("2020-02-01")).unwrap();
+        assert!(period_keys(Interval::Min1, r, now).is_err());
+        // 現在の日付より後は要求しない
         let r = TimeRange::new(t("2026-11-29"), t("2026-12-05")).unwrap();
         assert_eq!(
-            period_keys(Interval::Min5, r, now).unwrap(),
-            vec!["20261128", "20261129"]
+            keys(period_keys(Interval::Min5, r, now).unwrap()),
+            vec![
+                ("20261127".to_string(), true),
+                ("20261128".to_string(), false),
+                ("20261129".to_string(), false),
+            ]
         );
         let r = TimeRange::new(t("2026-12-01"), t("2026-12-02")).unwrap();
         assert!(period_keys(Interval::Min5, r, now).unwrap().is_empty());
+    }
+
+    #[test]
+    fn yearly_keys_add_neighbouring_years_only_near_the_boundary() {
+        let t = |s: &str| Timestamp::parse(s).unwrap();
+        let now = t("2026-11-29T12:00:00Z");
+        let r = TimeRange::new(t("2024-01-01"), t("2025-01-01")).unwrap();
+        assert_eq!(
+            keys(period_keys(Interval::Day1, r, now).unwrap()),
+            vec![
+                ("2023".to_string(), true),
+                ("2024".to_string(), false),
+                ("2025".to_string(), true),
+            ]
+        );
+        let r = TimeRange::new(t("2024-03-01"), t("2024-06-01")).unwrap();
+        assert_eq!(
+            keys(period_keys(Interval::Hour4, r, now).unwrap()),
+            vec![("2024".to_string(), false)]
+        );
+        // 現在の年より後は要求しない
+        let r = TimeRange::new(t("2026-12-01"), t("2027-01-05")).unwrap();
+        assert!(period_keys(Interval::Day1, r, now).unwrap().is_empty());
     }
 }
 
