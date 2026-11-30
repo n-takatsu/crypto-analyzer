@@ -1983,3 +1983,34 @@ fn running_run_is_resumed_with_force() {
     .unwrap();
     assert_eq!((r2.run_id, r2.status), (r.run_id, "finished"));
 }
+
+/// 同じ実行を 2 つのプロセスがほぼ同時に再開しようとしても、running に切り替えられるのは先の 1 つだけ（#17）。
+#[test]
+fn only_one_process_can_claim_a_resume() {
+    use crypto_analyzer::recorder::resume_run;
+    let f = fixture();
+    let mut s = resume_acc("20000");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            stop_after: Some(2),
+            ..Opts::new(vec![tick(1), tick(14), tick(15)])
+        },
+    )
+    .unwrap();
+    assert_eq!(r.status, "aborted");
+    let c = f.db.conn();
+    // 1 つ目が切り替えると、2 つ目（running を受け付けない）は切り替えられない
+    assert!(resume_run(c, r.run_id, tick(100), false).unwrap());
+    assert!(!resume_run(c, r.run_id, tick(100), false).unwrap());
+    // running を受け付ける指定なら切り替えられる（利用者が二重に動いていないことを確かめた場合）
+    assert!(resume_run(c, r.run_id, tick(100), true).unwrap());
+    // 終わった実行は切り替えない
+    c.execute(
+        "UPDATE runs SET status = 'finished' WHERE run_id = ?1",
+        [r.run_id],
+    )
+    .unwrap();
+    assert!(!resume_run(c, r.run_id, tick(100), true).unwrap());
+}

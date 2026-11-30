@@ -130,13 +130,22 @@ pub fn finish_run(conn: &Connection, run_id: i64, status: &str) -> Result<()> {
     Ok(())
 }
 
-/// 中断した実行を再開する（#17）。状態を `running` に戻し、期間の終わりを置き換える。
-pub fn resume_run(conn: &Connection, run_id: i64, data_to: Timestamp) -> Result<()> {
-    conn.execute(
-        "UPDATE runs SET status = 'running', finished_at = NULL, data_to = ?2 WHERE run_id = ?1",
-        params![run_id, data_to.ms()],
+/// 中断した実行を再開する（#17）。デモの実行が `aborted`・`failed`（`allow_running` なら `running` も）のときだけ、
+/// 状態を `running` に戻し、期間の終わりを置き換える。確認と更新を 1 つの文で行うので、同じ実行を 2 つのプロセスが
+/// ほぼ同時に再開しようとしても、先に更新した方だけが `true` になる。
+pub fn resume_run(
+    conn: &Connection,
+    run_id: i64,
+    data_to: Timestamp,
+    allow_running: bool,
+) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE runs SET status = 'running', finished_at = NULL, data_to = ?2
+         WHERE run_id = ?1 AND mode = 'paper'
+           AND (status IN ('aborted', 'failed') OR (?3 AND status = 'running'))",
+        params![run_id, data_to.ms(), allow_running],
     )?;
-    Ok(())
+    Ok(n == 1)
 }
 
 /// デモの実行の状態の写しを保存する（#17。1 実行に 1 行で、判断時刻ごとに書き換える）。

@@ -529,6 +529,8 @@ struct Runner<'a> {
     phase: PhaseState,
     /// 再開した実行（#17）なら、状態の写しを取った判断時刻。
     resumed_from: Option<Timestamp>,
+    /// 再開で `running` のまま残った実行も受け付けるか（`--force-running`）。
+    resume_force: bool,
 }
 
 /// 段階の切替の進み具合（#23）。切り替えるたびに初めに戻す（`started` を除く）。
@@ -750,6 +752,7 @@ impl<'a> Runner<'a> {
             deposit_origin: None,
             phase: PhaseState::default(),
             resumed_from: None,
+            resume_force: false,
         })
     }
 
@@ -761,7 +764,20 @@ impl<'a> Runner<'a> {
         };
         match self.resumed_from {
             None => self.start(paper.is_some())?,
-            Some(_) => recorder::resume_run(self.conn, self.run_id, self.cfg.range.to)?,
+            Some(_) => {
+                // 状態の確認と running への切り替えを 1 回の更新で行う（同じ実行の二重の再開を防ぐ）
+                if !recorder::resume_run(
+                    self.conn,
+                    self.run_id,
+                    self.cfg.range.to,
+                    self.resume_force,
+                )? {
+                    return Err(Error::Invalid(format!(
+                        "実行 {} の状態が変わったため再開できません（別のプロセスが先に再開した可能性があります）",
+                        self.run_id
+                    )));
+                }
+            }
         }
 
         let conn = self.conn;
@@ -1791,6 +1807,7 @@ impl<'a> Runner<'a> {
         self.phase = cp.phase;
         self.run_id = id;
         self.resumed_from = Some(cp.ts);
+        self.resume_force = opts.force_running;
         Ok(())
     }
 
