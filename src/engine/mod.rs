@@ -195,6 +195,27 @@ fn is_retryable(e: &Error) -> bool {
     matches!(e, Error::Fetch(_) | Error::Parse(_))
 }
 
+/// 売却できる最小の保有量（これ未満は端数）。
+///
+/// 執行は数量を `qty_step` に切り捨ててから `min_order_qty` と比べるので、
+/// `min_order_qty` を刻みに切り上げた値と 1 刻みの大きい方になる。保有量がこれ以上なら、
+/// 切り捨てた数量も最小注文数量以上になる。どちらも未登録なら `None`（0 を超えれば売却できる）。
+fn sell_threshold_of(min_order_qty: Option<Decimal>, qty_step: Option<Decimal>) -> Option<Decimal> {
+    let Some(step) = qty_step.filter(|s| *s > Decimal::ZERO) else {
+        return min_order_qty;
+    };
+    let min = min_order_qty.unwrap_or_default();
+    // 割り算の丸めで 1 刻み多く切り上がった場合は戻す（「min 以上の最小の step の倍数」）
+    let mut r = (min / step).ceil() * step;
+    while r - step >= min {
+        r -= step;
+    }
+    while r < min {
+        r += step;
+    }
+    Some(step.max(r))
+}
+
 /// `wait` だけ待つ。中断の合図があれば途中でやめて false を返す。
 fn sleep_unless_stopped(wait: Duration, stop: &AtomicBool) -> bool {
     let end = std::time::Instant::now() + wait;
@@ -708,6 +729,12 @@ impl<'a> Runner<'a> {
             .and_then(|i| i.min_order_qty)
     }
 
+    /// 売却できる最小の保有量（これ未満は端数）。`sell_threshold_of` を参照。
+    fn sell_threshold(&self, asset: &str) -> Option<Decimal> {
+        let inst = self.catalog.instrument(&self.cfg.exchange, asset)?;
+        sell_threshold_of(inst.min_order_qty, inst.qty_step)
+    }
+
     fn fee_for(&self, asset: &str, t: Timestamp) -> Result<FeeRate> {
         match &self.cfg.fee {
             FeeMode::Fixed { maker, taker } => Ok(FeeRate {
@@ -898,7 +925,7 @@ impl<'a> Runner<'a> {
             }
         }
 
-        let sellable = self.portfolio.sellable(&prices, |a| self.min_qty(a));
+        let sellable = self.portfolio.sellable(&prices, |a| self.sell_threshold(a));
         let (primary, _) = self.holding_primary(t, &sellable);
 
         // 2. 廃止発表済みの保有は売却する（見送りルール・通常の判断より優先）。
@@ -944,7 +971,7 @@ impl<'a> Runner<'a> {
                 for id in self.lot_ids(|l| l.asset == *a && !l.exit_requested()) {
                     self.exit_lot(t, Some(did), id, true)?;
                 }
-                let sellable = self.portfolio.sellable(&prices, |x| self.min_qty(x));
+                let sellable = self.portfolio.sellable(&prices, |x| self.sell_threshold(x));
                 if sellable.contains(a) {
                     let model = self.cfg.exec_model.for_delist(self.pair(a)?);
                     let qty = self.portfolio.qty(a);
@@ -1512,7 +1539,7 @@ impl<'a> Runner<'a> {
             }
         }
         // 解除で売却可能に戻った分を含めて計画する
-        let sellable = self.portfolio.sellable(prices, |a| self.min_qty(a));
+        let sellable = self.portfolio.sellable(prices, |a| self.sell_threshold(a));
         // 保有目的の口だけを保有済みとみなす（利確分の貸出は取引資金の保有ではない）
         let target_locked = target_name.as_ref().is_some_and(|a| {
             self.portfolio
@@ -1545,7 +1572,7 @@ impl<'a> Runner<'a> {
                     // 売却できない端数だけが残る場合は買いに進む。
                     let still_sellable = self
                         .portfolio
-                        .sellable(&self.prices(t), |x| self.min_qty(x))
+                        .sellable(&self.prices(t), |x| self.sell_threshold(x))
                         .contains(&a);
                     if filled.is_none() || still_sellable {
                         break;
@@ -1606,7 +1633,7 @@ impl<'a> Runner<'a> {
         if excess < cfg.threshold_jpy || excess <= Decimal::ZERO {
             return Ok(());
         }
-        let sellable = self.portfolio.sellable(&prices, |a| self.min_qty(a));
+        let sellable = self.portfolio.sellable(&prices, |a| self.sell_threshold(a));
         // BTC 以外を保有していれば（利回りサービス中を含む）、移送のためだけの売却はしない。
         if sellable.iter().any(|a| a != BTC)
             || self
@@ -1995,7 +2022,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
         assert!(
             runner
                 .portfolio
-                .sellable(&prices, |a| runner.min_qty(a))
+                .sellable(&prices, |a| runner.sell_threshold(a))
                 .is_empty(),
             "端数は売却対象外"
         );
@@ -2009,5 +2036,162 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
         assert_eq!(transfers, 1, "移送が行われる");
         let hot = runner.portfolio.hot_value(&runner.prices(t));
         assert!(hot >= dec("10000"), "移送後の評価額 {hot} が元手を下回った");
+    }
+
+    /// 乗り換えの売りで、刻み未満（最小注文数量以上）の端数が残っても、同じ判断時刻に買いへ進む。
+    #[test]
+    fn sub_step_remainder_does_not_block_the_switch_buy() {
+        const CAT: &str = r#"
+[[exchanges]]
+exchange = "ex"
+name = "Test exchange"
+
+[[assets]]
+asset = "BTC"
+[[assets]]
+asset = "ETH"
+
+[[instruments]]
+exchange = "ex"
+pair = "btc_jpy"
+base = "BTC"
+min_order_qty = "0.0001"
+qty_step = "0.0001"
+
+# 刻みが最小注文数量より大きい
+[[instruments]]
+exchange = "ex"
+pair = "eth_jpy"
+base = "ETH"
+min_order_qty = "0.0001"
+qty_step = "0.001"
+
+[[fee_schedules]]
+exchange = "ex"
+effective_from = "2023-01-01"
+maker_rate = "0"
+taker_rate = "0.001"
+
+[[watchlists]]
+name = "main"
+members = [
+  { asset = "BTC", added_at = "2023-01-01" },
+  { asset = "ETH", added_at = "2023-01-01" },
+]
+"#;
+        let db = Db::open_in_memory().unwrap();
+        import::import_str(db.conn(), CAT).unwrap();
+        let day = Interval::Day1.duration_ms();
+        let t0 = Timestamp::parse("2024-01-01T00:00:00Z").unwrap();
+        for (pair, price) in [("btc_jpy", "10000000"), ("eth_jpy", "500000")] {
+            let candles: Vec<Candle> = (0..10)
+                .map(|i| Candle {
+                    open_time: t0.plus_ms(i * day),
+                    open: dec(price),
+                    high: dec(price),
+                    low: dec(price),
+                    close: dec(price),
+                    volume: dec("1"),
+                })
+                .collect();
+            upsert_candles(
+                db.conn(),
+                "ex",
+                pair,
+                Interval::Day1,
+                &candles,
+                "test",
+                Timestamp(0),
+            )
+            .unwrap();
+        }
+        let catalog = Catalog::load(db.conn()).unwrap();
+        let cfg = RunConfig {
+            exchange: "ex".into(),
+            interval: Interval::Day1,
+            range: TimeRange::new(t0.plus_ms(day), t0.plus_ms(9 * day)).unwrap(),
+            watchlist: "main".into(),
+            initial_jpy: dec("10000"),
+            fee: FeeMode::Historical { fee_exchange: None },
+            exec_model: ExecModel {
+                default: PriceModel {
+                    half_spread_rate: dec("0"),
+                    slippage_rate: dec("0"),
+                },
+                per_pair: HashMap::new(),
+                delist_slippage_rate: dec("0"),
+            },
+            sweep: None,
+            yield_cfg: None,
+            benchmarks: vec![],
+            split_role: None,
+            note: None,
+            code_version: None,
+            unsupported: vec![],
+            parent_run_id: None,
+        };
+        let mut strategy = HoldStrategy::new("BTC");
+        let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
+        runner.run_id = recorder::insert_run(
+            db.conn(),
+            &RunRecord {
+                mode: "backtest",
+                exchange: "ex",
+                watchlist_id: Some(runner.watchlist_id),
+                strategy: "test",
+                params_json: "{}".into(),
+                fee_mode: "historical",
+                fee_exchange: None,
+                fee_override_json: None,
+                exec_model_json: "{}".into(),
+                sweep_json: None,
+                yield_json: None,
+                initial_jpy: dec("10000"),
+                code_version: None,
+                data_from: cfg.range.from,
+                data_to: cfg.range.to,
+                split_role: None,
+                parent_run_id: None,
+                note: None,
+            },
+        )
+        .unwrap();
+        for b in &runner.benches {
+            recorder::insert_benchmark(db.conn(), runner.run_id, &b.name, &serde_json::json!({}))
+                .unwrap();
+        }
+        // ETH 0.0105: 売りは刻み 0.001 に切り捨てて 0.010、0.0005 が残る（最小注文数量以上・刻み未満）
+        runner.portfolio.jpy = Decimal::ZERO;
+        runner.portfolio.positions.insert(
+            "ETH".to_string(),
+            Position {
+                qty: dec("0.0105"),
+                avg_cost: dec("500000"),
+                ..Default::default()
+            },
+        );
+        runner.tick(t0.plus_ms(2 * day)).unwrap();
+        assert_eq!(runner.portfolio.qty("ETH"), dec("0.0005"));
+        assert!(
+            runner.portfolio.qty(BTC) > Decimal::ZERO,
+            "売りの後、同じ判断時刻に BTC を買う"
+        );
+    }
+
+    #[test]
+    fn sell_threshold_accounts_for_qty_step() {
+        use super::sell_threshold_of as th;
+        let d = |x: &str| Some(dec(x));
+        // 刻みが最小注文数量より大きい: 1 刻み未満は売れない
+        assert_eq!(th(d("0.0001"), d("0.001")), d("0.001"));
+        // 最小注文数量が刻みの倍数でない: 切り上げた刻みの倍数
+        assert_eq!(th(d("0.00015"), d("0.0001")), d("0.0002"));
+        // 最小注文数量が刻みの倍数
+        assert_eq!(th(d("0.0003"), d("0.0001")), d("0.0003"));
+        // 最小注文数量が未登録でも、1 刻み未満は売れない
+        assert_eq!(th(None, d("0.0001")), d("0.0001"));
+        // 刻みが未登録なら最小注文数量のまま
+        assert_eq!(th(d("0.0001"), None), d("0.0001"));
+        assert_eq!(th(None, None), None);
     }
 }
