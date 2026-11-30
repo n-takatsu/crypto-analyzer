@@ -442,6 +442,9 @@ struct Runner<'a> {
     pre_deposit_jpy: Option<Decimal>,
     /// 元手と入金の累計。
     deposited_jpy: Decimal,
+    /// 入金の起点を外から決める場合の時刻（複数候補のデモで全候補にそろえる）。`None` なら
+    /// バックテストは実行の期間の開始時刻、デモはその実行の最初の判断時刻。
+    deposit_origin: Option<Timestamp>,
 }
 
 impl<'a> Runner<'a> {
@@ -635,6 +638,7 @@ impl<'a> Runner<'a> {
             deposited_through: None,
             pre_deposit_jpy: None,
             deposited_jpy: cfg.initial_jpy,
+            deposit_origin: None,
         })
     }
 
@@ -1462,7 +1466,11 @@ impl<'a> Runner<'a> {
     /// 一括購入の比較基準には、起点から期間の終わり（バックテストは最後の判断時刻、デモは `to`）までの
     /// 入金の合計をここで持たせる。戻り値は入金済みとみなす最後の期間の番号。
     fn start_deposits(&mut self, t: Timestamp) -> Result<i64> {
-        let origin = if self.paper { t } else { self.cfg.range.from };
+        let origin = match self.deposit_origin {
+            Some(o) => o,
+            None if self.paper => t,
+            None => self.cfg.range.from,
+        };
         self.strategy.set_deposit_origin(origin);
         let plan = self
             .strategy
@@ -1482,6 +1490,13 @@ impl<'a> Runner<'a> {
                     Some((_, v)) => *v += planned,
                     None => b.pending.push((a, planned)),
                 }
+                // 一括購入が最初に持った金額（元手と予定の入金の合計）を記録し、本体の入金の累計と比べられるようにする
+                recorder::update_benchmark_definition(
+                    self.conn,
+                    self.run_id,
+                    &b.name,
+                    &json!({ "spec": b.name, "funded_jpy": fmt_dec(self.cfg.initial_jpy + planned) }),
+                )?;
             }
         }
         // 起点を決め直した戦略のパラメータ（N 日ごとの期間の起点など）で記録を更新する

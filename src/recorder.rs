@@ -152,6 +152,20 @@ pub fn insert_benchmark(
     Ok(())
 }
 
+/// 比較基準の定義（`benchmarks.definition_json`）を更新する（一括購入の比較基準が最初に持った金額、#22）。
+pub fn update_benchmark_definition(
+    conn: &Connection,
+    run_id: i64,
+    name: &str,
+    definition: &serde_json::Value,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE benchmarks SET definition_json = ?3 WHERE run_id = ?1 AND benchmark = ?2",
+        params![run_id, name, definition.to_string()],
+    )?;
+    Ok(())
+}
+
 pub struct DecisionRecord<'a> {
     pub ts: Timestamp,
     pub held_asset: Option<&'a str>,

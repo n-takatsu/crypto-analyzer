@@ -432,6 +432,7 @@ pub fn run_paper_set(
 
     let stop = opts.stop.clone();
     let (mut ticks, mut skipped) = (0usize, 0usize);
+    let mut deposit_origin: Option<Timestamp> = None;
     'ticks: while let Some(t) = clock.next_tick() {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -517,6 +518,14 @@ pub fn run_paper_set(
         if ready.is_empty() {
             skipped += 1;
             continue;
+        }
+        // 積立の入金の起点は、全候補で最初に処理する判断時刻にそろえる（判断に必要な足の本数が違い、
+        // 最初に処理できる時刻が候補ごとにずれても、入金の時期と合計を同じにする）
+        if deposit_origin.is_none() {
+            deposit_origin = Some(t);
+            for (_, r) in runners.iter_mut() {
+                r.deposit_origin = Some(t);
+            }
         }
         // 先に全候補の板を取得する（板は共有するので、取引所への問い合わせは増えない）。
         // ここまでに中断の合図があれば、この判断時刻はどの候補も処理せずに終える

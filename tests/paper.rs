@@ -1524,3 +1524,49 @@ fn paper_accumulate_counts_deposits_from_the_first_decision() {
         start.to_jst_string()
     );
 }
+
+#[test]
+fn paper_set_aligns_deposit_origin_and_notes_lump_funding() {
+    use crypto_analyzer::strategy::accumulate::{Accumulate, AccumulateParams, Period};
+    // 判断に必要な足の本数が違う 2 つの積立。late は最初の判断時刻には足が足りず、後から処理を始める
+    let acc = |lookback: usize| {
+        Accumulate::new(
+            AccumulateParams {
+                period: Period::Days {
+                    days: 1,
+                    anchor_day: 0,
+                },
+                budget_jpy: dec("20000"),
+                targets: vec![("BTC".into(), Decimal::ONE)],
+                lookback,
+                delay_rise: None,
+                buy_below_mean: false,
+            },
+            Interval::Hour1,
+            config().range.from,
+        )
+        .unwrap()
+    };
+    let f = fixture();
+    let mut early = candidate("early", Box::new(acc(2)));
+    early.cfg.benchmarks = vec!["lump:BTC".into()];
+    let mut late = candidate("late", Box::new(acc(60)));
+    late.cfg.benchmarks = vec!["lump:BTC".into()];
+    let mut cs = vec![early, late];
+    // tick(1) は JST の 6/1、tick(30) は 6/2
+    let r = run_set(&f, &mut cs, vec![tick(1), tick(30)]);
+    let by = |l: &str| r.candidates.iter().find(|c| c.label == l).unwrap().clone();
+    assert_eq!((by("early").ticks, by("late").ticks), (2, 1), "{r:?}");
+    // late も最初の判断時刻（tick(1)）を起点に入金を数え、2 期間分を入金する（入金の合計がそろう）
+    let total = |id: i64| -> i64 {
+        count(
+            &f.db,
+            &format!("SELECT COALESCE(SUM(periods), 0) FROM deposits WHERE run_id = {id}"),
+        )
+    };
+    assert_eq!(total(by("early").run_id.unwrap()), 2);
+    assert_eq!(total(by("late").run_id.unwrap()), 2);
+    // デモの一括購入は設定の to までの入金を最初に持つ。途中で終えると、要約でその違いを知らせる
+    let s = report::summary(f.db.conn(), by("early").run_id.unwrap()).unwrap();
+    assert!(s.contains("※ lump:BTC は元手と予定の入金の合計"), "{s}");
+}

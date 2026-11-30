@@ -869,6 +869,18 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
             )),
             _ => s.push_str(&format!("  {b}: 記録なし\n")),
         }
+        // 一括購入は最初に予定の入金の合計を持つ。本体の入金の累計と違えば（デモを途中で止めたなど）知らせる
+        if let Some(funded) = lump_funded(conn, run_id, b)?
+            && let Some(deposited) = m.final_deposited_jpy
+            && funded != deposited
+        {
+            s.push_str(&format!(
+                "    ※ {b} は元手と予定の入金の合計 {} を最初に持ちます。本体の入金の累計 {} と {} 違うため、差は同じ入金額での比較ではありません\n",
+                yen(funded),
+                yen(deposited),
+                signed_yen(funded - deposited)
+            ));
+        }
     }
     if let Some(split) = events::event_split(conn, run_id)? {
         s.push_str("イベント期間との切り分け（参考。上の成績からは除外していない）:\n");
@@ -893,6 +905,29 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
     }
     s.push_str("※ 本ツールは投資助言を行いません。結果は検証用の参考値です。\n");
     Ok(s)
+}
+
+/// 一括購入の比較基準が最初に持った金額（`benchmarks.definition_json` の `funded_jpy`、#22）。
+fn lump_funded(conn: &Connection, run_id: i64, name: &str) -> Result<Option<Decimal>> {
+    if !name.starts_with("lump:") {
+        return Ok(None);
+    }
+    let def: Option<String> = conn
+        .query_row(
+            "SELECT definition_json FROM benchmarks WHERE run_id = ?1 AND benchmark = ?2",
+            rusqlite::params![run_id, name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(def) = def else {
+        return Ok(None);
+    };
+    let v: serde_json::Value = serde_json::from_str(&def)
+        .map_err(|e| Error::Invalid(format!("benchmarks.definition_json を読めません: {e}")))?;
+    v.get("funded_jpy")
+        .and_then(|x| x.as_str())
+        .map(parse_dec)
+        .transpose()
 }
 
 /// パラメータ総当たりの 1 行（探索用・確認用の成績）。
