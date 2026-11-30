@@ -8,6 +8,11 @@
 //! - デモでは、足と板の取得を全候補で共有する（候補を増やしても取引所への問い合わせを増やさない）。
 //!   各候補は同じ板でそれぞれ約定を模擬する（候補どうしの約定は板に影響しない仮定）。
 //! - 1 つの候補が失敗しても、ほかの候補は続ける。失敗した候補は `failed` として記録する。
+//!   成功した候補が 1 つもなければ、親の実行も `failed` にする。
+//! - デモでは、判断に必要な足が揃ったかを候補ごとに判定する。揃わない候補だけがその判断時刻を見送り
+//!   （単独の実行と同じ扱い）、揃った候補は処理を進める（廃止に伴う売却などを他の候補の不足で遅らせない）。
+//! - デモの中断の合図は、全候補の板を取得し終えるまでに受けた場合だけ、その判断時刻を全候補で処理せずに終える。
+//!   板を取得し終えたら、全候補の処理を済ませてから終える（候補ごとに観測した判断時刻がずれないようにする）。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -17,8 +22,8 @@ use std::sync::atomic::Ordering;
 use serde_json::json;
 
 use super::{
-    DataStatus, PaperOptions, RunConfig, Runner, TickOutcome, history_from, is_retryable,
-    run_backtest, sleep_unless_stopped, validate,
+    PaperOptions, RunConfig, Runner, history_from, is_retryable, run_backtest,
+    sleep_unless_stopped, validate,
 };
 use crate::catalog::Catalog;
 use crate::domain::{Candle, Interval, TimeRange, Timestamp};
@@ -46,6 +51,8 @@ pub struct CandidateResult {
     pub run_id: Option<i64>,
     pub status: String,
     pub ticks: usize,
+    /// この候補が、判断に必要な足が揃わず見送った判断時刻の数（デモのみ）。
+    pub skipped: usize,
     pub error: Option<String>,
 }
 
@@ -53,7 +60,7 @@ pub struct CandidateResult {
 pub struct SetResult {
     pub parent_run_id: i64,
     pub candidates: Vec<CandidateResult>,
-    /// 足が揃わず見送った判断時刻の数（デモのみ。全候補で共通）。
+    /// どの候補も足が揃わず、全候補で見送った判断時刻の数（デモのみ）。
     pub skipped: usize,
 }
 
@@ -165,6 +172,7 @@ pub fn run_backtest_set(
                 run_id: Some(r.run_id),
                 status: r.status.to_string(),
                 ticks: r.ticks,
+                skipped: 0,
                 error: None,
             },
             // 1 つの候補の失敗で、ほかの候補を止めない
@@ -173,12 +181,19 @@ pub fn run_backtest_set(
                 run_id: None,
                 status: "failed".into(),
                 ticks: 0,
+                skipped: 0,
                 error: Some(e.to_string()),
             },
         };
         results.push(r);
     }
-    recorder::finish_run(db.conn(), parent, "finished")?;
+    // 成功した候補が 1 つもなければ、比較は成り立たないので親も failed にする
+    let status = if results.iter().any(|r| r.error.is_none()) {
+        "finished"
+    } else {
+        "failed"
+    };
+    recorder::finish_run(db.conn(), parent, status)?;
     Ok(SetResult {
         parent_run_id: parent,
         candidates: results,
@@ -324,6 +339,7 @@ pub fn run_paper_set(
             run_id: None,
             status: "failed".into(),
             ticks: 0,
+            skipped: 0,
             error: None,
         })
         .collect();
@@ -402,15 +418,16 @@ pub fn run_paper_set(
             break;
         }
         shared_books.clear();
-        // 足を取り直し、全候補の判断に必要な足がそろうまで再試行する（再試行は全候補で 1 回ずつ）
-        let mut status = DataStatus::Missing;
+        // 足を取り直し、全候補の判断に必要な足がそろうまで再試行する（再試行は全候補で 1 回ずつ）。
+        // 最後までそろわなければ、そろった候補だけで進める
+        let mut stopped_waiting = false;
         for attempt in 0..=opts.retries {
             if attempt > 0 && !sleep_unless_stopped(opts.retry_wait, &stop) {
-                status = DataStatus::Stopped;
+                stopped_waiting = true;
                 break;
             }
             if stop.load(Ordering::SeqCst) {
-                status = DataStatus::Stopped;
+                stopped_waiting = true;
                 break;
             }
             shared_candles.clear();
@@ -446,29 +463,45 @@ pub fn run_paper_set(
                     .filter(|(_, a)| **a)
                     .all(|((_, r), _)| r.data_ready(t))
             {
-                status = DataStatus::Ready;
                 break;
             }
         }
-        match status {
-            DataStatus::Ready => {}
-            DataStatus::Stopped => break,
-            DataStatus::Missing => {
-                skipped += 1;
-                eprintln!(
-                    "{} の足が揃わないため、この判断時刻を全候補で見送ります",
-                    t.to_jst_string()
-                );
-                continue;
-            }
+        // 中断の合図で待つのをやめた回は、見送りに数えず中断に進む
+        if stopped_waiting {
+            break;
         }
-        for (k, (i, r)) in runners.iter_mut().enumerate() {
+        // 足がそろった候補だけが、この判断時刻を処理する（そろわない候補は単独の実行と同じく見送る）
+        let mut ready = Vec::new();
+        for (k, (i, r)) in runners.iter().enumerate() {
             if !active[k] {
                 continue;
             }
-            match r.process_tick(t, Some(stop.as_ref())) {
-                Ok(TickOutcome::Done) => results[*i].ticks += 1,
-                Ok(TickOutcome::Stopped) => break 'ticks,
+            if r.data_ready(t) {
+                ready.push(k);
+            } else {
+                results[*i].skipped += 1;
+                eprintln!(
+                    "{} の足が揃わないため、候補 {} はこの判断時刻を見送ります",
+                    t.to_jst_string(),
+                    results[*i].label
+                );
+            }
+        }
+        if ready.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        // 先に全候補の板を取得する（板は共有するので、取引所への問い合わせは増えない）。
+        // ここまでに中断の合図があれば、この判断時刻はどの候補も処理せずに終える
+        for &k in &ready {
+            if !runners[k].1.prefetch_books(t, &stop) {
+                break 'ticks;
+            }
+        }
+        for &k in &ready {
+            let (i, r) = &mut runners[k];
+            match r.commit_tick(t) {
+                Ok(()) => results[*i].ticks += 1,
                 // 1 つの候補の失敗で、ほかの候補を止めない
                 Err(e) => {
                     let e = r.fail(t, e);
@@ -491,13 +524,31 @@ pub fn run_paper_set(
     } else {
         "finished"
     };
+    // 1 つの更新が失敗しても、残りの候補と親の状態は更新する（最初のエラーを返す）
+    let mut first_err: Option<Error> = None;
     for (k, (i, r)) in runners.iter().enumerate() {
         if active[k] {
-            recorder::finish_run(db.conn(), r.run_id, status)?;
-            results[*i].status = status.to_string();
+            match recorder::finish_run(db.conn(), r.run_id, status) {
+                Ok(()) => results[*i].status = status.to_string(),
+                Err(e) => {
+                    results[*i].error = Some(e.to_string());
+                    first_err.get_or_insert(e);
+                }
+            }
         }
     }
-    recorder::finish_run(db.conn(), parent, status)?;
+    // 動き続けた候補が 1 つもなければ（全候補が失敗した）、親も failed にする
+    let parent_status = if active.iter().any(|a| *a) {
+        status
+    } else {
+        "failed"
+    };
+    if let Err(e) = recorder::finish_run(db.conn(), parent, parent_status) {
+        first_err.get_or_insert(e);
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
     Ok(SetResult {
         parent_run_id: parent,
         candidates: results,

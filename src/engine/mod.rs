@@ -687,20 +687,31 @@ impl<'a> Runner<'a> {
     /// 判断時刻 t を 1 回処理する（デモでは板を先に取得してから、書き込みトランザクションで処理する）。
     /// `stop` はデモの中断の合図。板の取得の途中や取得後に合図があれば、処理せずに `Stopped` を返す。
     fn process_tick(&mut self, t: Timestamp, stop: Option<&AtomicBool>) -> Result<TickOutcome> {
-        // デモでは、売買しうるペアの板を書き込みトランザクションの外で先に取得しておく
-        // （取引所の応答を待つ間、DB の書き込みロックを持たない。docs/architecture.md §6.1）
-        if let Some(stop) = stop {
-            let pairs = self.book_pairs(t);
-            if !self.executor.prefetch_books(&pairs, stop) || stop.load(Ordering::SeqCst) {
-                return Ok(TickOutcome::Stopped);
-            }
+        if let Some(stop) = stop
+            && !self.prefetch_books(t, stop)
+        {
+            return Ok(TickOutcome::Stopped);
         }
-        // 開始・処理・コミットのどれが失敗しても呼び出し元の失敗処理に進む。
-        // トランザクションはこの中で解放（失敗時はロールバック）される
+        self.commit_tick(t)?;
+        Ok(TickOutcome::Done)
+    }
+
+    /// デモで、売買しうるペアの板を書き込みトランザクションの外で先に取得しておく
+    /// （取引所の応答を待つ間、DB の書き込みロックを持たない。docs/architecture.md §6.1）。
+    /// 取得の途中や取得後に中断の合図があれば `false`。
+    fn prefetch_books(&mut self, t: Timestamp, stop: &AtomicBool) -> bool {
+        let pairs = self.book_pairs(t);
+        self.executor.prefetch_books(&pairs, stop) && !stop.load(Ordering::SeqCst)
+    }
+
+    /// 判断時刻 t を 1 つの書き込みトランザクションで処理する。
+    /// 開始・処理・コミットのどれが失敗しても呼び出し元の失敗処理に進む。
+    /// トランザクションはこの中で解放（失敗時はロールバック）される
+    fn commit_tick(&mut self, t: Timestamp) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         self.tick(t)?;
         tx.commit()?;
-        Ok(TickOutcome::Done)
+        Ok(())
     }
 
     /// tick の失敗を記録し、返すエラーを作る。

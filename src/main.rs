@@ -170,7 +170,7 @@ enum Command {
         /// この親の実行（複数パターンの比較・パラメータ総当たり）に紐づく実行も並べる
         #[arg(long)]
         children_of: Option<i64>,
-        /// 直近の何日分の指標も出すか
+        /// 直近の何日分（JST の暦日。集計時点の日を含む）の指標も出すか
         #[arg(long)]
         window_days: Option<usize>,
         /// 集計時点（この時刻までの記録だけを使う。YYYY-MM-DD は JST の 0 時、または RFC 3339）
@@ -185,7 +185,7 @@ enum Command {
         /// 並べる順（run・return・max_drawdown・volatility）
         #[arg(long, default_value = "run")]
         sort: String,
-        /// 結果を CSV でも出力する
+        /// 結果を CSV でも出力する（新しいファイルとして作る。既にあるファイルには書き出さない）
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -552,8 +552,13 @@ fn main() -> Result<()> {
             };
             print!("{}", report::risk::risk_table(db.conn(), &runs, &opts)?);
             if let Some(path) = out {
-                let f = File::create(&path)
-                    .with_context(|| format!("{} を作成できません", path.display()))?;
+                // 既存のファイル（--db の DB など）を上書きしないよう、新しいファイルとしてだけ作る
+                let f = File::create_new(&path).with_context(|| {
+                    format!(
+                        "{} を作成できません（既にあるファイルには書き出しません）",
+                        path.display()
+                    )
+                })?;
                 let n = report::risk::risk_csv(db.conn(), &runs, &opts, f)?;
                 eprintln!("{n} 行を {} に出力しました", path.display());
             }
@@ -634,14 +639,14 @@ fn load_candidates(
 
 fn print_set_result(r: &SetResult) {
     println!(
-        "複数パターンの比較を実行 {} に記録しました（足が揃わず見送り {} 回）",
+        "複数パターンの比較を実行 {} に記録しました（全候補で足が揃わず見送り {} 回）",
         r.parent_run_id, r.skipped
     );
     for c in &r.candidates {
         match (&c.run_id, &c.error) {
             (Some(id), None) => println!(
-                "  {}: 実行 {id}（{}、判断 {} 回）",
-                c.label, c.status, c.ticks
+                "  {}: 実行 {id}（{}、判断 {} 回、足が揃わず見送り {} 回）",
+                c.label, c.status, c.ticks, c.skipped
             ),
             (id, Some(e)) => println!(
                 "  {}: {}失敗しました（{e}）",

@@ -137,13 +137,13 @@ impl Strategy for MeanReversion {
                 _ => 1,
             };
             self.held = Some((h.clone(), count));
+            // 売る判断でも保有回数は消さない。売れずに保有が残れば、次の判断でも同じ理由で売る
+            // （売れて JPY になれば、待機中の分岐で消す）
             if !market.universe().contains(&h) {
-                self.held = None;
                 return cash(format!("保有中の {h} が購入対象から外れたため JPY に戻す"));
             }
             match self.mean_and_last(market, &h) {
                 Some((mean, last)) if last >= mean => {
-                    self.held = None;
                     return cash(format!(
                         "{h} の終値 {last} が直近 {} 本の平均 {} に戻ったため売る",
                         self.p.lookback,
@@ -153,7 +153,6 @@ impl Strategy for MeanReversion {
                 _ => {}
             }
             if self.p.max_hold_bars > 0 && count >= self.p.max_hold_bars {
-                self.held = None;
                 return cash(format!(
                     "{h} の保有が上限の {} 回に達したため売る",
                     self.p.max_hold_bars
@@ -294,6 +293,14 @@ mod tests {
             Target::Hold { .. }
         ));
         assert_eq!(decide(&mut s, &down(), Some("ETH")).target, Target::Cash);
+        // 売れずに保有が残った（約定しなかった）なら、次の判断でもすぐ売る
+        assert_eq!(decide(&mut s, &down(), Some("ETH")).target, Target::Cash);
+        // 売れて JPY に戻れば数え直す
+        decide(&mut s, &down(), None);
+        assert!(matches!(
+            decide(&mut s, &down(), Some("ETH")).target,
+            Target::Hold { .. }
+        ));
     }
 
     #[test]

@@ -65,7 +65,9 @@ target/release/crypto-analyzer compare --rule-peers-of 1
 #     比較は参考です。良し悪しの判断や推奨はせず、動いている候補の設定も自動で切り替えません
 target/release/crypto-analyzer backtest --config examples/run.hold_btc.example.toml \
   --config examples/run.momentum.example.toml --config examples/run.mean_reversion.example.toml
-target/release/crypto-analyzer risk --children-of 10 --window-days 30 --levels 0.1,0.25 --out risk.csv
+#     <親の実行ID> は、直前の backtest が表示した「複数パターンの比較を実行 N に記録しました」の N に置き換える
+#     --out は新しいファイルにだけ書き出す（既にあるファイルは上書きしない）
+target/release/crypto-analyzer risk --children-of <親の実行ID> --window-days 30 --levels 0.1,0.25 --out risk.csv
 # デモでも同時に動かせる（足と板の取得は候補の間で共有する）
 target/release/crypto-analyzer paper --config a.local.toml --config b.local.toml
 ```

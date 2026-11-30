@@ -378,6 +378,51 @@ fn backtest_set_records_each_candidate_and_compares_risk() {
     };
     let rows = report::risk::risk_rows(db.conn(), &children[..1], &early).unwrap();
     assert!(rows[0].risk.all.days <= 5, "{:?}", rows[0].risk.all);
+
+    // 最初の記録より前の集計時点では、最大DDは欠測（0% にしない）で、区分も付けない
+    let none = RiskOptions {
+        as_of: Some(day("2000-01-01")),
+        levels: vec![dec("0.1"), dec("0.25")],
+        window_days: Some(7),
+        ..Default::default()
+    };
+    let rows = report::risk::risk_rows(db.conn(), &children[..1], &none).unwrap();
+    assert_eq!(rows[0].risk.all.max_drawdown, None);
+    assert_eq!(rows[0].risk.recent.as_ref().unwrap().max_drawdown, None);
+    assert_eq!(rows[0].bucket, None);
+
+    // --sort run は、指定の順によらず実行 ID の昇順
+    let reversed: Vec<i64> = children.iter().rev().copied().collect();
+    let rows = report::risk::risk_rows(db.conn(), &reversed, &RiskOptions::default()).unwrap();
+    let mut ids: Vec<i64> = rows.iter().map(|r| r.run_id).collect();
+    let sorted = {
+        let mut v = ids.clone();
+        v.sort();
+        v
+    };
+    assert_eq!(ids, sorted);
+    ids.dedup();
+    assert_eq!(ids.len(), children.len());
+}
+
+#[test]
+fn backtest_set_parent_fails_when_every_candidate_fails() {
+    let (db, catalog) = setup();
+    let mut cs = candidates();
+    for c in &mut cs {
+        c.cfg.watchlist = "nope".into();
+    }
+    let r = run_backtest_set(&db, &catalog, &mut cs).unwrap();
+    assert!(r.candidates.iter().all(|c| c.status == "failed"));
+    let status: String = db
+        .conn()
+        .query_row(
+            "SELECT status FROM runs WHERE run_id = ?1",
+            [r.parent_run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "failed");
 }
 
 #[test]

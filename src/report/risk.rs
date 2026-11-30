@@ -5,7 +5,7 @@
 //! その時刻までの記録だけを使う（集計時点より後のデータを参照しない）。
 //! 金額・比率は `Decimal` で計算し、平方根も `rust_decimal` の数学関数で求める（f64 を使わない）。
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use rust_decimal::{Decimal, MathematicalOps};
 
 use crate::domain::{Timestamp, parse_dec};
@@ -23,8 +23,9 @@ pub struct RiskStats {
     pub volatility: Option<Decimal>,
     /// 下方偏差（損失の日だけの二乗平均の平方根。利益の日は 0 として数える）。日がなければ `None`。
     pub downside_deviation: Option<Decimal>,
-    /// 最大ドローダウン（比率）。期間全体では元手を起点にする。
-    pub max_drawdown: Decimal,
+    /// 最大ドローダウン（比率）。JST の日ごとの最後の評価額（日次終値）で求める。期間全体では元手を、
+    /// 直近の期間ではその直前の日の評価額を起点にする。対象の日に評価額の記録がなければ `None`（欠測）。
+    pub max_drawdown: Option<Decimal>,
     /// 最悪の日の損益率と損益（円）。
     pub worst_day_return: Option<Decimal>,
     pub worst_day_jpy: Option<Decimal>,
@@ -36,13 +37,22 @@ pub struct RunRisk {
     pub run_id: i64,
     /// 期間全体。
     pub all: RiskStats,
-    /// 直近 `window_days` 日（指定したときだけ）。
+    /// 直近 `window_days` 日（JST の暦日。指定したときだけ）。
     pub recent: Option<RiskStats>,
     pub window_days: Option<usize>,
 }
 
-/// 日次の評価額（JST の日付ごとに、その日最後の評価額）。
-fn daily_totals(conn: &Connection, run_id: i64, as_of: Option<Timestamp>) -> Result<Vec<Decimal>> {
+/// JST の日付（UNIX 時刻を JST に換算した日の通し番号）。
+fn jst_day(t: Timestamp) -> i64 {
+    (t.ms() + JST_OFFSET_MS).div_euclid(DAY_MS)
+}
+
+/// 日次の評価額（JST の日付ごとに、その日最後の評価額）。日付と組で返す。
+fn daily_totals(
+    conn: &Connection,
+    run_id: i64,
+    as_of: Option<Timestamp>,
+) -> Result<Vec<(i64, Decimal)>> {
     let mut stmt = conn.prepare(
         "SELECT ts, total_jpy FROM equity_snapshots
          WHERE run_id = ?1 AND (?2 IS NULL OR ts <= ?2) ORDER BY ts",
@@ -53,20 +63,21 @@ fn daily_totals(conn: &Connection, run_id: i64, as_of: Option<Timestamp>) -> Res
     let mut daily: Vec<(i64, Decimal)> = Vec::new();
     for row in rows {
         let (ts, total) = row?;
-        let day = (ts + JST_OFFSET_MS).div_euclid(DAY_MS);
+        let day = jst_day(Timestamp(ts));
         let total = parse_dec(&total)?;
         match daily.last_mut() {
             Some((d, v)) if *d == day => *v = total,
             _ => daily.push((day, total)),
         }
     }
-    Ok(daily.into_iter().map(|(_, v)| v).collect())
+    Ok(daily)
 }
 
 /// 評価額の列（`start` は起点の評価額）から指標を求める。
 fn stats(start: Decimal, totals: &[Decimal]) -> RiskStats {
     let mut s = RiskStats {
         days: totals.len(),
+        max_drawdown: (!totals.is_empty()).then_some(Decimal::ZERO),
         ..Default::default()
     };
     let mut returns = Vec::with_capacity(totals.len());
@@ -82,8 +93,10 @@ fn stats(start: Decimal, totals: &[Decimal]) -> RiskStats {
             }
         }
         peak = peak.max(v);
-        if peak > Decimal::ZERO {
-            s.max_drawdown = s.max_drawdown.max((peak - v) / peak);
+        if peak > Decimal::ZERO
+            && let Some(dd) = s.max_drawdown.as_mut()
+        {
+            *dd = (*dd).max((peak - v) / peak);
         }
         prev = v;
     }
@@ -109,8 +122,25 @@ fn stats(start: Decimal, totals: &[Decimal]) -> RiskStats {
     s
 }
 
-/// 実行のリスク指標を求める。`window_days` を指定すると、直近その日数分の指標も求める
-/// （起点はその直前の日の評価額）。`as_of` を指定すると、その時刻までの記録だけを使う。
+/// `end` の日を含む直近 `n` 暦日の指標。起点はその期間より前の最後の日の評価額（なければ `initial`）。
+fn window_stats(
+    initial: Decimal,
+    daily: &[(i64, Decimal)],
+    end: Option<i64>,
+    n: usize,
+) -> RiskStats {
+    let k = end.map_or(daily.len(), |e| {
+        let from = e - n as i64 + 1;
+        daily.partition_point(|(d, _)| *d < from)
+    });
+    let start = if k == 0 { initial } else { daily[k - 1].1 };
+    let totals: Vec<Decimal> = daily[k..].iter().map(|(_, v)| *v).collect();
+    stats(start, &totals)
+}
+
+/// 実行のリスク指標を求める。`window_days` を指定すると、直近その日数分（JST の暦日）の指標も求める。
+/// 直近の期間は、集計時点（`as_of`、なければ最後の記録）の日を含む N 日で、起点はその期間より前の
+/// 最後の日の評価額（なければ元手）。記録のない日は数えない。`as_of` を指定すると、その時刻までの記録だけを使う。
 pub fn run_risk(
     conn: &Connection,
     run_id: i64,
@@ -123,14 +153,15 @@ pub fn run_risk(
             [run_id],
             |r| r.get(0),
         )
-        .ok();
+        .optional()?;
     let initial = parse_dec(&initial.ok_or_else(|| Error::NotFound(format!("実行 {run_id}")))?)?;
-    let totals = daily_totals(conn, run_id, as_of)?;
+    let daily = daily_totals(conn, run_id, as_of)?;
+    let totals: Vec<Decimal> = daily.iter().map(|(_, v)| *v).collect();
     let all = stats(initial, &totals);
     let recent = window_days.filter(|n| *n > 0).map(|n| {
-        let k = totals.len().saturating_sub(n);
-        let start = if k == 0 { initial } else { totals[k - 1] };
-        stats(start, &totals[k..])
+        // 集計時点の日（なければ最後の記録の日）を含む直近 n 暦日
+        let end = as_of.map(jst_day).or_else(|| daily.last().map(|(d, _)| *d));
+        window_stats(initial, &daily, end, n)
     });
     Ok(RunRisk {
         run_id,
@@ -185,7 +216,7 @@ impl RiskMeasure {
 
     fn value(self, s: &RiskStats) -> Option<Decimal> {
         match self {
-            RiskMeasure::MaxDrawdown => Some(s.max_drawdown),
+            RiskMeasure::MaxDrawdown => s.max_drawdown,
             RiskMeasure::Volatility => s.volatility,
             RiskMeasure::DownsideDeviation => s.downside_deviation,
         }
@@ -290,10 +321,11 @@ fn risk_rows_inner(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Re
             Err(e) => return Err(e.into()),
         };
         let initial_jpy = parse_dec(&initial)?;
+        // 記録がない（行がない）ときだけ欠測にし、DB のエラーは呼び出し元に返す
         let last = |sql: &str| -> Result<Option<Decimal>> {
             let v: Option<String> = conn
                 .query_row(sql, rusqlite::params![id, as_of], |r| r.get(0))
-                .ok();
+                .optional()?;
             v.as_deref().map(parse_dec).transpose()
         };
         let total_jpy = last(
@@ -331,11 +363,13 @@ fn risk_rows_inner(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Re
         match opts.sort {
             RiskSort::RunId => None,
             RiskSort::Return => r.total_return.map(|v| -v),
-            RiskSort::MaxDrawdown => Some(r.risk.all.max_drawdown),
+            RiskSort::MaxDrawdown => r.risk.all.max_drawdown,
             RiskSort::Volatility => r.risk.all.volatility,
         }
     };
-    if opts.sort != RiskSort::RunId {
+    if opts.sort == RiskSort::RunId {
+        rows.sort_by_key(|r| r.run_id);
+    } else {
         rows.sort_by(|a, b| match (key(a), key(b)) {
             (Some(x), Some(y)) => x.cmp(&y).then(a.run_id.cmp(&b.run_id)),
             (Some(_), None) => std::cmp::Ordering::Less,
@@ -355,6 +389,22 @@ fn opt_pct(v: Option<Decimal>) -> String {
     v.map(pct).unwrap_or_else(|| "-".into())
 }
 
+fn worst_day(s: &RiskStats) -> String {
+    match (s.worst_day_return, s.worst_day_jpy) {
+        (Some(p), Some(y)) => format!("{}（{} 円）", pct(p), y.round_dp(0)),
+        _ => "-".into(),
+    }
+}
+
+/// 表計算ソフトで数式として解釈されないよう、`=`・`+`・`-`・`@` などで始まる文字列の先頭に `'` を付ける。
+fn csv_text(v: &str) -> String {
+    if v.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{v}")
+    } else {
+        v.to_string()
+    }
+}
+
 fn opt_yen(v: Option<Decimal>) -> String {
     v.map(|x| format!("{} 円", x.round_dp(0)))
         .unwrap_or_else(|| "-".into())
@@ -364,10 +414,12 @@ fn opt_yen(v: Option<Decimal>) -> String {
 pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Result<String> {
     let rows = risk_rows(conn, run_ids, opts)?;
     let mut s = String::from(
-        "実行 | 候補 | 状態 | 戦略 | パラメータ | 評価額 | 損益率 | BTC保有との差 | 最大DD | 日次の変動 | 下方偏差 | 最悪の日",
+        "実行 | 候補 | 状態 | 戦略 | パラメータ | 評価額 | 損益率 | BTC保有との差 | 最大DD（日次） | 日次の変動 | 下方偏差 | 最悪の日",
     );
     if let Some(n) = opts.window_days {
-        s.push_str(&format!(" | 直近{n}日の変動 | 直近{n}日の最大DD"));
+        s.push_str(&format!(
+            " | 直近{n}日の変動 | 直近{n}日の下方偏差 | 直近{n}日の最大DD（日次） | 直近{n}日の最悪の日"
+        ));
     }
     if !opts.levels.is_empty() {
         s.push_str(&format!(" | 区分（{}）", opts.bucket_by.label()));
@@ -385,21 +437,19 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
             opt_yen(r.total_jpy),
             opt_pct(r.total_return),
             opt_yen(r.diff_vs_hold_btc),
-            pct(a.max_drawdown),
+            opt_pct(a.max_drawdown),
             opt_pct(a.volatility),
             opt_pct(a.downside_deviation),
-            match (a.worst_day_return, a.worst_day_jpy) {
-                (Some(p), Some(y)) => format!("{}（{} 円）", pct(p), y.round_dp(0)),
-                _ => "-".into(),
-            }
+            worst_day(a),
         ));
         if opts.window_days.is_some() {
             let rec = r.risk.recent.as_ref();
             s.push_str(&format!(
-                " | {} | {}",
+                " | {} | {} | {} | {}",
                 opt_pct(rec.and_then(|x| x.volatility)),
-                rec.map(|x| pct(x.max_drawdown))
-                    .unwrap_or_else(|| "-".into())
+                opt_pct(rec.and_then(|x| x.downside_deviation)),
+                opt_pct(rec.and_then(|x| x.max_drawdown)),
+                rec.map(worst_day).unwrap_or_else(|| "-".into()),
             ));
         }
         if !opts.levels.is_empty() {
@@ -407,7 +457,14 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
         }
         s.push('\n');
     }
-    s.push_str("※ 日次の変動・下方偏差は JST の日ごとの損益率から求めた値です。最大DDは元手を起点にした値です。\n");
+    s.push_str("※ 日次の変動・下方偏差・最悪の日は JST の日ごとの損益率から求めた値です。\n");
+    s.push_str("※ 最大DD（日次）は JST の日ごとの最後の評価額で求め、元手を起点にした値です。日中の下落は含みません（compare の最大DDは記録した時点ごとの評価額で求めるため、値が異なることがあります）。\n");
+    if let Some(n) = opts.window_days {
+        s.push_str(&format!(
+            "※ 直近{n}日は、集計時点（指定がなければ最後の記録）の日を含む JST の {n} 暦日です。起点はその前の日の評価額です。\n"
+        ));
+    }
+    s.push_str("※ 「-」は記録がなく求められない値です。\n");
     if let Some(t) = opts.as_of {
         s.push_str(&format!(
             "※ {} までの記録で集計しています。\n",
@@ -457,7 +514,10 @@ pub fn risk_csv<W: std::io::Write>(
         "worst_day_jpy",
         "window_days",
         "recent_volatility",
+        "recent_downside_deviation",
         "recent_max_drawdown",
+        "recent_worst_day_return",
+        "recent_worst_day_jpy",
         "bucket",
     ])?;
     let d = |v: Option<Decimal>| v.map(|x| x.normalize().to_string()).unwrap_or_default();
@@ -466,16 +526,16 @@ pub fn risk_csv<W: std::io::Write>(
         let rec = r.risk.recent.as_ref();
         w.write_record([
             r.run_id.to_string(),
-            r.label.clone().unwrap_or_default(),
-            r.status.clone(),
-            r.strategy.clone(),
-            r.params_json.clone(),
+            csv_text(r.label.as_deref().unwrap_or_default()),
+            csv_text(&r.status),
+            csv_text(&r.strategy),
+            csv_text(&r.params_json),
             d(Some(r.initial_jpy)),
             d(r.total_jpy),
             d(r.total_return),
             d(r.diff_vs_hold_btc),
             a.days.to_string(),
-            d(Some(a.max_drawdown)),
+            d(a.max_drawdown),
             d(a.volatility),
             d(a.downside_deviation),
             d(a.worst_day_return),
@@ -485,7 +545,10 @@ pub fn risk_csv<W: std::io::Write>(
                 .map(|n| n.to_string())
                 .unwrap_or_default(),
             d(rec.and_then(|x| x.volatility)),
-            d(rec.map(|x| x.max_drawdown)),
+            d(rec.and_then(|x| x.downside_deviation)),
+            d(rec.and_then(|x| x.max_drawdown)),
+            d(rec.and_then(|x| x.worst_day_return)),
+            d(rec.and_then(|x| x.worst_day_jpy)),
             r.bucket.clone().unwrap_or_default(),
         ])?;
     }
@@ -508,11 +571,40 @@ mod tests {
         // 下方偏差: (0 + 0.01 + 0) / 3 の平方根 ≈ 0.05774
         assert_eq!(s.downside_deviation.unwrap().round_dp(5), dec("0.05774"));
         // 最大ドローダウン: 110 → 99 の 10%
-        assert_eq!(s.max_drawdown, dec("0.1"));
+        assert_eq!(s.max_drawdown, Some(dec("0.1")));
         assert_eq!(s.worst_day_return.unwrap().round_dp(6), dec("-0.1"));
         assert_eq!(s.worst_day_jpy, Some(dec("-11")));
         // 1 日だけなら標準偏差は求めない
         assert_eq!(stats(dec("100"), &[dec("101")]).volatility, None);
+    }
+
+    #[test]
+    fn window_is_calendar_days_from_the_value_before_it() {
+        // 1 日 100、2 日 60、10 日 90。10 日時点の直近 2 日（9〜10 日）は 10 日だけで、起点は 2 日の 60
+        let daily = [(1, dec("100")), (2, dec("60")), (10, dec("90"))];
+        let w = window_stats(dec("100"), &daily, Some(10), 2);
+        assert_eq!(w.days, 1);
+        assert_eq!(w.max_drawdown, Some(dec("0")));
+        assert_eq!(w.worst_day_return, Some(dec("0.5")));
+        // 3 日以上さかのぼれば 2 日の下落を含む（起点は 1 日の 100）
+        let w = window_stats(dec("100"), &daily, Some(10), 9);
+        assert_eq!((w.days, w.max_drawdown), (2, Some(dec("0.4"))));
+        // 期間に記録がなければ欠測（0% ではない）
+        let w = window_stats(dec("100"), &daily, Some(20), 3);
+        assert_eq!((w.days, w.max_drawdown, w.volatility), (0, None, None));
+        assert_eq!(stats(dec("100"), &[]).max_drawdown, None);
+        // 評価額が変わらなかった日は 0% として扱う
+        assert_eq!(
+            stats(dec("100"), &[dec("100")]).max_drawdown,
+            Some(dec("0"))
+        );
+    }
+
+    #[test]
+    fn csv_text_neutralizes_formulas() {
+        assert_eq!(csv_text("=HYPERLINK(1)"), "'=HYPERLINK(1)");
+        assert_eq!(csv_text("-1+2"), "'-1+2");
+        assert_eq!(csv_text("momentum"), "momentum");
     }
 
     #[test]

@@ -1145,6 +1145,47 @@ fn candidate(label: &str, s: Box<dyn Strategy>) -> crypto_analyzer::engine::set:
     }
 }
 
+/// 判断に `bars` 本の足を必要とし、BTC を保有したがる戦略。
+struct NeedsBars(usize);
+
+impl Strategy for NeedsBars {
+    fn name(&self) -> &str {
+        "needs_bars"
+    }
+    fn params(&self) -> serde_json::Value {
+        serde_json::json!({ "bars": self.0 })
+    }
+    fn warmup_bars(&self) -> usize {
+        self.0
+    }
+    fn decide(&mut self, _m: &MarketView, _h: &HoldingView, _c: &CostView) -> Decision {
+        Decision {
+            target: Target::Hold {
+                asset: "BTC".into(),
+                use_yield: false,
+            },
+            scores: serde_json::json!({}),
+            reason: "BTC を保有".into(),
+        }
+    }
+}
+
+/// 候補ごとに違う手数料・約定モデル（実行中に変わらないことを確かめる）。
+fn candidate_with(
+    label: &str,
+    s: Box<dyn Strategy>,
+    taker: &str,
+    half_spread: &str,
+) -> crypto_analyzer::engine::set::Candidate {
+    let mut c = candidate(label, s);
+    c.cfg.fee = FeeMode::Fixed {
+        maker: dec(taker),
+        taker: dec(taker),
+    };
+    c.cfg.exec_model.default.half_spread_rate = dec(half_spread);
+    c
+}
+
 #[test]
 fn paper_set_shares_candles_and_books_across_candidates() {
     // 候補 1 つの場合の取得の回数
@@ -1155,16 +1196,61 @@ fn paper_set_shares_candles_and_books_across_candidates() {
     let (fetches, books) = (one.fetches.get(), one.calls.get());
     assert!(fetches > 0 && books > 0);
 
-    // 候補 3 つでも、足・板の取得の回数は増えない
+    // 候補 3 つでも、足・板の取得の回数は増えない。候補ごとに手数料・約定モデルを変える
     let f = fixture();
     let mut cs = vec![
-        candidate("hold", Box::new(HoldStrategy::new("BTC"))),
-        candidate("switch", Box::new(Switch { switch_at: tick(2) })),
-        candidate("eth", Box::new(HoldStrategy::new("ETH"))),
+        candidate_with(
+            "hold",
+            Box::new(HoldStrategy::new("BTC")),
+            "0.001",
+            "0.0005",
+        ),
+        candidate_with(
+            "switch",
+            Box::new(Switch { switch_at: tick(2) }),
+            "0.002",
+            "0.001",
+        ),
+        candidate_with("eth", Box::new(HoldStrategy::new("ETH")), "0.003", "0.002"),
     ];
+    let before: Vec<_> = cs.iter().map(|c| c.cfg.clone()).collect();
     let r = run_set(&f, &mut cs, vec![tick(1), tick(2), tick(3)]);
     assert_eq!(f.fetches.get(), fetches);
     assert_eq!(f.calls.get(), books);
+    // 候補の設定は実行の後も変わらない
+    assert_eq!(cs.iter().map(|c| c.cfg.clone()).collect::<Vec<_>>(), before);
+    // 各候補の約定は、その候補の手数料率で計算される（手数料 = 約定代金 × 料率）
+    for (c, rate) in r.candidates.iter().zip(["0.001", "0.002", "0.003"]) {
+        let id = c.run_id.unwrap();
+        let mut stmt =
+            f.db.conn()
+                .prepare("SELECT price, qty, fee_jpy, fee_rate FROM fills WHERE run_id = ?1")
+                .unwrap();
+        let fills: Vec<(String, String, String, String)> = stmt
+            .query_map([id], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        assert!(!fills.is_empty(), "{}", c.label);
+        for (price, qty, fee, fee_rate) in fills {
+            assert_eq!(parse_dec(&fee_rate).unwrap(), dec(rate), "{}", c.label);
+            let expect = parse_dec(&price).unwrap() * parse_dec(&qty).unwrap() * dec(rate);
+            let diff = (parse_dec(&fee).unwrap() - expect).abs();
+            assert!(diff <= dec("1"), "{}: {fee} と {expect}", c.label);
+        }
+    }
+    // 記録された設定も候補ごとのまま（約定モデルの半スプレッド率）
+    for (c, half) in r.candidates.iter().zip(["0.0005", "0.001", "0.002"]) {
+        let json: String =
+            f.db.conn()
+                .query_row(
+                    "SELECT exec_model_json FROM runs WHERE run_id = ?1",
+                    [c.run_id.unwrap()],
+                    |x| x.get(0),
+                )
+                .unwrap();
+        assert!(json.contains(&format!("\"{half}\"")), "{}: {json}", c.label);
+    }
     // 候補ごとに別の実行として記録し、親に結び付ける
     assert!(
         r.candidates
@@ -1253,6 +1339,74 @@ fn failure_of_one_candidate_does_not_stop_the_others() {
             .query_row(
                 "SELECT status FROM runs WHERE run_id = ?1",
                 [by("broken").run_id.unwrap()],
+                |x| x.get(0),
+            )
+            .unwrap();
+    assert_eq!(status, "failed");
+}
+
+#[test]
+fn a_candidate_short_of_history_does_not_hold_back_the_others() {
+    // needy は判断に必要な足がいつまでも揃わない。hold はその影響を受けずに判断を進める
+    let f = fixture();
+    let mut cs = vec![
+        candidate("hold", Box::new(HoldStrategy::new("BTC"))),
+        candidate("needy", Box::new(NeedsBars(10_000))),
+    ];
+    let r = run_set(&f, &mut cs, vec![tick(1), tick(2), tick(3)]);
+    let by = |l: &str| r.candidates.iter().find(|c| c.label == l).unwrap();
+    assert_eq!(
+        (
+            by("hold").ticks,
+            by("hold").skipped,
+            by("hold").status.as_str()
+        ),
+        (3, 0, "finished")
+    );
+    assert_eq!(
+        (
+            by("needy").ticks,
+            by("needy").skipped,
+            by("needy").status.as_str()
+        ),
+        (0, 3, "finished")
+    );
+    // どの候補も揃わなかった判断時刻はない
+    assert_eq!(r.skipped, 0);
+    let id = by("hold").run_id.unwrap();
+    assert_eq!(
+        count(
+            &f.db,
+            &format!("SELECT COUNT(*) FROM equity_snapshots WHERE run_id = {id}")
+        ),
+        3
+    );
+}
+
+#[test]
+fn set_parent_fails_when_every_candidate_fails() {
+    let mut f = fixture();
+    import::import_str(
+        f.db.conn(),
+        "[[exchanges]]\nexchange = \"ex2\"\nname = \"Other\"\n",
+    )
+    .unwrap();
+    f.catalog = Catalog::load(f.db.conn()).unwrap();
+    let broken = |l: &str| {
+        let mut c = candidate(l, Box::new(HoldStrategy::new("BTC")));
+        c.cfg.fee = FeeMode::Historical {
+            fee_exchange: Some("ex2".into()),
+        };
+        c
+    };
+    let mut cs = vec![broken("a"), broken("b")];
+    let r = run_set(&f, &mut cs, vec![tick(1), tick(2)]);
+    assert!(r.candidates.iter().all(|c| c.status == "failed"));
+    let status: String =
+        f.db.conn()
+            .query_row(
+                "SELECT status FROM runs WHERE run_id = ?1",
+                [r.parent_run_id],
                 |x| x.get(0),
             )
             .unwrap();
