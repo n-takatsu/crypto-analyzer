@@ -6,17 +6,15 @@ use serde_json::json;
 use super::{RunConfig, run_backtest};
 use crate::catalog::Catalog;
 use crate::config::GridSpec;
-use crate::domain::fmt_dec;
 use crate::recorder::{self, RunRecord};
 use crate::storage::Db;
-use crate::strategy::Strategy;
-use crate::strategy::momentum::{MomentumParams, MomentumRotation};
+use crate::strategy::StrategyParams;
 use crate::{Error, Result};
 
 /// 1 つの組み合わせの実行結果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridRow {
-    pub params: MomentumParams,
+    pub params: StrategyParams,
     pub train_run: i64,
     pub test_run: Option<i64>,
 }
@@ -39,23 +37,32 @@ pub fn run_grid(
     }
     let conn = db.conn();
     let watchlist_id = catalog.watchlist_id(&base.watchlist);
+    let name = spec.combos[0].name();
+    if spec.combos.iter().any(|c| c.name() != name) {
+        return Err(Error::Invalid(
+            "パラメータ総当たりの組み合わせは同じ戦略にしてください".into(),
+        ));
+    }
+    let params = spec
+        .combos
+        .iter()
+        .map(|c| c.to_json())
+        .collect::<Result<Vec<_>>>()?;
     let grid_json = json!({
-        "strategy": "momentum_rotation",
+        "strategy": name,
         "combinations": spec.combos.len(),
         "train": [spec.train.from.ms(), spec.train.to.ms()],
         "test": spec.test.map(|t| [t.from.ms(), t.to.ms()]),
-        "lookback": spec.combos.iter().map(|c| c.lookback).collect::<std::collections::BTreeSet<_>>(),
-        "switch_threshold": spec.combos.iter().map(|c| fmt_dec(c.switch_threshold)).collect::<std::collections::BTreeSet<_>>(),
-        "min_return": spec.combos.iter().map(|c| fmt_dec(c.min_return)).collect::<std::collections::BTreeSet<_>>(),
-        "cost_aware": spec.combos.iter().map(|c| c.cost_aware).collect::<std::collections::BTreeSet<_>>(),
+        "params": params,
     });
+    let parent_strategy = format!("grid:{name}");
     let parent = recorder::insert_run(
         conn,
         &RunRecord {
             mode: "backtest",
             exchange: &base.exchange,
             watchlist_id,
-            strategy: "grid:momentum_rotation",
+            strategy: &parent_strategy,
             params_json: grid_json.to_string(),
             fee_mode: match base.fee {
                 super::FeeMode::Historical { .. } => "historical",
@@ -91,7 +98,7 @@ pub fn run_grid(
                 cfg.range = range;
                 cfg.split_role = Some(role.to_string());
                 cfg.parent_run_id = Some(parent);
-                let mut s: Box<dyn Strategy> = Box::new(MomentumRotation::new(p.clone())?);
+                let mut s = p.build()?;
                 Ok(run_backtest(db, catalog, s.as_mut(), &cfg)?.run_id)
             };
             let train_run = run(spec.train, "train")?;

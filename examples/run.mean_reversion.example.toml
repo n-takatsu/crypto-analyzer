@@ -1,0 +1,33 @@
+# 逆張り（平均回帰）戦略の実行設定の例。
+#
+#   crypto-analyzer backtest --config examples/run.mean_reversion.example.toml
+#
+# 順張り・BTC 保有と並べて比べる（複数パターンの比較。比較は参考で、設定は自動で切り替えない）:
+#   crypto-analyzer backtest --config examples/run.hold_btc.example.toml \
+#     --config examples/run.momentum.example.toml --config examples/run.mean_reversion.example.toml
+#   crypto-analyzer risk --children-of <親の実行 ID> --window-days 30 --levels 0.1,0.25
+#
+# パラメータの値は動作確認用の例であり、推奨値ではない（本ツールは投資助言を行わない）。
+
+[run]
+exchange = "bitbank"
+interval = "1day"
+from = "2024-01-01"
+to = "2025-01-01"
+watchlist = "main"
+initial_jpy = "50000"
+benchmarks = ["hold:ETH", "equal_weight:main", "cash"]   # hold:BTC は常に含まれる
+
+[strategy]
+name = "mean_reversion"
+lookback = 7               # 何本前の終値と比べるか、平均を何本で求めるか（日足なら 7 日）
+entry_drop = "0.10"        # 7 本前から 10% 以上下げた銘柄のうち、最も下げた銘柄を買う
+max_hold_bars = 14         # 平均に戻らなくても 14 回の判断で売る（0 なら上限なし）
+
+[fees]
+mode = "historical"
+
+[exec_model]
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"

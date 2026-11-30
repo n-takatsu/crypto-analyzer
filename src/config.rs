@@ -16,7 +16,9 @@ use crate::engine::{
 };
 use crate::execution::PriceModel;
 use crate::strategy::Strategy;
+use crate::strategy::StrategyParams;
 use crate::strategy::hold::HoldStrategy;
+use crate::strategy::mean_reversion::{MeanReversion, MeanReversionParams};
 use crate::strategy::momentum::{MomentumParams, MomentumRotation};
 use crate::{Error, Result};
 
@@ -87,6 +89,9 @@ pub struct StrategySection {
     pub switch_threshold: Option<String>,
     pub min_return: Option<String>,
     pub cost_aware: Option<bool>,
+    /// `mean_reversion` のパラメータ（`lookback` も使う）
+    pub entry_drop: Option<String>,
+    pub max_hold_bars: Option<usize>,
 }
 
 /// パラメータ総当たり（`grid` コマンド）の候補値。省略した項目は `[strategy]` の値を使う。
@@ -101,6 +106,10 @@ pub struct GridSection {
     pub min_return: Vec<String>,
     #[serde(default)]
     pub cost_aware: Vec<bool>,
+    #[serde(default)]
+    pub entry_drop: Vec<String>,
+    #[serde(default)]
+    pub max_hold_bars: Vec<usize>,
 }
 
 /// 探索用（train）と確認用（test）の期間。
@@ -310,6 +319,7 @@ impl RunFile {
                 Ok(Box::new(HoldStrategy::new(asset)))
             }
             "momentum_rotation" => Ok(Box::new(MomentumRotation::new(self.momentum_params()?)?)),
+            "mean_reversion" => Ok(Box::new(MeanReversion::new(self.mean_reversion_params()?)?)),
             other => Err(Error::Unsupported(format!("戦略 {other}"))),
         }
     }
@@ -335,22 +345,130 @@ impl RunFile {
         Ok(p)
     }
 
+    pub fn mean_reversion_params(&self) -> Result<MeanReversionParams> {
+        let s = &self.strategy;
+        let p = MeanReversionParams {
+            lookback: s.lookback.ok_or_else(|| {
+                Error::Invalid("strategy.name = \"mean_reversion\" には lookback が必要です".into())
+            })?,
+            entry_drop: parse_dec(s.entry_drop.as_deref().ok_or_else(|| {
+                Error::Invalid(
+                    "strategy.name = \"mean_reversion\" には entry_drop が必要です".into(),
+                )
+            })?)?,
+            max_hold_bars: s.max_hold_bars.unwrap_or(0),
+        };
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// パラメータで決まる戦略（`hold` は対象外）。
+    pub fn strategy_params(&self) -> Result<StrategyParams> {
+        match self.strategy.name.as_str() {
+            "momentum_rotation" => Ok(StrategyParams::Momentum(self.momentum_params()?)),
+            "mean_reversion" => Ok(StrategyParams::MeanReversion(self.mean_reversion_params()?)),
+            other => Err(Error::Unsupported(format!(
+                "パラメータで決まる戦略ではありません: {other}"
+            ))),
+        }
+    }
+
     /// `grid` コマンド用: 候補値の全組み合わせと、探索用・確認用の期間。
     pub fn grid_spec(&self) -> Result<GridSpec> {
-        if self.strategy.name != "momentum_rotation" {
-            return Err(Error::Unsupported(format!(
-                "パラメータ総当たりは現在 momentum_rotation のみ対応です（{}）",
-                self.strategy.name
-            )));
-        }
-        let g = self
-            .grid
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("[grid] がありません".into()))?;
+        let combos = match self.strategy.name.as_str() {
+            "momentum_rotation" => self.momentum_grid()?,
+            "mean_reversion" => self.mean_reversion_grid()?,
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "パラメータ総当たりは momentum_rotation と mean_reversion に対応しています（{other}）"
+                )));
+            }
+        };
         let sp = self
             .split
             .as_ref()
             .ok_or_else(|| Error::Invalid("[split] がありません".into()))?;
+        let train = TimeRange::new(
+            Timestamp::parse(&sp.train_from)?,
+            Timestamp::parse(&sp.train_to)?,
+        )?;
+        let test = match (&sp.test_from, &sp.test_to) {
+            (Some(f), Some(t)) => Some(TimeRange::new(Timestamp::parse(f)?, Timestamp::parse(t)?)?),
+            (None, None) => None,
+            _ => {
+                return Err(Error::Invalid(
+                    "split.test_from と split.test_to は両方指定してください".into(),
+                ));
+            }
+        };
+        if let Some(te) = test
+            && te.from < train.to
+        {
+            return Err(Error::Invalid(
+                "確認用の期間（test）は探索用の期間（train）の後にしてください".into(),
+            ));
+        }
+        Ok(GridSpec {
+            combos,
+            train,
+            test,
+        })
+    }
+
+    fn grid_section(&self) -> Result<&GridSection> {
+        self.grid
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("[grid] がありません".into()))
+    }
+
+    fn grid_lookbacks(&self, g: &GridSection) -> Result<Vec<usize>> {
+        if g.lookback.is_empty() {
+            Ok(vec![self.strategy.lookback.ok_or_else(|| {
+                Error::Invalid("grid.lookback か strategy.lookback のどちらかが必要です".into())
+            })?])
+        } else {
+            Ok(g.lookback.clone())
+        }
+    }
+
+    fn mean_reversion_grid(&self) -> Result<Vec<StrategyParams>> {
+        let g = self.grid_section()?;
+        let s = &self.strategy;
+        let lookbacks = self.grid_lookbacks(g)?;
+        let drops: Vec<Decimal> = if g.entry_drop.is_empty() {
+            vec![parse_dec(s.entry_drop.as_deref().ok_or_else(|| {
+                Error::Invalid("grid.entry_drop か strategy.entry_drop のどちらかが必要です".into())
+            })?)?]
+        } else {
+            g.entry_drop
+                .iter()
+                .map(|x| parse_dec(x))
+                .collect::<Result<_>>()?
+        };
+        let holds = if g.max_hold_bars.is_empty() {
+            vec![s.max_hold_bars.unwrap_or(0)]
+        } else {
+            g.max_hold_bars.clone()
+        };
+        let mut combos = Vec::new();
+        for &lookback in &lookbacks {
+            for &entry_drop in &drops {
+                for &max_hold_bars in &holds {
+                    let p = MeanReversionParams {
+                        lookback,
+                        entry_drop,
+                        max_hold_bars,
+                    };
+                    p.validate()?;
+                    combos.push(StrategyParams::MeanReversion(p));
+                }
+            }
+        }
+        Ok(combos)
+    }
+
+    fn momentum_grid(&self) -> Result<Vec<StrategyParams>> {
+        let g = self.grid_section()?;
         let s = &self.strategy;
         let or_base = |v: &[String], base: Option<&str>, name: &str| -> Result<Vec<Decimal>> {
             if v.is_empty() {
@@ -364,13 +482,7 @@ impl RunFile {
                 v.iter().map(|x| parse_dec(x)).collect()
             }
         };
-        let lookbacks = if g.lookback.is_empty() {
-            vec![s.lookback.ok_or_else(|| {
-                Error::Invalid("grid.lookback か strategy.lookback のどちらかが必要です".into())
-            })?]
-        } else {
-            g.lookback.clone()
-        };
+        let lookbacks = self.grid_lookbacks(g)?;
         let thresholds = or_base(
             &g.switch_threshold,
             s.switch_threshold.as_deref(),
@@ -398,43 +510,19 @@ impl RunFile {
                             cost_aware: ca,
                         };
                         p.validate()?;
-                        combos.push(p);
+                        combos.push(StrategyParams::Momentum(p));
                     }
                 }
             }
         }
-        let train = TimeRange::new(
-            Timestamp::parse(&sp.train_from)?,
-            Timestamp::parse(&sp.train_to)?,
-        )?;
-        let test = match (&sp.test_from, &sp.test_to) {
-            (Some(f), Some(t)) => Some(TimeRange::new(Timestamp::parse(f)?, Timestamp::parse(t)?)?),
-            (None, None) => None,
-            _ => {
-                return Err(Error::Invalid(
-                    "split.test_from と split.test_to は両方指定してください".into(),
-                ));
-            }
-        };
-        if let Some(te) = test
-            && te.from < train.to
-        {
-            return Err(Error::Invalid(
-                "確認用の期間（test）は探索用の期間（train）の後にしてください".into(),
-            ));
-        }
-        Ok(GridSpec {
-            combos,
-            train,
-            test,
-        })
+        Ok(combos)
     }
 }
 
 /// パラメータ総当たりの内容。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridSpec {
-    pub combos: Vec<MomentumParams>,
+    pub combos: Vec<StrategyParams>,
     pub train: TimeRange,
     pub test: Option<TimeRange>,
 }

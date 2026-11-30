@@ -118,6 +118,15 @@ pub fn finish_run(conn: &Connection, run_id: i64, status: &str) -> Result<()> {
     Ok(())
 }
 
+/// 実行が `running` のままなら `failed` にする（すでに終わった状態は変えない）。
+pub fn fail_if_running(conn: &Connection, run_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE runs SET status = 'failed', finished_at = ?2 WHERE run_id = ?1 AND status = 'running'",
+        params![run_id, chrono::Utc::now().timestamp_millis()],
+    )?;
+    Ok(())
+}
+
 pub fn insert_benchmark(
     conn: &Connection,
     run_id: i64,

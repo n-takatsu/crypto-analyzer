@@ -3,6 +3,7 @@
 //! 戦略は「何を持ちたいか」とその根拠だけを返す。数量・注文・手数料の計算は執行側が行う。
 
 pub mod hold;
+pub mod mean_reversion;
 pub mod momentum;
 
 use std::collections::HashMap;
@@ -100,4 +101,34 @@ pub trait Strategy {
         1
     }
     fn decide(&mut self, market: &MarketView, holding: &HoldingView, costs: &CostView) -> Decision;
+}
+
+/// パラメータで決まる戦略（パラメータ総当たり・複数パターンの比較で使う）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum StrategyParams {
+    Momentum(momentum::MomentumParams),
+    MeanReversion(mean_reversion::MeanReversionParams),
+}
+
+impl StrategyParams {
+    pub fn name(&self) -> &'static str {
+        match self {
+            StrategyParams::Momentum(_) => "momentum_rotation",
+            StrategyParams::MeanReversion(_) => "mean_reversion",
+        }
+    }
+
+    pub fn build(&self) -> crate::Result<Box<dyn Strategy>> {
+        Ok(match self {
+            StrategyParams::Momentum(p) => Box::new(momentum::MomentumRotation::new(p.clone())?),
+            StrategyParams::MeanReversion(p) => {
+                Box::new(mean_reversion::MeanReversion::new(p.clone())?)
+            }
+        })
+    }
+
+    /// `runs.params_json` と同じ形のパラメータ。
+    pub fn to_json(&self) -> crate::Result<serde_json::Value> {
+        Ok(self.build()?.params())
+    }
 }

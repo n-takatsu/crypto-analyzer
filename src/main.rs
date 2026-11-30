@@ -14,10 +14,12 @@ use crypto_analyzer::catalog::{Catalog, import};
 use crypto_analyzer::config::RunFile;
 use crypto_analyzer::domain::{Interval, TimeRange, Timestamp, parse_dec};
 use crypto_analyzer::engine::grid::run_grid;
-use crypto_analyzer::engine::{PaperOptions, run_backtest, run_paper};
+use crypto_analyzer::engine::set::{Candidate, SetResult, run_backtest_set, run_paper_set};
+use crypto_analyzer::engine::{PaperOptions, RunConfig, run_backtest, run_paper};
 use crypto_analyzer::market_data;
 use crypto_analyzer::report;
 use crypto_analyzer::storage::{Db, candles::upsert_candles};
+use crypto_analyzer::strategy::Strategy;
 use rust_decimal::Decimal;
 
 #[derive(Parser)]
@@ -73,18 +75,20 @@ enum Command {
     },
     /// バックテストを実行する
     Backtest {
-        /// 実行設定ファイル（TOML）
-        #[arg(long)]
-        config: PathBuf,
+        /// 実行設定ファイル（TOML）。複数指定すると、同じ期間で並べて実行し、親の実行に束ねる
+        /// （複数パターンの比較。取引所・足の間隔・期間・元手はそろえる）
+        #[arg(long = "config", num_args = 1.., required = true)]
+        config: Vec<PathBuf>,
     },
     /// デモ運用（paper モード）: 実時間で判断し、公開 API の板で約定を模擬する（API キー不要）
     ///
     /// 実行設定の [run] の from / to は使わず、起動時から --until（省略時は中断するまで）動く。
     /// Ctrl+C で中断すると、実行の状態を aborted にして終える。
     Paper {
-        /// 実行設定ファイル（TOML）
-        #[arg(long)]
-        config: PathBuf,
+        /// 実行設定ファイル（TOML）。複数指定すると、1 つのデモで同時に動かし、足と板の取得を共有する
+        /// （複数パターンの比較。比較は参考で、動いている候補の設定は自動で切り替えない）
+        #[arg(long = "config", num_args = 1.., required = true)]
+        config: Vec<PathBuf>,
         /// この時刻を過ぎたら終える（YYYY-MM-DD は JST の 0 時、または RFC 3339）
         #[arg(long)]
         until: Option<String>,
@@ -143,6 +147,9 @@ enum Command {
         /// この実行と同じ条件で、予定イベント・異常な値動きのルールだけが異なる実行も並べる
         #[arg(long)]
         rule_peers_of: Option<i64>,
+        /// この親の実行（パラメータ総当たり・複数パターンの比較）に紐づく実行も並べる
+        #[arg(long)]
+        children_of: Option<i64>,
         /// 結果を CSV でも出力する
         #[arg(long)]
         out: Option<PathBuf>,
@@ -152,6 +159,35 @@ enum Command {
         /// 保全されない取引所内資産（貸出中など）の損失率（省略時は 1 = 全損）
         #[arg(long)]
         unprotected_haircut: Option<String>,
+    },
+    /// 複数の実行を、損益とリスク（最大ドローダウン・日次の変動・下方偏差・最悪の日）で並べる
+    ///
+    /// 比較は参考です。良し悪しの判断や推奨は行わず、動いている候補の設定も自動で切り替えません。
+    Risk {
+        /// 並べる実行（複数指定）
+        #[arg(long = "run", num_args = 1..)]
+        runs: Vec<i64>,
+        /// この親の実行（複数パターンの比較・パラメータ総当たり）に紐づく実行も並べる
+        #[arg(long)]
+        children_of: Option<i64>,
+        /// 直近の何日分（JST の暦日。集計時点の日を含む）の指標も出すか
+        #[arg(long)]
+        window_days: Option<usize>,
+        /// 集計時点（この時刻までの記録だけを使う。YYYY-MM-DD は JST の 0 時、または RFC 3339）
+        #[arg(long)]
+        as_of: Option<String>,
+        /// リスク区分に使う指標（max_drawdown・volatility・downside_deviation）
+        #[arg(long, default_value = "max_drawdown")]
+        bucket_by: String,
+        /// リスク区分の閾値（昇順、カンマ区切り。例: 0.1,0.25 → 低・中・高）
+        #[arg(long, value_delimiter = ',')]
+        levels: Vec<String>,
+        /// 並べる順（run・return・max_drawdown・volatility）
+        #[arg(long, default_value = "run")]
+        sort: String,
+        /// 結果を CSV でも出力する（新しいファイルとして作る。既にあるファイルには書き出さない）
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// 実行結果を CSV で出力する
     Export {
@@ -243,19 +279,31 @@ fn main() -> Result<()> {
         }
         Command::Backtest { config } => {
             let db = Db::open(&cli.db)?;
-            let text = std::fs::read_to_string(&config)
-                .with_context(|| format!("{} を読めません", config.display()))?;
-            let file = RunFile::parse(&text)?;
-            if file.grid.is_some() || file.split.is_some() {
-                bail!("[grid] / [split] を含む設定ファイルは grid コマンドで実行してください");
-            }
-            let cfg =
-                file.to_run_config(option_env!("CRYPTO_ANALYZER_GIT_HASH").map(str::to_string))?;
-            let mut strategy = file.build_strategy()?;
             let catalog = Catalog::load(db.conn())?;
-            let r = run_backtest(&db, &catalog, strategy.as_mut(), &cfg)?;
-            println!("実行 {} を記録しました（判断 {} 回）\n", r.run_id, r.ticks);
-            print!("{}", report::summary(db.conn(), r.run_id)?);
+            if config.len() == 1 {
+                let (_, cfg, mut strategy) = load_candidate(&config[0], "バックテスト")?;
+                let r = run_backtest(&db, &catalog, strategy.as_mut(), &cfg)?;
+                println!("実行 {} を記録しました（判断 {} 回）\n", r.run_id, r.ticks);
+                print!("{}", report::summary(db.conn(), r.run_id)?);
+            } else {
+                let mut candidates = load_candidates(&config, "バックテスト", None)?;
+                let r = run_backtest_set(&db, &catalog, &mut candidates)?;
+                print_set_result(&r);
+                if r.all_failed() {
+                    bail!(
+                        "すべての候補が失敗しました（親の実行 {} は failed）",
+                        r.parent_run_id
+                    );
+                }
+                print!(
+                    "{}",
+                    report::risk::risk_table(
+                        db.conn(),
+                        &report::children_of(db.conn(), r.parent_run_id)?,
+                        &report::risk::RiskOptions::default(),
+                    )?
+                );
+            }
         }
         Command::Paper {
             config,
@@ -267,29 +315,20 @@ fn main() -> Result<()> {
             snapshot_levels,
         } => {
             let db = Db::open(&cli.db)?;
-            let text = std::fs::read_to_string(&config)
-                .with_context(|| format!("{} を読めません", config.display()))?;
-            let file = RunFile::parse(&text)?;
-            if file.grid.is_some() || file.split.is_some() {
-                bail!("[grid] / [split] を含む設定ファイルはデモ運用に使えません");
-            }
-            let mut cfg =
-                file.to_run_config(option_env!("CRYPTO_ANALYZER_GIT_HASH").map(str::to_string))?;
-            if cfg.split_role.is_some() {
-                bail!("デモ運用では split_role を指定できません");
-            }
             let now = Timestamp(chrono::Utc::now().timestamp_millis());
             let to = match until.as_deref() {
                 Some(u) => Timestamp::parse(u)?,
                 // 期限なし（中断するまで）
                 None => now.plus_ms(100 * 366 * 86_400_000),
             };
-            cfg.range = TimeRange::new(now, to)
+            let range = TimeRange::new(now, to)
                 .context("--until には現在より後の時刻を指定してください")?;
-            let mut strategy = file.build_strategy()?;
+            let mut candidates = load_candidates(&config, "デモ運用", Some(range))?;
+            let exchange = candidates[0].cfg.exchange.clone();
+            let interval = candidates[0].cfg.interval;
             let catalog = Catalog::load(db.conn())?;
-            let candles = market_data::public_source(&cfg.exchange)?;
-            let books = market_data::public_book_source(&cfg.exchange)?;
+            let candles = market_data::public_source(&exchange)?;
+            let books = market_data::public_book_source(&exchange)?;
             let stop = Arc::new(AtomicBool::new(false));
             {
                 let stop = stop.clone();
@@ -300,36 +339,56 @@ fn main() -> Result<()> {
                 .context("Ctrl+C の受け付けを設定できません")?;
             }
             eprintln!(
-                "デモ運用を開始します（{} {}、{}）。Ctrl+C で中断できます",
-                cfg.exchange,
-                cfg.interval.as_str(),
+                "デモ運用を開始します（{} {}、{}{}）。Ctrl+C で中断できます",
+                exchange,
+                interval.as_str(),
                 match until {
                     Some(_) => format!("{} まで", to.to_jst_string()),
                     None => "中断するまで".to_string(),
+                },
+                if candidates.len() > 1 {
+                    format!("、候補 {} 件", candidates.len())
+                } else {
+                    String::new()
                 }
             );
-            let r = run_paper(
-                &db,
-                &catalog,
-                strategy.as_mut(),
-                &cfg,
-                PaperOptions {
-                    candles: candles.as_ref(),
-                    books,
-                    clock: None,
-                    stop,
-                    settle: Duration::from_secs(settle_secs),
-                    retries,
-                    retry_wait: Duration::from_secs(retry_secs),
-                    max_ticks,
-                    snapshot_levels,
-                },
-            )?;
-            println!(
-                "実行 {} を {} で終えました（判断 {} 回、足が揃わず見送り {} 回）\n",
-                r.run_id, r.status, r.ticks, r.skipped
-            );
-            print!("{}", report::summary(db.conn(), r.run_id)?);
+            let opts = PaperOptions {
+                candles: candles.as_ref(),
+                books,
+                clock: None,
+                stop,
+                settle: Duration::from_secs(settle_secs),
+                retries,
+                retry_wait: Duration::from_secs(retry_secs),
+                max_ticks,
+                snapshot_levels,
+            };
+            if candidates.len() == 1 {
+                let c = &mut candidates[0];
+                let r = run_paper(&db, &catalog, c.strategy.as_mut(), &c.cfg, opts)?;
+                println!(
+                    "実行 {} を {} で終えました（判断 {} 回、足が揃わず見送り {} 回）\n",
+                    r.run_id, r.status, r.ticks, r.skipped
+                );
+                print!("{}", report::summary(db.conn(), r.run_id)?);
+            } else {
+                let r = run_paper_set(&db, &catalog, &mut candidates, opts)?;
+                print_set_result(&r);
+                if r.all_failed() {
+                    bail!(
+                        "すべての候補が失敗しました（親の実行 {} は failed）",
+                        r.parent_run_id
+                    );
+                }
+                print!(
+                    "{}",
+                    report::risk::risk_table(
+                        db.conn(),
+                        &report::children_of(db.conn(), r.parent_run_id)?,
+                        &report::risk::RiskOptions::default(),
+                    )?
+                );
+            }
         }
         Command::BookStats {
             exchange,
@@ -379,6 +438,17 @@ fn main() -> Result<()> {
                 print!("{}", report::grid_table(db.conn(), run)?);
                 return Ok(());
             }
+            if strategy.starts_with("set:") {
+                print!(
+                    "{}",
+                    report::risk::risk_table(
+                        db.conn(),
+                        &report::children_of(db.conn(), run)?,
+                        &report::risk::RiskOptions::default(),
+                    )?
+                );
+                return Ok(());
+            }
             print!("{}", report::summary(db.conn(), run)?);
             let income = report::tax::yearly_income(db.conn(), run)?;
             if !income.is_empty() {
@@ -413,6 +483,7 @@ fn main() -> Result<()> {
             mut runs,
             peers_of,
             rule_peers_of,
+            children_of,
             out,
             haircut,
             unprotected_haircut,
@@ -438,12 +509,15 @@ fn main() -> Result<()> {
             if let Some(base) = rule_peers_of {
                 runs.extend(report::rule_peers(db.conn(), base)?);
             }
+            if let Some(parent) = children_of {
+                runs.extend(report::children_of(db.conn(), parent)?);
+            }
             // 指定順を保ったまま重複を除く
             let mut seen = std::collections::HashSet::new();
             runs.retain(|r| seen.insert(*r));
             if runs.is_empty() {
                 bail!(
-                    "--run・--peers-of・--rule-peers-of のいずれかで比較する実行を指定してください"
+                    "--run・--peers-of・--rule-peers-of・--children-of のいずれかで比較する実行を指定してください"
                 );
             }
             print!("{}", report::compare_table(db.conn(), &runs, h)?);
@@ -451,6 +525,53 @@ fn main() -> Result<()> {
                 let f = File::create(&path)
                     .with_context(|| format!("{} を作成できません", path.display()))?;
                 let n = report::compare_csv(db.conn(), &runs, h, f)?;
+                eprintln!("{n} 行を {} に出力しました", path.display());
+            }
+        }
+        Command::Risk {
+            mut runs,
+            children_of,
+            window_days,
+            as_of,
+            bucket_by,
+            levels,
+            sort,
+            out,
+        } => {
+            let db = Db::open(&cli.db)?;
+            if let Some(parent) = children_of {
+                runs.extend(report::children_of(db.conn(), parent)?);
+            }
+            let mut seen = std::collections::HashSet::new();
+            runs.retain(|r| seen.insert(*r));
+            if runs.is_empty() {
+                bail!("--run か --children-of で並べる実行を指定してください");
+            }
+            let levels = levels
+                .iter()
+                .map(|v| parse_dec(v.trim()))
+                .collect::<std::result::Result<Vec<Decimal>, _>>()?;
+            if levels.iter().any(|v| *v < Decimal::ZERO) || levels.windows(2).any(|w| w[0] >= w[1])
+            {
+                bail!("--levels は 0 以上の値を小さい順に指定してください");
+            }
+            let opts = report::risk::RiskOptions {
+                as_of: as_of.as_deref().map(Timestamp::parse).transpose()?,
+                window_days,
+                bucket_by: report::risk::RiskMeasure::parse(&bucket_by)?,
+                levels,
+                sort: report::risk::RiskSort::parse(&sort)?,
+            };
+            print!("{}", report::risk::risk_table(db.conn(), &runs, &opts)?);
+            if let Some(path) = out {
+                // 既存のファイル（--db の DB など）を上書きしないよう、新しいファイルとしてだけ作る
+                let f = File::create_new(&path).with_context(|| {
+                    format!(
+                        "{} を作成できません（既にあるファイルには書き出しません）",
+                        path.display()
+                    )
+                })?;
+                let n = report::risk::risk_csv(db.conn(), &runs, &opts, f)?;
                 eprintln!("{n} 行を {} に出力しました", path.display());
             }
         }
@@ -482,4 +603,70 @@ fn ensure_instrument(db: &Db, exchange: &str, pair: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// 実行設定ファイルを読み、候補の名前（ファイル名）・実行設定・戦略を返す。
+fn load_candidate(path: &PathBuf, what: &str) -> Result<(String, RunConfig, Box<dyn Strategy>)> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("{} を読めません", path.display()))?;
+    let file = RunFile::parse(&text)?;
+    if file.grid.is_some() || file.split.is_some() {
+        bail!(
+            "[grid] / [split] を含む設定ファイルは{what}に使えません（grid コマンドで実行してください）"
+        );
+    }
+    let cfg = file.to_run_config(option_env!("CRYPTO_ANALYZER_GIT_HASH").map(str::to_string))?;
+    let strategy = file.build_strategy()?;
+    let label = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    Ok((label, cfg, strategy))
+}
+
+/// 複数の実行設定ファイルを候補として読む。`range` を指定すると、各候補の期間を置き換える（デモ）。
+fn load_candidates(
+    paths: &[PathBuf],
+    what: &str,
+    range: Option<TimeRange>,
+) -> Result<Vec<Candidate>> {
+    paths
+        .iter()
+        .map(|p| {
+            let (label, mut cfg, strategy) = load_candidate(p, what)?;
+            if let Some(r) = range {
+                if cfg.split_role.is_some() {
+                    bail!("デモ運用では split_role を指定できません");
+                }
+                cfg.range = r;
+            }
+            Ok(Candidate {
+                label,
+                strategy,
+                cfg,
+            })
+        })
+        .collect()
+}
+
+fn print_set_result(r: &SetResult) {
+    println!(
+        "複数パターンの比較を実行 {} に記録しました（全候補で足が揃わず見送り {} 回）",
+        r.parent_run_id, r.skipped
+    );
+    for c in &r.candidates {
+        match (&c.run_id, &c.error) {
+            (Some(id), None) => println!(
+                "  {}: 実行 {id}（{}、判断 {} 回、足が揃わず見送り {} 回）",
+                c.label, c.status, c.ticks, c.skipped
+            ),
+            (id, Some(e)) => println!(
+                "  {}: {}失敗しました（{e}）",
+                c.label,
+                id.map(|i| format!("実行 {i} は ")).unwrap_or_default()
+            ),
+            (None, None) => println!("  {}: 実行されませんでした", c.label),
+        }
+    }
+    println!("※ 比較は参考です。動いている候補の設定を自動で切り替えることはしません。\n");
 }
