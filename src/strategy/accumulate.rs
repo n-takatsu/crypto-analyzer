@@ -162,8 +162,20 @@ pub struct Accumulate {
     first_period: i64,
     /// 銘柄ごとに、購入済みの最後の期間の番号。
     paid_through: HashMap<Asset, i64>,
-    /// 直前の判断で買うことにした銘柄と、その前の `paid_through`（約定しなければ戻す）。
-    pending: HashMap<Asset, i64>,
+    /// 直前の判断で買うことにした銘柄と、その前の `paid_through`・注文した金額・その前の繰り越し
+    /// （約定しなければ戻し、一部だけ約定すれば残りを繰り越す）。
+    pending: HashMap<Asset, Pending>,
+    /// 銘柄ごとに、前の購入で使い切れなかった予算（一部だけ約定・数量の刻みへの切り捨てなど）。
+    /// 次にその銘柄を買うときに上乗せする（予算を捨てない）。
+    carry: HashMap<Asset, Decimal>,
+}
+
+/// 結果を待っている購入。
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    prev_paid: i64,
+    amount: Decimal,
+    prev_carry: Decimal,
 }
 
 impl Accumulate {
@@ -176,6 +188,7 @@ impl Accumulate {
             first_period: 0,
             paid_through: HashMap::new(),
             pending: HashMap::new(),
+            carry: HashMap::new(),
         };
         s.reset(start);
         Ok(s)
@@ -194,6 +207,7 @@ impl Accumulate {
             .map(|(a, _)| (a.clone(), self.first_period - 1))
             .collect();
         self.pending.clear();
+        self.carry.clear();
     }
 
     /// 直近 N 本での騰落率と、直近 N 本の終値の平均・最新の終値。足が足りなければ None。
@@ -245,12 +259,18 @@ impl Strategy for Accumulate {
         self.reset(origin);
     }
 
-    fn on_buy_result(&mut self, asset: &str, filled: bool) {
-        // 約定しなかった（拒否された・買えなかった）分は、その期間を未購入に戻して次の判断で買い直す
-        if let Some(prev) = self.pending.remove(asset)
-            && !filled
-        {
-            self.paid_through.insert(asset.to_string(), prev);
+    fn on_buy_result(&mut self, asset: &str, spent_jpy: Decimal) {
+        let Some(p) = self.pending.remove(asset) else {
+            return;
+        };
+        if spent_jpy <= Decimal::ZERO {
+            // 約定しなかった（拒否された・買えなかった）: その期間を未購入に戻して次の判断で買い直す
+            self.paid_through.insert(asset.to_string(), p.prev_paid);
+            self.carry.insert(asset.to_string(), p.prev_carry);
+        } else {
+            // 一部だけ約定した・刻みに切り捨てた分は、次にこの銘柄を買うときに上乗せする
+            let left = (p.amount - spent_jpy).max(Decimal::ZERO);
+            self.carry.insert(asset.to_string(), left);
         }
     }
 
@@ -330,13 +350,28 @@ impl Strategy for Accumulate {
                 reasons.push(format!("{asset}: {why}"));
                 continue;
             }
-            let amount = share * Decimal::from(periods);
+            let prev_carry = self.carry.get(&asset).copied().unwrap_or_default();
+            let amount = share * Decimal::from(periods) + prev_carry;
             let mut why = why;
             if overdue > 0 {
                 why = format!("期限を過ぎた {overdue} 期間分を買う。この期間は: {why}");
             }
+            if prev_carry > Decimal::ZERO {
+                why = format!(
+                    "{why}。前の購入で使い切れなかった {} 円を上乗せ",
+                    prev_carry.round_dp(0)
+                );
+            }
             reasons.push(format!("{asset}: {why}（{} 円）", amount.round_dp(0)));
-            self.pending.insert(asset.clone(), paid);
+            self.pending.insert(
+                asset.clone(),
+                Pending {
+                    prev_paid: paid,
+                    amount,
+                    prev_carry,
+                },
+            );
+            self.carry.insert(asset.clone(), Decimal::ZERO);
             self.paid_through
                 .insert(asset.clone(), if buy_now { cur } else { cur - 1 });
             buys.push((asset, amount));
@@ -545,14 +580,27 @@ mod tests {
             vec![("BTC".to_string(), dec("1000"))]
         );
         // 約定しなかった: 次の判断でもまだこの期間の分を買う
-        s.on_buy_result("BTC", false);
+        s.on_buy_result("BTC", Decimal::ZERO);
         assert_eq!(
             decide_at(&mut s, mon.plus_ms(DAY_MS), &low),
             vec![("BTC".to_string(), dec("1000"))]
         );
         // 約定した: 同じ期間ではもう買わない
-        s.on_buy_result("BTC", true);
+        s.on_buy_result("BTC", dec("1000"));
         assert!(decide_at(&mut s, mon.plus_ms(2 * DAY_MS), &low).is_empty());
+        // 一部だけ約定した: 残り（400 円）は次の期間の購入に上乗せする
+        let next = mon.plus_ms(7 * DAY_MS);
+        assert_eq!(
+            decide_at(&mut s, next, &low),
+            vec![("BTC".to_string(), dec("1000"))]
+        );
+        s.on_buy_result("BTC", dec("600"));
+        assert!(decide_at(&mut s, next.plus_ms(DAY_MS), &low).is_empty());
+        assert_eq!(
+            decide_at(&mut s, next.plus_ms(7 * DAY_MS), &low),
+            vec![("BTC".to_string(), dec("1400"))]
+        );
+        s.on_buy_result("BTC", dec("1400"));
         // 入金の起点を決め直すと、購入の進み具合も初めからになる（再利用しても前の実行を持ち越さない）
         s.set_deposit_origin(mon);
         assert_eq!(

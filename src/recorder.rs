@@ -113,6 +113,15 @@ pub fn insert_run_market_events(
     Ok(())
 }
 
+/// 実行の戦略パラメータ（`runs.params_json`）を更新する（積立の入金の起点を決めた後、#22）。
+pub fn update_run_params(conn: &Connection, run_id: i64, params_json: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE runs SET params_json = ?2 WHERE run_id = ?1",
+        params![run_id, params_json],
+    )?;
+    Ok(())
+}
+
 pub fn finish_run(conn: &Connection, run_id: i64, status: &str) -> Result<()> {
     conn.execute(
         "UPDATE runs SET status = ?2, finished_at = ?3 WHERE run_id = ?1",

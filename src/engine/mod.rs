@@ -1484,6 +1484,8 @@ impl<'a> Runner<'a> {
                 }
             }
         }
+        // 起点を決め直した戦略のパラメータ（N 日ごとの期間の起点など）で記録を更新する
+        recorder::update_run_params(self.conn, self.run_id, &self.strategy.params().to_string())?;
         let through = plan.first_period - 1;
         self.deposit = Some(plan);
         self.deposited_through = Some(through);
@@ -2030,7 +2032,7 @@ impl<'a> Runner<'a> {
                 .cloned()
                 .partition(|(a, v)| universe.contains(a) && *v > Decimal::ZERO);
             for (a, _) in &dropped {
-                self.strategy.on_buy_result(a, false);
+                self.strategy.on_buy_result(a, Decimal::ZERO);
             }
             let action = if buys.is_empty() {
                 "hold"
@@ -2049,15 +2051,15 @@ impl<'a> Runner<'a> {
             )?;
             for (a, amount) in buys {
                 let budget = amount.min(self.portfolio.jpy);
-                let filled = if budget > Decimal::ZERO {
+                let before = self.portfolio.jpy;
+                if budget > Decimal::ZERO {
                     let model = self.cfg.exec_model.for_pair(self.pair(&a)?);
-                    self.execute(t, did, &a, Side::Buy, OrderSize::QuoteBudget(budget), model)?
-                        .is_some()
-                } else {
-                    false
-                };
-                // 約定しなければ、戦略はその期間を未購入に戻して次の判断で買い直す
-                self.strategy.on_buy_result(&a, filled);
+                    self.execute(t, did, &a, Side::Buy, OrderSize::QuoteBudget(budget), model)?;
+                }
+                // 使った金額（手数料込み）を知らせる。約定しなければ戦略はその期間を未購入に戻し、
+                // 一部だけ約定すれば残りを次の購入に上乗せする
+                let spent = (before - self.portfolio.jpy).max(Decimal::ZERO);
+                self.strategy.on_buy_result(&a, spent);
             }
             return Ok(());
         }
@@ -2462,7 +2464,14 @@ impl<'a> Runner<'a> {
                     }
                 }
                 // 未購入の銘柄を買う（次の足がなければ次の tick に持ち越す）
-                let pending = std::mem::take(&mut b.pending);
+                // 同じ銘柄の買う予定は合算する（最小注文数量に届かない予算も、後の入金と合わせて買えるように）
+                let mut pending: Vec<(Asset, Decimal)> = Vec::new();
+                for (a, v) in std::mem::take(&mut b.pending) {
+                    match pending.iter_mut().find(|(x, _)| *x == a) {
+                        Some((_, total)) => *total += v,
+                        None => pending.push((a, v)),
+                    }
+                }
                 for (a, budget) in pending {
                     if budget <= Decimal::ZERO {
                         continue;
@@ -2499,10 +2508,8 @@ impl<'a> Runner<'a> {
                         ExecOutcome::Filled(f) => {
                             b.portfolio.apply_buy(&a, f.qty, f.price, f.fee_jpy)?;
                         }
-                        ExecOutcome::Rejected(_) if ctx.ref_price.is_none() => {
-                            b.pending.push((a, budget))
-                        }
-                        ExecOutcome::Rejected(_) => {}
+                        // 約定しなかった予算は捨てずに次の判断時刻へ持ち越す（入金のたびに合算して買い直す）
+                        ExecOutcome::Rejected(_) => b.pending.push((a, budget)),
                     }
                 }
             }

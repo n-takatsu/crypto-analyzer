@@ -253,17 +253,21 @@ fn buys_each_asset_once_per_week_never_sells_and_records_deposits() {
     // ETH は 1 週目に平均を下回った日に前倒しで買う（期限より前）
     let eth1 = f.iter().find(|x| x.1 == "eth_jpy").unwrap();
     assert!(eth1.0 < day("2024-01-14").ms(), "{eth1:?}");
-    // 1 回の支出（約定代金 ＋ 手数料）は予算 × 配分以内（数量の刻みに切り捨てる分だけ少なくなる）
-    for (_, pair, _, notional) in &f {
-        let share = if pair == "btc_jpy" {
-            dec("6000")
-        } else {
-            dec("4000")
-        };
+    // 支出（約定代金 ＋ 手数料）の合計は、銘柄ごとに予算 × 配分 × 4 週以内。数量の刻みに切り捨てて
+    // 使い切れなかった分は次の購入に上乗せするので、残りは最後の 1 回の刻み 1 つ分より少ない
+    for (pair, share, step_jpy) in [
+        ("btc_jpy", dec("6000"), dec("1200")),
+        ("eth_jpy", dec("4000"), dec("500")),
+    ] {
+        let spent: Decimal = f.iter().filter(|x| x.1 == pair).map(|x| x.3).sum();
+        let budget = share * dec("4");
         assert!(
-            *notional <= share && *notional > share * dec("0.8"),
-            "{pair}: {notional}"
+            spent <= budget && budget - spent < step_jpy,
+            "{pair}: {spent}"
         );
+        // 1 回の支出は、その回の予算（前の回の残りを含む）以内
+        let first = f.iter().find(|x| x.1 == pair).unwrap().3;
+        assert!(first <= share, "{pair}: {first}");
     }
 
     // 入金した判断時刻には、入金直前の評価額も記録する（最初の入金は保有がないので 0）
@@ -538,7 +542,7 @@ fn rejected_buys_are_retried_until_they_fill() {
     // 拒否された期間は未購入のまま残り、2 週目の期限に 2 週分（1,200 円）をまとめて買う
     let (db, catalog) = setup("", None);
     let mut cfg = config();
-    cfg.benchmarks.clear();
+    cfg.benchmarks = vec!["dca:first_day".into(), "cash".into()];
     let p = AccumulateParams {
         budget_jpy: dec("600"),
         targets: vec![("BTC".into(), Decimal::ONE)],
@@ -562,6 +566,9 @@ fn rejected_buys_are_retried_until_they_fill() {
         )
         .unwrap();
     assert!(rejected >= 1);
+    // 比較基準の単純な積立も、拒否された予算を捨てずに次の入金と合わせて買う（現金のままにならない）
+    let m = report::metrics(db.conn(), r.run_id).unwrap();
+    assert_ne!(m.benchmark("dca:first_day"), m.benchmark("cash"));
 }
 
 #[test]

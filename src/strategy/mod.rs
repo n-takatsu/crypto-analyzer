@@ -111,8 +111,9 @@ pub trait Strategy {
     /// 入金を数え始める時刻を知らせる（engine が実行の最初の判断時刻の前に呼ぶ。積立だけが使う）。
     /// バックテストは実行の期間の開始時刻、デモは最初の判断時刻。購入の進み具合もここで初めからにする。
     fn set_deposit_origin(&mut self, _origin: Timestamp) {}
-    /// `Target::Accumulate` で指定した銘柄の買いが約定したかを知らせる（積立だけが使う）。
-    fn on_buy_result(&mut self, _asset: &str, _filled: bool) {}
+    /// `Target::Accumulate` で指定した銘柄の買いで使った金額（手数料込み。約定しなければ 0）を知らせる
+    /// （積立だけが使う）。
+    fn on_buy_result(&mut self, _asset: &str, _spent_jpy: Decimal) {}
     fn decide(&mut self, market: &MarketView, holding: &HoldingView, costs: &CostView) -> Decision;
 }
 

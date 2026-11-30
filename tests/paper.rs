@@ -1508,4 +1508,19 @@ fn paper_accumulate_counts_deposits_from_the_first_decision() {
             .collect()
     };
     assert_eq!(rows, vec![("20000".to_string(), 1)]);
+    // 記録したパラメータの期間の起点も、実際の起点（起動後の最初の判断時刻の JST の日付）になる
+    let params: String =
+        f.db.conn()
+            .query_row(
+                "SELECT params_json FROM runs WHERE run_id = ?1",
+                [r.run_id],
+                |x| x.get(0),
+            )
+            .unwrap();
+    let start = Timestamp::parse(&tick(50).to_jst_string()[..10]).unwrap();
+    assert!(
+        params.contains(&start.to_jst_string()),
+        "{params} に {} がない",
+        start.to_jst_string()
+    );
 }
