@@ -171,12 +171,12 @@ fn strategy(cfg: &RunConfig) -> Accumulate {
     Accumulate::new(params(), cfg.interval, cfg.range.from).unwrap()
 }
 
-/// 実行の約定（時刻、ペア、売買、約定代金）。
+/// 実行の約定（時刻、ペア、売買、手数料込みの支出）。
 fn fills(db: &Db, run_id: i64) -> Vec<(i64, String, String, Decimal)> {
     let mut stmt = db
         .conn()
         .prepare(
-            "SELECT ts, pair, side, price, qty FROM fills WHERE run_id = ?1 ORDER BY ts, fill_id",
+            "SELECT ts, pair, side, price, qty, fee_jpy FROM fills WHERE run_id = ?1 ORDER BY ts, fill_id",
         )
         .unwrap();
     stmt.query_map([run_id], |r| {
@@ -186,16 +186,20 @@ fn fills(db: &Db, run_id: i64) -> Vec<(i64, String, String, Decimal)> {
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
         ))
     })
     .unwrap()
     .map(|x| {
-        let (ts, pair, side, p, q) = x.unwrap();
+        let (ts, pair, side, p, q, fee) = x.unwrap();
+        let fee = parse_dec(&fee).unwrap();
+        // 手数料が予算から差し引かれていることを確かめるため、手数料込みで数える
+        assert!(fee > Decimal::ZERO, "手数料が記録されている");
         (
             ts,
             pair,
             side,
-            parse_dec(&p).unwrap() * parse_dec(&q).unwrap(),
+            parse_dec(&p).unwrap() * parse_dec(&q).unwrap() + fee,
         )
     })
     .collect()
@@ -249,7 +253,7 @@ fn buys_each_asset_once_per_week_never_sells_and_records_deposits() {
     // ETH は 1 週目に平均を下回った日に前倒しで買う（期限より前）
     let eth1 = f.iter().find(|x| x.1 == "eth_jpy").unwrap();
     assert!(eth1.0 < day("2024-01-14").ms(), "{eth1:?}");
-    // 1 回の購入額は予算 × 配分以内（手数料込み。数量の刻みに切り捨てる分だけ少なくなる）
+    // 1 回の支出（約定代金 ＋ 手数料）は予算 × 配分以内（数量の刻みに切り捨てる分だけ少なくなる）
     for (_, pair, _, notional) in &f {
         let share = if pair == "btc_jpy" {
             dec("6000")
@@ -261,6 +265,35 @@ fn buys_each_asset_once_per_week_never_sells_and_records_deposits() {
             "{pair}: {notional}"
         );
     }
+
+    // 入金した判断時刻には、入金直前の評価額も記録する（最初の入金は保有がないので 0）
+    let pre: Vec<Option<String>> = {
+        let mut stmt = c
+            .prepare(
+                "SELECT e.pre_deposit_jpy FROM equity_snapshots e JOIN deposits d
+                   ON d.run_id = e.run_id AND d.ts = e.ts WHERE e.run_id = ?1 ORDER BY e.ts",
+            )
+            .unwrap();
+        stmt.query_map([r.run_id], |x| x.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    assert_eq!(pre.len(), 4);
+    assert_eq!(pre[0].as_deref(), Some("0"));
+    assert!(
+        pre[1..]
+            .iter()
+            .all(|p| p.as_deref().is_some_and(|v| v != "0"))
+    );
+    let others: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM equity_snapshots WHERE run_id = ?1 AND pre_deposit_jpy IS NOT NULL",
+            [r.run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert_eq!(others, 4, "入金のない判断時刻には記録しない");
 
     // 入金の累計・評価額・損益を分けて記録する
     let m = report::metrics(c, r.run_id).unwrap();
@@ -321,7 +354,8 @@ fn decisions_do_not_use_bars_after_the_decision_time() {
         let r = run_backtest(&db, &catalog, &mut s, &cfg).unwrap();
         fills(&db, r.run_id)
     };
-    let cut = day("2024-01-20").ms();
+    // 最初に変わる足（1/20 に始まる足）が確定する 1/21 より前の判断は同じ（1/20 の判断も含む）
+    let cut = day("2024-01-21").ms();
     let before = |f: Vec<(i64, String, String, Decimal)>| -> Vec<_> {
         f.into_iter().filter(|x| x.0 < cut).collect()
     };
@@ -496,4 +530,50 @@ fn example_config_parses() {
     let plan = s.deposit_plan().unwrap();
     assert_eq!(plan.amount, dec("10000"));
     assert_eq!(plan.targets.len(), 2);
+}
+
+#[test]
+fn rejected_buys_are_retried_until_they_fill() {
+    // 週 600 円の BTC は最小注文数量（0.0001 BTC ≒ 1,000 円）に届かず拒否される。
+    // 拒否された期間は未購入のまま残り、2 週目の期限に 2 週分（1,200 円）をまとめて買う
+    let (db, catalog) = setup("", None);
+    let mut cfg = config();
+    cfg.benchmarks.clear();
+    let p = AccumulateParams {
+        budget_jpy: dec("600"),
+        targets: vec![("BTC".into(), Decimal::ONE)],
+        delay_rise: None,
+        buy_below_mean: false,
+        ..params()
+    };
+    let mut s = Accumulate::new(p, cfg.interval, cfg.range.from).unwrap();
+    let r = run_backtest(&db, &catalog, &mut s, &cfg).unwrap();
+    let f = fills(&db, r.run_id);
+    let first = week_of(day("2024-01-08").ms());
+    assert_eq!(f.len(), 2, "{f:?}");
+    assert_eq!(week_of(f[0].0), first + 1);
+    assert!(f[0].3 > dec("1000") && f[0].3 <= dec("1200"), "{f:?}");
+    let rejected: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM orders WHERE run_id = ?1 AND status = 'rejected'",
+            [r.run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert!(rejected >= 1);
+}
+
+#[test]
+fn reusing_a_strategy_starts_a_fresh_purchase_record() {
+    // 同じ戦略の値を 2 回の実行に使っても、前の実行の購入の進み具合を持ち越さない
+    let (db, catalog) = setup("", None);
+    let cfg = config();
+    let mut s = strategy(&cfg);
+    let a = run_backtest(&db, &catalog, &mut s, &cfg).unwrap();
+    let b = run_backtest(&db, &catalog, &mut s, &cfg).unwrap();
+    let strip = |f: Vec<(i64, String, String, Decimal)>| -> Vec<(i64, String)> {
+        f.into_iter().map(|x| (x.0, x.1)).collect()
+    };
+    assert_eq!(strip(fills(&db, a.run_id)), strip(fills(&db, b.run_id)));
 }

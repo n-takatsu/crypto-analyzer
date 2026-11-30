@@ -136,6 +136,8 @@ impl RunMetrics {
 /// 入金を考えた損益率（時間加重）を順に積み上げる（#22）。
 ///
 /// 各区間の損益率は「評価額 ÷（前の評価額 ＋ その区間の入金）− 1」とし、入金を利益と取り違えない。
+/// 入金直前の評価額（`pre_deposit`）が分かれば、区間を入金の前後で分け、入金前の値動きを
+/// 「入金直前の評価額 ÷ 前の評価額」、入金後を「評価額 ÷（入金直前の評価額 ＋ 入金）」として掛け合わせる。
 /// 入金のない実行では、評価額 ÷ 元手 − 1 と同じになる。最大ドローダウンもこの指数で求める
 /// （入金で評価額が増えても、下落が隠れない）。`deposited` は元手と入金の累計（減ることはない前提で、
 /// 前の値より小さければ入金なしとして扱う）。
@@ -165,16 +167,41 @@ impl TwrIndex {
     }
 
     /// 次の評価額を加え、その区間の損益率と損益（円。入金を除く）を返す。起点が 0 なら `None`。
-    pub fn push(&mut self, value: Decimal, deposited: Decimal) -> Option<(Decimal, Decimal)> {
+    /// `pre_deposit` はこの時点で入金した場合の、入金直前の評価額（分からなければ `None`）。
+    pub fn push(
+        &mut self,
+        value: Decimal,
+        deposited: Decimal,
+        pre_deposit: Option<Decimal>,
+    ) -> Option<(Decimal, Decimal)> {
         let flow = (deposited - self.prev_deposited).max(Decimal::ZERO);
-        let base = self.prev_value + flow;
-        let pnl = value - base;
+        let prev = self.prev_value;
+        let pnl = value - prev - flow;
         self.prev_value = value;
         self.prev_deposited = self.prev_deposited.max(deposited);
-        if base <= Decimal::ZERO {
-            return None;
-        }
-        let r = value / base - Decimal::ONE;
+        let factor = match pre_deposit {
+            // 入金の前後で区間を分ける（前の評価額が 0 なら、入金前の値動きはない）
+            Some(pre) if flow > Decimal::ZERO => {
+                let before = if prev > Decimal::ZERO {
+                    pre / prev
+                } else {
+                    Decimal::ONE
+                };
+                let base = pre + flow;
+                if base <= Decimal::ZERO {
+                    return None;
+                }
+                before * (value / base)
+            }
+            _ => {
+                let base = prev + flow;
+                if base <= Decimal::ZERO {
+                    return None;
+                }
+                value / base
+            }
+        };
+        let r = factor - Decimal::ONE;
         self.index *= Decimal::ONE + r;
         self.peak = self.peak.max(self.index);
         if self.peak > Decimal::ZERO {
@@ -182,6 +209,11 @@ impl TwrIndex {
         }
         self.steps += 1;
         Some((r, pnl))
+    }
+
+    /// ここまでの指数（起点を 1 とする）。
+    pub fn index(&self) -> Decimal {
+        self.index
     }
 
     /// ここまでの損益率（時間加重）。区間がなければ `None`。
@@ -246,7 +278,7 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
 
     // 評価額の推移。ドローダウンの起点は元手（初回の売買コストによる下落も含める）
     let mut stmt = conn.prepare(
-        "SELECT total_jpy, max_weight, hot_jpy, unprotected_jpy, deposited_jpy FROM equity_snapshots
+        "SELECT total_jpy, max_weight, hot_jpy, unprotected_jpy, deposited_jpy, pre_deposit_jpy FROM equity_snapshots
          WHERE run_id = ?1 ORDER BY ts",
     )?;
     let rows = stmt.query_map([run_id], |r| {
@@ -256,6 +288,7 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
         ))
     })?;
     let mut twr = TwrIndex::new(initial_jpy, initial_jpy);
@@ -264,13 +297,13 @@ fn metrics_inner(conn: &Connection, run_id: i64) -> Result<RunMetrics> {
     let (mut weight_sum, mut n) = (Decimal::ZERO, 0u32);
     let (mut last_hot, mut last_unprotected) = (None::<Decimal>, None::<Decimal>);
     for row in rows {
-        let (total, w, hot, unprotected, deposited) = row?;
+        let (total, w, hot, unprotected, deposited, pre) = row?;
         last_hot = Some(parse_dec(&hot)?);
         last_unprotected = Some(parse_dec(&unprotected)?);
         let total = parse_dec(&total)?;
         // 入金の累計が元手より小さい行（列の既定値のままの行）は、元手だけとして扱う
         let deposited = parse_dec(&deposited)?.max(initial_jpy);
-        twr.push(total, deposited);
+        twr.push(total, deposited, pre.as_deref().map(parse_dec).transpose()?);
         weight_sum += parse_dec(&w)?;
         n += 1;
         last = Some(total);

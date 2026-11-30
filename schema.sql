@@ -494,6 +494,7 @@ CREATE TABLE IF NOT EXISTS equity_snapshots (
     total_jpy       TEXT NOT NULL,              -- hot + cold の評価額
     max_weight      TEXT NOT NULL,              -- 取引所内で最大の1銘柄が占める比率（集中度）
     deposited_jpy   TEXT NOT NULL DEFAULT '0',  -- 元手と、その時点までの入金の累計（#22。入金のない実行では元手）
+    pre_deposit_jpy TEXT,                       -- この判断時刻に入金した場合の、入金直前の評価額（時間加重の損益率の区間の終わり、#22）
     PRIMARY KEY (run_id, ts)
 ) WITHOUT ROWID;
 

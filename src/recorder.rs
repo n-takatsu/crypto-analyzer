@@ -320,13 +320,16 @@ pub struct EquityRecord {
     pub max_weight: Decimal,
     /// 元手と、その時点までの入金の累計。
     pub deposited_jpy: Decimal,
+    /// この判断時刻に入金した場合の、入金直前の評価額（この判断時刻の価格）。入金がなければ `None`。
+    pub pre_deposit_jpy: Option<Decimal>,
 }
 
 pub fn insert_equity(conn: &Connection, run_id: i64, e: &EquityRecord) -> Result<()> {
     conn.execute(
         "INSERT INTO equity_snapshots (run_id, ts, jpy_balance, holdings_json, locked_json, hot_jpy,
-                                       unprotected_jpy, cold_btc, total_jpy, max_weight, deposited_jpy)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                       unprotected_jpy, cold_btc, total_jpy, max_weight, deposited_jpy,
+                                       pre_deposit_jpy)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             run_id,
             e.ts.ms(),
@@ -339,6 +342,7 @@ pub fn insert_equity(conn: &Connection, run_id: i64, e: &EquityRecord) -> Result
             d(e.total_jpy),
             d(e.max_weight.round_dp(6)),
             d(e.deposited_jpy),
+            e.pre_deposit_jpy.map(d),
         ],
     )?;
     Ok(())

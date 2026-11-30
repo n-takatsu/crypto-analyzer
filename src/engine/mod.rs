@@ -436,8 +436,10 @@ struct Runner<'a> {
     run_id: i64,
     /// 積立の入金の予定（#22）。入金のない実行では `None`。
     deposit: Option<DepositPlan>,
-    /// 入金を記録した最後の期間の番号。
-    deposited_through: i64,
+    /// 入金を記録した最後の期間の番号。最初の判断時刻で入金の起点を決めるまでは `None`。
+    deposited_through: Option<i64>,
+    /// この判断時刻に入金した場合の、入金直前の評価額（時間加重の損益率の区間の終わり、#22）。
+    pre_deposit_jpy: Option<Decimal>,
     /// 元手と入金の累計。
     deposited_jpy: Decimal,
 }
@@ -563,11 +565,9 @@ impl<'a> Runner<'a> {
             ));
         }
 
-        // 一括購入の比較基準は、元手と期間中の入金の合計を最初から持つ
-        let planned_total = cfg.initial_jpy
-            + deposit.as_ref().map_or(Decimal::ZERO, |p| {
-                p.amount * Decimal::from(p.periods_until(cfg.range.to))
-            });
+        // 一括購入の比較基準は、元手に加えて期間中の入金の合計を最初の判断時刻に持つ
+        // （入金の起点が決まる最初の判断時刻に加える。`credit_deposits`）
+        let planned_total = cfg.initial_jpy;
         let benches = benchmarks
             .iter()
             .map(|name| {
@@ -617,7 +617,6 @@ impl<'a> Runner<'a> {
                 }
             })
             .collect();
-        let deposited_through = deposit.as_ref().map_or(0, |p| p.first_period - 1);
 
         Ok(Runner {
             conn,
@@ -633,7 +632,8 @@ impl<'a> Runner<'a> {
             benches,
             run_id: 0,
             deposit,
-            deposited_through,
+            deposited_through: None,
+            pre_deposit_jpy: None,
             deposited_jpy: cfg.initial_jpy,
         })
     }
@@ -1402,6 +1402,7 @@ impl<'a> Runner<'a> {
                 total_jpy: hot + cold,
                 max_weight: self.portfolio.max_weight(&prices),
                 deposited_jpy: self.deposited_jpy,
+                pre_deposit_jpy: self.pre_deposit_jpy.take(),
             },
         )?;
         for b in &self.benches {
@@ -1419,18 +1420,29 @@ impl<'a> Runner<'a> {
     /// 積立の入金（#22）。判断時刻 `t` の期間までの、まだ入金していない期間の分をまとめて入金する
     /// （足の欠けで判断時刻がなかった期間の分も含め、予算を飛ばさない）。比較基準にも同じ額を入金する。
     fn credit_deposits(&mut self, t: Timestamp) -> Result<()> {
+        if self.deposit.is_none() {
+            return Ok(());
+        }
+        let through = match self.deposited_through {
+            Some(x) => x,
+            None => self.start_deposits(t)?,
+        };
         let Some(plan) = &self.deposit else {
             return Ok(());
         };
         let cur = plan.period.index(t);
-        if cur <= self.deposited_through {
+        if cur <= through {
             return Ok(());
         }
-        let periods = cur - self.deposited_through;
+        let periods = cur - through;
         let amount = plan.amount * Decimal::from(periods);
+        // 入金直前の評価額（この判断時刻の価格）を区間の終わりとして残す
+        let prices = self.prices(t);
+        self.pre_deposit_jpy =
+            Some(self.portfolio.hot_value(&prices) + self.portfolio.cold_value(&prices));
         self.portfolio.jpy += amount;
         self.deposited_jpy += amount;
-        self.deposited_through = cur;
+        self.deposited_through = Some(cur);
         recorder::insert_deposit(
             self.conn,
             self.run_id,
@@ -1443,6 +1455,39 @@ impl<'a> Runner<'a> {
             b.deposit(amount);
         }
         Ok(())
+    }
+
+    /// 入金の起点を決める（最初の判断時刻で 1 回だけ）。バックテストは実行の期間の開始時刻、
+    /// デモは起動後の最初の判断時刻（`[run]` の `from` より前の期間の分は入金しない）。
+    /// 一括購入の比較基準には、起点から期間の終わり（バックテストは最後の判断時刻、デモは `to`）までの
+    /// 入金の合計をここで持たせる。戻り値は入金済みとみなす最後の期間の番号。
+    fn start_deposits(&mut self, t: Timestamp) -> Result<i64> {
+        let origin = if self.paper { t } else { self.cfg.range.from };
+        self.strategy.set_deposit_origin(origin);
+        let plan = self
+            .strategy
+            .deposit_plan()
+            .ok_or_else(|| Error::Invalid("積立の入金の予定がありません".into()))?;
+        let end = if self.paper {
+            self.cfg.range.to
+        } else {
+            self.ticks.last().copied().unwrap_or(self.cfg.range.to)
+        };
+        let planned = plan.amount * Decimal::from(plan.periods_until(end));
+        for b in &mut self.benches {
+            if let BenchKind::Lump(a) = &b.kind {
+                b.portfolio.jpy += planned;
+                let a = a.clone();
+                match b.pending.iter_mut().find(|(x, _)| *x == a) {
+                    Some((_, v)) => *v += planned,
+                    None => b.pending.push((a, planned)),
+                }
+            }
+        }
+        let through = plan.first_period - 1;
+        self.deposit = Some(plan);
+        self.deposited_through = Some(through);
+        Ok(through)
     }
 
     // ---- 利回りサービス（docs/architecture.md §9.3） ----
@@ -1979,11 +2024,14 @@ impl<'a> Runner<'a> {
         // 積立（#22）: 指定した金額だけ買い増し、売らない。
         if let Target::Accumulate { buys } = &decision.target {
             // 購入対象にない銘柄は買わない（戦略の誤りから守る）
-            let buys: Vec<(Asset, Decimal)> = buys
+            type Buys = Vec<(Asset, Decimal)>;
+            let (buys, dropped): (Buys, Buys) = buys
                 .iter()
-                .filter(|(a, v)| universe.contains(a) && *v > Decimal::ZERO)
                 .cloned()
-                .collect();
+                .partition(|(a, v)| universe.contains(a) && *v > Decimal::ZERO);
+            for (a, _) in &dropped {
+                self.strategy.on_buy_result(a, false);
+            }
             let action = if buys.is_empty() {
                 "hold"
             } else {
@@ -2001,11 +2049,15 @@ impl<'a> Runner<'a> {
             )?;
             for (a, amount) in buys {
                 let budget = amount.min(self.portfolio.jpy);
-                if budget <= Decimal::ZERO {
-                    continue;
-                }
-                let model = self.cfg.exec_model.for_pair(self.pair(&a)?);
-                self.execute(t, did, &a, Side::Buy, OrderSize::QuoteBudget(budget), model)?;
+                let filled = if budget > Decimal::ZERO {
+                    let model = self.cfg.exec_model.for_pair(self.pair(&a)?);
+                    self.execute(t, did, &a, Side::Buy, OrderSize::QuoteBudget(budget), model)?
+                        .is_some()
+                } else {
+                    false
+                };
+                // 約定しなければ、戦略はその期間を未購入に戻して次の判断で買い直す
+                self.strategy.on_buy_result(&a, filled);
             }
             return Ok(());
         }

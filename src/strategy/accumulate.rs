@@ -162,27 +162,38 @@ pub struct Accumulate {
     first_period: i64,
     /// 銘柄ごとに、購入済みの最後の期間の番号。
     paid_through: HashMap<Asset, i64>,
+    /// 直前の判断で買うことにした銘柄と、その前の `paid_through`（約定しなければ戻す）。
+    pending: HashMap<Asset, i64>,
 }
 
 impl Accumulate {
     /// `start` は実行の期間の開始時刻（N 日ごとの期間はこの日から数える）。
-    pub fn new(mut p: AccumulateParams, interval: Interval, start: Timestamp) -> Result<Self> {
-        if let Period::Days { anchor_day, .. } = &mut p.period {
-            *anchor_day = jst_day(start);
-        }
+    pub fn new(p: AccumulateParams, interval: Interval, start: Timestamp) -> Result<Self> {
         p.validate()?;
-        let first_period = p.period.index(start);
-        let paid_through = p
-            .targets
-            .iter()
-            .map(|(a, _)| (a.clone(), first_period - 1))
-            .collect();
-        Ok(Accumulate {
+        let mut s = Accumulate {
             p,
             interval,
-            first_period,
-            paid_through,
-        })
+            first_period: 0,
+            paid_through: HashMap::new(),
+            pending: HashMap::new(),
+        };
+        s.reset(start);
+        Ok(s)
+    }
+
+    /// 入金を数え始める時刻を決め、購入の進み具合を初めからにする。
+    fn reset(&mut self, start: Timestamp) {
+        if let Period::Days { anchor_day, .. } = &mut self.p.period {
+            *anchor_day = jst_day(start);
+        }
+        self.first_period = self.p.period.index(start);
+        self.paid_through = self
+            .p
+            .targets
+            .iter()
+            .map(|(a, _)| (a.clone(), self.first_period - 1))
+            .collect();
+        self.pending.clear();
     }
 
     /// 直近 N 本での騰落率と、直近 N 本の終値の平均・最新の終値。足が足りなければ None。
@@ -230,6 +241,19 @@ impl Strategy for Accumulate {
         })
     }
 
+    fn set_deposit_origin(&mut self, origin: Timestamp) {
+        self.reset(origin);
+    }
+
+    fn on_buy_result(&mut self, asset: &str, filled: bool) {
+        // 約定しなかった（拒否された・買えなかった）分は、その期間を未購入に戻して次の判断で買い直す
+        if let Some(prev) = self.pending.remove(asset)
+            && !filled
+        {
+            self.paid_through.insert(asset.to_string(), prev);
+        }
+    }
+
     fn decide(
         &mut self,
         market: &MarketView,
@@ -238,6 +262,8 @@ impl Strategy for Accumulate {
     ) -> Decision {
         let now = market.now();
         let cur = self.p.period.index(now);
+        // 結果の知らせがなかった前回の購入は、約定したものとして扱う
+        self.pending.clear();
         // 次の判断時刻が次の期間に入るなら、いまが期間の最後の判断時刻（期限）
         let deadline = self
             .p
@@ -310,6 +336,7 @@ impl Strategy for Accumulate {
                 why = format!("期限を過ぎた {overdue} 期間分を買う。この期間は: {why}");
             }
             reasons.push(format!("{asset}: {why}（{} 円）", amount.round_dp(0)));
+            self.pending.insert(asset.clone(), paid);
             self.paid_through
                 .insert(asset.clone(), if buy_now { cur } else { cur - 1 });
             buys.push((asset, amount));
@@ -494,6 +521,51 @@ mod tests {
             &["100", "100", "100", "100"],
         );
         assert_eq!(b, vec![("BTC".to_string(), dec("7000"))]);
+    }
+
+    #[test]
+    fn unfilled_buys_stay_due_and_origin_resets_progress() {
+        let mon = Timestamp::parse("2024-01-01").unwrap();
+        let mut s = Accumulate::new(
+            AccumulateParams {
+                period: Period::Weekly,
+                budget_jpy: dec("1000"),
+                targets: vec![("BTC".into(), Decimal::ONE)],
+                lookback: 3,
+                delay_rise: None,
+                buy_below_mean: true,
+            },
+            Interval::Day1,
+            mon,
+        )
+        .unwrap();
+        let low = ["100", "100", "100", "90"];
+        assert_eq!(
+            decide_at(&mut s, mon, &low),
+            vec![("BTC".to_string(), dec("1000"))]
+        );
+        // 約定しなかった: 次の判断でもまだこの期間の分を買う
+        s.on_buy_result("BTC", false);
+        assert_eq!(
+            decide_at(&mut s, mon.plus_ms(DAY_MS), &low),
+            vec![("BTC".to_string(), dec("1000"))]
+        );
+        // 約定した: 同じ期間ではもう買わない
+        s.on_buy_result("BTC", true);
+        assert!(decide_at(&mut s, mon.plus_ms(2 * DAY_MS), &low).is_empty());
+        // 入金の起点を決め直すと、購入の進み具合も初めからになる（再利用しても前の実行を持ち越さない）
+        s.set_deposit_origin(mon);
+        assert_eq!(
+            decide_at(&mut s, mon.plus_ms(3 * DAY_MS), &low),
+            vec![("BTC".to_string(), dec("1000"))]
+        );
+        // 起点を後ろにずらせば、それより前の期間の分は買わない
+        let later = mon.plus_ms(14 * DAY_MS);
+        s.set_deposit_origin(later);
+        assert_eq!(
+            decide_at(&mut s, later, &low),
+            vec![("BTC".to_string(), dec("1000"))]
+        );
     }
 
     #[test]

@@ -1473,3 +1473,39 @@ fn accumulate_deposits_and_buys_in_paper_mode() {
         Some(config().initial_jpy + dec("40000"))
     );
 }
+
+#[test]
+fn paper_accumulate_counts_deposits_from_the_first_decision() {
+    use crypto_analyzer::strategy::accumulate::{Accumulate, AccumulateParams, Period};
+    // 設定の from（6/1）より 2 日後に起動しても、それまでの期間の分は入金しない
+    let f = fixture();
+    let mut s = Accumulate::new(
+        AccumulateParams {
+            period: Period::Days {
+                days: 1,
+                anchor_day: 0,
+            },
+            budget_jpy: dec("20000"),
+            targets: vec![("BTC".into(), Decimal::ONE)],
+            lookback: 2,
+            delay_rise: None,
+            buy_below_mean: false,
+        },
+        Interval::Hour1,
+        config().range.from,
+    )
+    .unwrap();
+    let r = try_run_with(&f, &mut s, Opts::new(vec![tick(50)])).unwrap();
+    assert_eq!(r.ticks, 1);
+    let rows: Vec<(String, i64)> = {
+        let mut stmt =
+            f.db.conn()
+                .prepare("SELECT amount_jpy, periods FROM deposits WHERE run_id = ?1")
+                .unwrap();
+        stmt.query_map([r.run_id], |x| Ok((x.get(0)?, x.get(1)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    assert_eq!(rows, vec![("20000".to_string(), 1)]);
+}
