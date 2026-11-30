@@ -132,7 +132,7 @@ impl Strategy for MomentumRotation {
         let hold = |a: &str, reason: String| Decision {
             target: Target::Hold {
                 asset: a.to_string(),
-                use_yield: false,
+                use_yield: true, // 使うかは実行設定 [yield] で決める
             },
             scores: scores.clone(),
             reason,
@@ -233,6 +233,7 @@ mod tests {
                 ("B".to_string(), dec("0.01")),
             ]
             .into(),
+            yields: Default::default(),
         }
     }
 

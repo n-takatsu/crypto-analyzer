@@ -8,8 +8,9 @@ use serde::Deserialize;
 
 use rust_decimal::Decimal;
 
+use crate::catalog::YieldKind;
 use crate::domain::{Interval, TimeRange, Timestamp, parse_dec};
-use crate::engine::{ExecModel, FeeMode, RunConfig, SweepConfig};
+use crate::engine::{ExecModel, FeeMode, OnExit, RunConfig, SweepConfig, YieldConfig};
 use crate::execution::PriceModel;
 use crate::strategy::Strategy;
 use crate::strategy::hold::HoldStrategy;
@@ -27,9 +28,9 @@ pub struct RunFile {
     /// `grid` コマンドでのみ使う
     pub grid: Option<GridSection>,
     pub split: Option<SplitSection>,
-    /// 以下は未実装。指定するとエラーになる。
     #[serde(rename = "yield")]
-    pub yield_: Option<toml::Value>,
+    pub yield_: Option<YieldSection>,
+    /// 以下は未実装。指定するとエラーになる。
     pub scenario: Option<toml::Value>,
     pub event_rule: Option<toml::Value>,
     pub anomaly_rule: Option<toml::Value>,
@@ -124,6 +125,19 @@ pub struct SweepSection {
     pub destination_label: String,
 }
 
+/// 利回りサービスの利用設定（docs/architecture.md §9.3）。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct YieldSection {
+    /// 保有中の銘柄を入れる種類（`staking` / `lending`）。省略すると保有中は使わない
+    pub holding_kind: Option<String>,
+    pub holding_program: Option<String>,
+    /// `request`（既定）または `early_exit`
+    pub on_exit: Option<String>,
+    /// 利確分の移し先が `lending` のときに使う条件の名前
+    pub sweep_program: Option<String>,
+}
+
 impl RunFile {
     pub fn parse(text: &str) -> Result<Self> {
         Ok(toml::from_str(text)?)
@@ -179,10 +193,31 @@ impl RunFile {
                 })
             })
             .transpose()?;
-        let mut unsupported = Vec::new();
-        if self.yield_.is_some() {
-            unsupported.push("yield（利回りサービス、#5）".to_string());
+        if let Some(s) = &sweep
+            && !matches!(s.destination.as_str(), "external_wallet" | "lending")
+        {
+            return Err(Error::Invalid(format!(
+                "sweep.destination は external_wallet か lending です: {}",
+                s.destination
+            )));
         }
+        let yield_cfg = self
+            .yield_
+            .as_ref()
+            .map(|y| -> Result<YieldConfig> {
+                Ok(YieldConfig {
+                    holding_kind: y
+                        .holding_kind
+                        .as_deref()
+                        .map(YieldKind::parse)
+                        .transpose()?,
+                    holding_program: y.holding_program.clone(),
+                    on_exit: OnExit::parse(y.on_exit.as_deref().unwrap_or("request"))?,
+                    sweep_program: y.sweep_program.clone(),
+                })
+            })
+            .transpose()?;
+        let mut unsupported = Vec::new();
         if self.scenario.is_some() {
             unsupported.push("scenario（ストレスシナリオ）".to_string());
         }
@@ -201,6 +236,7 @@ impl RunFile {
             fee,
             exec_model,
             sweep,
+            yield_cfg,
             benchmarks: r.benchmarks.clone(),
             split_role: r.split_role.clone(),
             note: r.note.clone(),
@@ -484,8 +520,28 @@ delist_slippage_rate = "0.02"
 
     #[test]
     fn unsupported_sections_are_reported() {
-        let y = format!("{BASE}\n[yield]\nkind = \"lending\"\n");
+        let y = format!("{BASE}\n[scenario]\nkind = \"exchange_haircut\"\n");
         let cfg = RunFile::parse(&y).unwrap().to_run_config(None).unwrap();
         assert_eq!(cfg.unsupported.len(), 1);
+    }
+
+    #[test]
+    fn yield_section_is_parsed_and_validated() {
+        let y = format!(
+            "{BASE}\n[yield]\nholding_kind = \"staking\"\non_exit = \"early_exit\"\nsweep_program = \"p\"\n"
+        );
+        let cfg = RunFile::parse(&y).unwrap().to_run_config(None).unwrap();
+        let yc = cfg.yield_cfg.unwrap();
+        assert_eq!(yc.holding_kind, Some(YieldKind::Staking));
+        assert_eq!(yc.on_exit, OnExit::EarlyExit);
+        assert_eq!(yc.sweep_program.as_deref(), Some("p"));
+        assert!(cfg.unsupported.is_empty());
+
+        let bad = format!("{BASE}\n[yield]\nholding_kind = \"mining\"\n");
+        assert!(RunFile::parse(&bad).unwrap().to_run_config(None).is_err());
+        let bad = format!("{BASE}\n[yield]\non_exit = \"never\"\n");
+        assert!(RunFile::parse(&bad).unwrap().to_run_config(None).is_err());
+        let unknown = format!("{BASE}\n[yield]\nkind = \"lending\"\n");
+        assert!(RunFile::parse(&unknown).is_err());
     }
 }

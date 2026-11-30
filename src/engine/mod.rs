@@ -13,7 +13,8 @@ use rusqlite::Connection;
 use rust_decimal::Decimal;
 use serde_json::json;
 
-use crate::catalog::{Catalog, FeeRate, ListingStatus};
+use crate::catalog::{Catalog, EarlyExit, FeeRate, ListingStatus, YieldKind, YieldProgram};
+use crate::domain::time::DAY_MS;
 use crate::domain::{
     Asset, Candle, ExecOutcome, Fill, Liquidity, OrderRequest, OrderSize, Side, TimeRange,
     Timestamp, fmt_dec,
@@ -21,16 +22,21 @@ use crate::domain::{
 use crate::execution::backtest::BacktestExecutor;
 use crate::execution::planner::{PlanStep, plan};
 use crate::execution::{ExecContext, Executor, PriceModel};
-use crate::portfolio::Portfolio;
-use crate::recorder::{self, DecisionRecord, EquityRecord, RunRecord};
+use crate::portfolio::{LotPurpose, Portfolio, YieldLot};
+use crate::recorder::{self, CostRefs, DecisionRecord, EquityRecord, RunRecord, YieldEventRecord};
 use crate::storage::{Db, candles::load_candles};
 use crate::strategy::{CostView, HoldingView, MarketView, Strategy, Target};
 use crate::{Error, Result};
 
 pub use clock::{Clock, HistoricalClock};
-pub use config::{ExecModel, FeeMode, RunConfig, SweepConfig};
+pub use config::{ExecModel, FeeMode, OnExit, RunConfig, SweepConfig, YieldConfig};
 
 const BTC: &str = "BTC";
+
+/// 暗号資産の数量を 8 桁で切り捨てる。
+fn floor8(d: Decimal) -> Decimal {
+    d.round_dp_with_strategy(8, rust_decimal::RoundingStrategy::ToZero)
+}
 
 /// 実行結果。
 #[derive(Debug, Clone, PartialEq)]
@@ -84,10 +90,10 @@ pub fn run_backtest(
         )));
     }
     if let Some(s) = &cfg.sweep
-        && s.destination != "external_wallet"
+        && !matches!(s.destination.as_str(), "external_wallet" | "lending")
     {
-        return Err(Error::Unsupported(format!(
-            "移し先 {}（貸出は #5 で実装予定）",
+        return Err(Error::Invalid(format!(
+            "移し先は external_wallet か lending です: {}",
             s.destination
         )));
     }
@@ -261,6 +267,7 @@ impl<'a> Runner<'a> {
                 fee_override_json: fee_override,
                 exec_model_json: self.cfg.exec_model.to_json().to_string(),
                 sweep_json: self.cfg.sweep.as_ref().map(|s| s.to_json().to_string()),
+                yield_json: self.cfg.yield_cfg.as_ref().map(|y| y.to_json().to_string()),
                 initial_jpy: self.cfg.initial_jpy,
                 code_version: self.cfg.code_version.as_deref(),
                 data_from: self.cfg.range.from,
@@ -434,8 +441,10 @@ impl<'a> Runner<'a> {
             &self.cfg.exchange,
             t,
             &change,
-            fill_id,
-            None,
+            CostRefs {
+                fill_id,
+                ..Default::default()
+            },
         )?;
         Ok(Some(f.qty))
     }
@@ -469,12 +478,15 @@ impl<'a> Runner<'a> {
     fn tick(&mut self, t: Timestamp) -> Result<()> {
         let prices = self.prices(t);
 
-        // 1. 廃止済みの保有（端数を含む）は強制換金する。
+        // 0. 利回りサービス: 報酬・貸借料の付与、満期返還、解除完了。
+        self.process_yield(t, &prices)?;
+
+        // 1. 廃止済みの保有（端数・利回りサービス中を含む）は強制換金する。
         let held: Vec<Asset> = self
             .portfolio
             .positions
             .iter()
-            .filter(|(_, p)| p.qty > Decimal::ZERO)
+            .filter(|(_, p)| p.qty + p.locked_qty > Decimal::ZERO)
             .map(|(a, _)| a.clone())
             .collect();
         for a in &held {
@@ -491,21 +503,48 @@ impl<'a> Runner<'a> {
                     Some(a),
                     "取扱廃止のため強制換金",
                 )?;
+                // 利回りサービス中の分は取引所が返還したものとして売却可能に戻してから換金する
+                for id in self.lot_ids(|l| l.asset == *a) {
+                    self.release(t, Some(did), id)?;
+                }
                 self.forced_conversion(t, did, a, price)?;
             }
         }
 
         let sellable = self.portfolio.sellable(&prices, |a| self.min_qty(a));
-        let primary = sellable.first().cloned();
+        let (primary, _) = self.holding_primary(t, &sellable);
 
         // 2. 廃止発表済みの保有は売却する（見送りルール・通常の判断より優先）。
-        let announced: Vec<Asset> = sellable
+        //    利回りサービス中なら、途中解約できれば途中解約し、できなければ解除を申請する。
+        let mut announced: Vec<Asset> = sellable
             .iter()
+            .chain(self.portfolio.lots.iter().map(|l| &l.asset))
             .filter(|a| matches!(self.listing(a, t), ListingStatus::DelistAnnounced { .. }))
             .cloned()
             .collect();
+        announced.sort();
+        announced.dedup();
         if !announced.is_empty() {
             for a in &announced {
+                // 解除待ちの口しかなく売れる分もなければ、手続きを待つだけなので blocked として記録する
+                // 手続きできる口（ロック期間後、または途中解約できる）があるか
+                let actionable = self.lot_ids(|l| {
+                    l.asset == *a
+                        && !l.exit_requested()
+                        && (t >= l.lock_until || l.program.early_exit != EarlyExit::None)
+                });
+                if actionable.is_empty() && !sellable.contains(a) {
+                    self.decision(
+                        t,
+                        primary.as_deref(),
+                        &[],
+                        &json!({}),
+                        "blocked",
+                        Some(a),
+                        "取扱廃止の発表済みだが利回りサービスのロック期間中・解除待ちのため売却できない",
+                    )?;
+                    continue;
+                }
                 let did = self.decision(
                     t,
                     primary.as_deref(),
@@ -515,9 +554,15 @@ impl<'a> Runner<'a> {
                     Some(a),
                     "取扱廃止の発表により売却",
                 )?;
-                let model = self.cfg.exec_model.for_delist(self.pair(a)?);
-                let qty = self.portfolio.qty(a);
-                self.execute(t, did, a, Side::Sell, OrderSize::BaseQty(qty), model)?;
+                for id in self.lot_ids(|l| l.asset == *a && !l.exit_requested()) {
+                    self.exit_lot(t, Some(did), id, true)?;
+                }
+                let sellable = self.portfolio.sellable(&prices, |x| self.min_qty(x));
+                if sellable.contains(a) {
+                    let model = self.cfg.exec_model.for_delist(self.pair(a)?);
+                    let qty = self.portfolio.qty(a);
+                    self.execute(t, did, a, Side::Sell, OrderSize::BaseQty(qty), model)?;
+                }
             }
         } else if let Some(p) = primary
             .as_deref()
@@ -558,7 +603,9 @@ impl<'a> Runner<'a> {
                 ts: t,
                 jpy_balance: self.portfolio.jpy,
                 holdings_json: self.portfolio.holdings_json(),
+                locked_json: self.portfolio.locked_json(),
                 hot_jpy: hot,
+                unprotected_jpy: self.portfolio.unprotected_value(&prices),
                 cold_btc: self.portfolio.cold_qty(BTC),
                 total_jpy: hot + cold,
                 max_weight: self.portfolio.max_weight(&prices),
@@ -573,6 +620,307 @@ impl<'a> Runner<'a> {
                 b.portfolio.hot_value(&prices),
             )?;
         }
+        Ok(())
+    }
+
+    // ---- 利回りサービス（docs/architecture.md §9.3） ----
+
+    fn lot_ids(&self, f: impl Fn(&YieldLot) -> bool) -> Vec<u64> {
+        self.portfolio
+            .lots
+            .iter()
+            .filter(|l| f(l))
+            .map(|l| l.lot_id)
+            .collect()
+    }
+
+    /// 戦略に見せる保有銘柄と、売れるようになる時刻。
+    /// 銘柄ごとに、売却可能な保有（端数を除く）と保有目的で利回りサービス中の口の評価額を合算し、
+    /// 最大の銘柄を選ぶ。利確分の移し先として貸し出している口は含めない。
+    fn holding_primary(
+        &self,
+        t: Timestamp,
+        sellable: &[Asset],
+    ) -> (Option<Asset>, Option<Timestamp>) {
+        let prices = self.prices(t);
+        let price = |a: &str| prices.get(a).copied().unwrap_or_default();
+        let mut by: HashMap<&str, Decimal> = HashMap::new();
+        for a in sellable {
+            *by.entry(a.as_str()).or_default() += self.portfolio.qty(a) * price(a);
+        }
+        for l in self
+            .portfolio
+            .lots
+            .iter()
+            .filter(|l| l.purpose == LotPurpose::Holding)
+        {
+            *by.entry(l.asset.as_str()).or_default() += l.qty * price(&l.asset);
+        }
+        let primary = by
+            .into_iter()
+            .max_by(|x, y| x.1.cmp(&y.1).then_with(|| y.0.cmp(x.0)))
+            .map(|(a, _)| a.to_string());
+        let until = primary.as_deref().and_then(|a| {
+            self.portfolio
+                .lots
+                .iter()
+                .filter(|l| l.purpose == LotPurpose::Holding && l.asset == a)
+                .map(|l| l.earliest_available(t))
+                .max()
+        });
+        (primary, until)
+    }
+
+    fn yield_event(
+        &self,
+        t: Timestamp,
+        decision_id: Option<i64>,
+        lot: &YieldLot,
+        kind: &str,
+        qty: Decimal,
+        fee_qty: Decimal,
+    ) -> Result<i64> {
+        recorder::insert_yield_event(
+            self.conn,
+            self.run_id,
+            &self.cfg.exchange,
+            &YieldEventRecord {
+                decision_id,
+                ts: t,
+                asset: &lot.asset,
+                yield_program_id: lot.program.id,
+                kind,
+                qty,
+                fee_qty,
+                available_at: lot.available_at,
+            },
+        )
+    }
+
+    /// 口を閉じて売却可能に戻し、`exit_complete` を記録する。
+    fn release(&mut self, t: Timestamp, decision_id: Option<i64>, lot_id: u64) -> Result<YieldLot> {
+        let lot = self.portfolio.release_lot(lot_id)?;
+        self.yield_event(
+            t,
+            decision_id,
+            &lot,
+            "exit_complete",
+            lot.qty,
+            Decimal::ZERO,
+        )?;
+        Ok(lot)
+    }
+
+    /// 利回りサービスを開始する。数量が条件の最小数量に満たなければ開始せず `None` を返す。
+    fn start_lot(
+        &mut self,
+        t: Timestamp,
+        decision_id: Option<i64>,
+        program: &YieldProgram,
+        qty: Decimal,
+        purpose: LotPurpose,
+    ) -> Result<Option<u64>> {
+        if qty <= Decimal::ZERO || program.min_qty.is_some_and(|m| qty < m) {
+            return Ok(None);
+        }
+        let id = self.portfolio.start_lot(program, qty, purpose, t)?;
+        let lot = self
+            .portfolio
+            .lot(id)
+            .cloned()
+            .ok_or_else(|| Error::Invalid(format!("利回りサービスの口 {id}")))?;
+        self.yield_event(t, decision_id, &lot, "start", qty, Decimal::ZERO)?;
+        Ok(Some(id))
+    }
+
+    /// 解除申請、または途中解約を試みる。手続きをしたら true（ロック期間中で途中解約できなければ false）。
+    /// 売却可能に戻る時刻が今以前なら、その場で解除完了まで進める。
+    fn exit_lot(
+        &mut self,
+        t: Timestamp,
+        decision_id: Option<i64>,
+        lot_id: u64,
+        prefer_early: bool,
+    ) -> Result<bool> {
+        let Some(lot) = self.portfolio.lot(lot_id).cloned() else {
+            return Ok(false);
+        };
+        if lot.exit_requested() {
+            return Ok(false);
+        }
+        let unbond = i64::from(lot.program.unbonding_days) * DAY_MS;
+        let (kind, fee_qty) = if t >= lot.lock_until {
+            ("exit_request", Decimal::ZERO)
+        } else {
+            match (prefer_early, lot.program.early_exit) {
+                (true, EarlyExit::Allowed) => ("early_exit", Decimal::ZERO),
+                (true, EarlyExit::WithFee(rate)) => ("early_exit", floor8(lot.qty * rate)),
+                _ => return Ok(false),
+            }
+        };
+        let available_at = t.plus_ms(unbond);
+        let change = self.portfolio.request_exit(lot_id, available_at, fee_qty)?;
+        let lot = self
+            .portfolio
+            .lot(lot_id)
+            .cloned()
+            .ok_or_else(|| Error::Invalid(format!("利回りサービスの口 {lot_id}")))?;
+        let yid = self.yield_event(t, decision_id, &lot, kind, lot.qty, fee_qty)?;
+        if let Some(change) = change {
+            recorder::insert_cost_basis(
+                self.conn,
+                self.run_id,
+                &self.cfg.exchange,
+                t,
+                &change,
+                CostRefs {
+                    yield_event_id: Some(yid),
+                    ..Default::default()
+                },
+            )?;
+        }
+        if available_at <= t {
+            self.release(t, decision_id, lot_id)?;
+        }
+        Ok(true)
+    }
+
+    /// 報酬・貸借料の付与、満期返還、解除完了を処理する。
+    ///
+    /// - 報酬は付与予定時刻ごとに `数量 × 年率 × 経過日数 ÷ 365` を 8 桁で切り捨てて付与する。
+    ///   時価はその tick の終値（受取を記録した時点の価格）とする。
+    /// - 満期のある貸出は満期で返還する（満期までの端数の期間も付与する）。
+    ///   利確分の移し先として貸し出している口は、返還後に同じ条件で貸し直す。
+    fn process_yield(&mut self, t: Timestamp, prices: &HashMap<Asset, Decimal>) -> Result<()> {
+        let year_ms = Decimal::from(365 * DAY_MS);
+        for id in self.lot_ids(|_| true) {
+            while let Some(lot) = self.portfolio.lot(id).cloned() {
+                let Some(due) = lot.next_payout.filter(|d| *d <= t) else {
+                    break;
+                };
+                let elapsed = Decimal::from(due.ms() - lot.last_payout.ms());
+                let reward = floor8(lot.qty * lot.program.annual_rate * elapsed / year_ms);
+                if reward > Decimal::ZERO {
+                    let price = prices.get(&lot.asset).copied().ok_or_else(|| {
+                        Error::NotFound(format!("{} の報酬の時価（ローソク足）", lot.asset))
+                    })?;
+                    let kind = lot.program.kind;
+                    let income_id = recorder::insert_income(
+                        self.conn,
+                        self.run_id,
+                        &self.cfg.exchange,
+                        t,
+                        &lot.asset,
+                        kind.income_kind(),
+                        reward,
+                        price,
+                        lot.program.id,
+                    )?;
+                    let change = self
+                        .portfolio
+                        .apply_income(&lot.asset, reward, price, kind)?;
+                    recorder::insert_cost_basis(
+                        self.conn,
+                        self.run_id,
+                        &self.cfg.exchange,
+                        t,
+                        &change,
+                        CostRefs {
+                            income_event_id: Some(income_id),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                let interval = i64::from(lot.program.payout_interval_days) * DAY_MS;
+                let mut next = due.plus_ms(interval);
+                let matures = lot.matures();
+                if matures && next > lot.lock_until {
+                    next = lot.lock_until;
+                }
+                let l = self.portfolio.lot_mut(id)?;
+                l.last_payout = due;
+                l.next_payout = (!(matures && due >= lot.lock_until)).then_some(next);
+            }
+            let Some(lot) = self.portfolio.lot(id).cloned() else {
+                continue;
+            };
+            if lot.matures() && !lot.exit_requested() && lot.lock_until <= t {
+                // 満期返還
+                self.portfolio.lot_mut(id)?.available_at = Some(lot.lock_until);
+                let returned = self.release(t, None, id)?;
+                if returned.purpose == LotPurpose::Sweep {
+                    // 返還された口と同じ名前・種類の条件で貸し直す。その時点で一意に決まらなければ
+                    // （条件がない、または名前なしで複数ある）貸し直さず、売却可能な BTC に戻す。
+                    let renewal = self
+                        .catalog
+                        .yield_program_at(
+                            &self.cfg.exchange,
+                            &returned.asset,
+                            YieldKind::Lending,
+                            returned.program.name.as_deref(),
+                            t,
+                        )
+                        .ok()
+                        .flatten()
+                        .cloned();
+                    if let Some(p) = renewal {
+                        // 初回の移送と同じく、条件の最小数量（なければ最小注文数量）に満たなければ貸し直さない
+                        let floor = p.min_qty.or(self.min_qty(&returned.asset));
+                        if floor.is_none_or(|m| returned.qty >= m) {
+                            self.start_lot(t, None, &p, returned.qty, LotPurpose::Sweep)?;
+                        }
+                    }
+                }
+            } else if lot.available_at.is_some_and(|a| a <= t) {
+                self.release(t, None, id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 戦略の目標銘柄を保有していれば、売却可能な分を利回りサービスに入れる。
+    fn start_holding_yield(&mut self, t: Timestamp, asset: &str) -> Result<()> {
+        let Some(y) = self.cfg.yield_cfg.clone() else {
+            return Ok(());
+        };
+        let Some(kind) = y.holding_kind else {
+            return Ok(());
+        };
+        let qty = self.portfolio.qty(asset);
+        if qty <= Decimal::ZERO {
+            return Ok(());
+        }
+        let Some(program) = self
+            .catalog
+            .yield_program_at(
+                &self.cfg.exchange,
+                asset,
+                kind,
+                y.holding_program.as_deref(),
+                t,
+            )?
+            .cloned()
+        else {
+            return Ok(());
+        };
+        // 条件の最小数量（なければ最小注文数量）に満たない端数は入れない
+        if program
+            .min_qty
+            .or(self.min_qty(asset))
+            .is_some_and(|m| qty < m)
+        {
+            return Ok(());
+        }
+        let did = self.decision(
+            t,
+            Some(asset),
+            &[],
+            &json!({}),
+            "yield_start",
+            Some(asset),
+            &format!("保有中の {asset} を {} に入れる", kind.as_str()),
+        )?;
+        self.start_lot(t, Some(did), &program, qty, LotPurpose::Holding)?;
         Ok(())
     }
 
@@ -619,8 +967,10 @@ impl<'a> Runner<'a> {
             &self.cfg.exchange,
             t,
             &change,
-            fill_id,
-            None,
+            CostRefs {
+                fill_id,
+                ..Default::default()
+            },
         )
     }
 
@@ -633,20 +983,39 @@ impl<'a> Runner<'a> {
         let universe = self.universe(t)?;
         let mut fees = HashMap::new();
         let mut spreads = HashMap::new();
+        let mut yields = HashMap::new();
+        let holding_yield = self
+            .cfg
+            .yield_cfg
+            .as_ref()
+            .and_then(|y| y.holding_kind.map(|k| (k, y.holding_program.clone())));
         for a in &universe {
             fees.insert(a.clone(), self.fee_for(a, t)?);
             spreads.insert(
                 a.clone(),
                 self.cfg.exec_model.for_pair(self.pair(a)?).cost_rate(),
             );
+            if let Some((kind, name)) = &holding_yield
+                && let Some(p) = self.catalog.yield_program_at(
+                    &self.cfg.exchange,
+                    a,
+                    *kind,
+                    name.as_deref(),
+                    t,
+                )?
+            {
+                yields.insert(a.clone(), p.clone());
+            }
         }
         let costs = CostView {
             fees,
             spread_rates: spreads,
+            yields,
         };
+        let (primary, locked_until) = self.holding_primary(t, sellable);
         let holding = HoldingView {
-            asset: sellable.first().cloned(),
-            locked_until: None,
+            asset: primary.clone(),
+            locked_until,
         };
         let visible: HashMap<&str, &[Candle]> = self
             .series
@@ -661,30 +1030,112 @@ impl<'a> Runner<'a> {
             Target::Hold { asset, .. } if !universe.contains(asset) => Target::Cash,
             other => other.clone(),
         };
-        let primary = holding.asset.as_deref();
+        let primary = primary.as_deref();
         let (action, target_asset) = match &target {
-            Target::Cash => (
-                if sellable.is_empty() {
-                    "hold"
-                } else {
-                    "to_cash"
-                },
-                None,
-            ),
+            Target::Cash => (if primary.is_none() { "hold" } else { "to_cash" }, None),
             Target::Hold { asset, .. } => match primary {
                 None => ("enter", Some(asset.as_str())),
                 Some(p) if p == asset => ("hold", Some(asset.as_str())),
                 Some(_) => ("switch", Some(asset.as_str())),
             },
         };
-        let can_buy_more = match &target {
-            Target::Hold { asset, .. } => self.can_buy_more(asset, prices),
-            Target::Cash => false,
-        };
         let reason = if target != decision.target {
             format!("{}（対象外の銘柄のため JPY で待機）", decision.reason)
         } else {
             decision.reason.clone()
+        };
+        let target_name = match &target {
+            Target::Hold { asset, .. } => Some(asset.clone()),
+            Target::Cash => None,
+        };
+
+        // 目標以外の銘柄を利回りサービス中で保有していれば、先に解除の手続きをする（§9.3）。
+        let to_exit = self.lot_ids(|l| {
+            l.purpose == LotPurpose::Holding && Some(&l.asset) != target_name.as_ref()
+        });
+        if !to_exit.is_empty() {
+            let prefer_early = self
+                .cfg
+                .yield_cfg
+                .as_ref()
+                .is_some_and(|y| y.on_exit == OnExit::EarlyExit);
+            let mut exit_did = None;
+            for id in to_exit {
+                let Some(lot) = self.portfolio.lot(id).cloned() else {
+                    continue;
+                };
+                if lot.exit_requested() {
+                    continue;
+                }
+                // 手続きできるかを先に確かめ、できる場合だけ yield_exit の判断を記録する
+                let can = t >= lot.lock_until
+                    || (prefer_early && lot.program.early_exit != EarlyExit::None);
+                if !can {
+                    continue;
+                }
+                let did = match exit_did {
+                    Some(d) => d,
+                    None => {
+                        let d = self.decision(
+                            t,
+                            primary,
+                            &universe,
+                            &decision.scores,
+                            "yield_exit",
+                            target_asset,
+                            &format!("{reason}（利回りサービスの解除）"),
+                        )?;
+                        exit_did = Some(d);
+                        d
+                    }
+                };
+                self.exit_lot(t, Some(did), id, prefer_early)?;
+            }
+            let still: Vec<YieldLot> = self
+                .portfolio
+                .lots
+                .iter()
+                .filter(|l| {
+                    l.purpose == LotPurpose::Holding && Some(&l.asset) != target_name.as_ref()
+                })
+                .cloned()
+                .collect();
+            if let Some(until) = still.iter().map(|l| l.earliest_available(t)).max() {
+                let assets: BTreeSet<&str> = still.iter().map(|l| l.asset.as_str()).collect();
+                let waiting = still.iter().all(|l| l.exit_requested());
+                let why = if waiting {
+                    "解除待ち"
+                } else {
+                    "ロック期間中"
+                };
+                self.decision(
+                    t,
+                    primary,
+                    &universe,
+                    &decision.scores,
+                    "blocked",
+                    target_asset,
+                    &format!(
+                        "{reason}（{} が{why}のため売却できない。売却可能になる見込み: {}）",
+                        assets.into_iter().collect::<Vec<_>>().join(", "),
+                        until.to_jst_string()
+                    ),
+                )?;
+                return Ok(());
+            }
+        }
+        // 解除で売却可能に戻った分を含めて計画する
+        let sellable = self.portfolio.sellable(prices, |a| self.min_qty(a));
+        // 保有目的の口だけを保有済みとみなす（利確分の貸出は取引資金の保有ではない）
+        let target_locked = target_name.as_ref().is_some_and(|a| {
+            self.portfolio
+                .lots
+                .iter()
+                .any(|l| l.purpose == LotPurpose::Holding && l.asset == *a)
+        });
+        let can_buy_more = match &target {
+            Target::Hold { asset, .. } => self.can_buy_more(asset, prices),
+            Target::Cash => false,
         };
         let did = self.decision(
             t,
@@ -695,7 +1146,7 @@ impl<'a> Runner<'a> {
             target_asset,
             &reason,
         )?;
-        for step in plan(&target, sellable, can_buy_more) {
+        for step in plan(&target, &sellable, target_locked, can_buy_more) {
             match step {
                 PlanStep::SellAll(a) => {
                     let model = self.cfg.exec_model.for_pair(self.pair(&a)?);
@@ -717,6 +1168,14 @@ impl<'a> Runner<'a> {
                 }
             }
         }
+        // 目標銘柄を保有していれば、設定に従って利回りサービスに入れる
+        if let Target::Hold {
+            asset,
+            use_yield: true,
+        } = &target
+        {
+            self.start_holding_yield(t, asset)?;
+        }
         Ok(())
     }
 
@@ -737,29 +1196,70 @@ impl<'a> Runner<'a> {
     /// 移送数量と送金手数料の合計が超過分の BTC 換算を超えないようにする（元手を減らさない）。
     /// JPY 待機中に移送のための BTC を買う場合は、買う前に移送できる数量を見積もり、
     /// 最小移送数量に届かなければ買わない。
+    ///
+    /// 移し先が `lending` の場合は送金せず、BTC の貸出に回す（送金手数料なし）。貸し出した分は
+    /// 取引所内の評価額に含めるが、元手との比較からは外す（次の移送の判定で二重に数えない）。
+    /// その時点で使える BTC の貸出の条件がなければ見送る。
     fn sweep(&mut self, t: Timestamp) -> Result<()> {
         let Some(cfg) = self.cfg.sweep.clone() else {
             return Ok(());
         };
+        let lending = cfg.destination == "lending";
         let prices = self.prices(t);
         let Some(btc_price) = prices.get(BTC).copied().filter(|p| *p > Decimal::ZERO) else {
             return Ok(());
         };
-        let hot = self.portfolio.hot_value(&prices);
-        let excess = hot - cfg.base_capital_jpy;
+        let trading = |p: &Portfolio| p.hot_value(&prices) - p.sweep_lot_value(&prices);
+        let excess = trading(&self.portfolio) - cfg.base_capital_jpy;
         if excess < cfg.threshold_jpy || excess <= Decimal::ZERO {
             return Ok(());
         }
         let sellable = self.portfolio.sellable(&prices, |a| self.min_qty(a));
-        // BTC 以外を保有していれば、移送のためだけの売却はしない。
-        if sellable.iter().any(|a| a != BTC) {
+        // BTC 以外を保有していれば（利回りサービス中を含む）、移送のためだけの売却はしない。
+        if sellable.iter().any(|a| a != BTC)
+            || self
+                .portfolio
+                .lots
+                .iter()
+                .any(|l| l.purpose == LotPurpose::Holding && l.asset != BTC)
+        {
             return Ok(());
         }
-        let (fee_qty, fee_id) = self.catalog.withdrawal_fee_at(&self.cfg.exchange, BTC, t)?;
-        let floor8 =
-            |d: Decimal| d.round_dp_with_strategy(8, rust_decimal::RoundingStrategy::ToZero);
+        let (fee_qty, fee_id, program) = if lending {
+            let name = self
+                .cfg
+                .yield_cfg
+                .as_ref()
+                .and_then(|y| y.sweep_program.clone());
+            let Some(p) = self.catalog.yield_program_at(
+                &self.cfg.exchange,
+                BTC,
+                YieldKind::Lending,
+                name.as_deref(),
+                t,
+            )?
+            else {
+                return Ok(());
+            };
+            (Decimal::ZERO, None, Some(p.clone()))
+        } else {
+            let (q, id) = self.catalog.withdrawal_fee_at(&self.cfg.exchange, BTC, t)?;
+            (q, Some(id), None)
+        };
+        // 貸出の場合は、条件の最小数量（なければ最小注文数量）にも届く必要がある
+        let min_transfer = match &program {
+            Some(p) => cfg
+                .min_transfer_btc
+                .max(p.min_qty.or(self.min_qty(BTC)).unwrap_or_default()),
+            None => cfg.min_transfer_btc,
+        };
         // 超過分の上限（送金手数料込み）
         let cap_by_excess = excess / btc_price - fee_qty;
+        let (reason_buy, reason_hold) = if lending {
+            ("利確分を BTC にして貸出に回す", "利確分の BTC を貸出に回す")
+        } else {
+            ("利確分を BTC にして移送", "利確分の BTC を移送")
+        };
 
         let did = if sellable.is_empty() {
             // JPY 待機中: 超過分で BTC を買ってから移送する。買う前に移送できる数量を見積もる。
@@ -777,18 +1277,10 @@ impl<'a> Runner<'a> {
             }
             let est_bought = crate::domain::money::floor_to_step(budget / unit, ctx.qty_step);
             let est_transfer = floor8((est_bought - fee_qty).min(cap_by_excess));
-            if est_transfer < cfg.min_transfer_btc || est_transfer <= Decimal::ZERO {
+            if est_transfer < min_transfer || est_transfer <= Decimal::ZERO {
                 return Ok(());
             }
-            let did = self.decision(
-                t,
-                None,
-                &[],
-                &json!({}),
-                "sweep",
-                Some(BTC),
-                "利確分を BTC にして移送",
-            )?;
+            let did = self.decision(t, None, &[], &json!({}), "sweep", Some(BTC), reason_buy)?;
             if self
                 .execute(
                     t,
@@ -805,7 +1297,7 @@ impl<'a> Runner<'a> {
             did
         } else {
             let est = floor8(cap_by_excess.min(self.portfolio.qty(BTC) - fee_qty));
-            if est < cfg.min_transfer_btc || est <= Decimal::ZERO {
+            if est < min_transfer || est <= Decimal::ZERO {
                 return Ok(());
             }
             self.decision(
@@ -815,15 +1307,19 @@ impl<'a> Runner<'a> {
                 &json!({}),
                 "sweep",
                 Some(BTC),
-                "利確分の BTC を移送",
+                reason_hold,
             )?
         };
         // 移送用の買いのコスト（スプレッド・手数料）で評価額が下がるため、上限は買った後の評価額で計算し直す
-        let excess_now = self.portfolio.hot_value(&prices) - cfg.base_capital_jpy;
+        let excess_now = trading(&self.portfolio) - cfg.base_capital_jpy;
         let cap_now = (excess_now / btc_price - fee_qty).min(cap_by_excess);
         let free = self.portfolio.qty(BTC);
         let want = floor8(cap_now.min(free - fee_qty));
-        if want < cfg.min_transfer_btc || want <= Decimal::ZERO {
+        if want < min_transfer || want <= Decimal::ZERO {
+            return Ok(());
+        }
+        if let Some(program) = program {
+            self.start_lot(t, Some(did), &program, want, LotPurpose::Sweep)?;
             return Ok(());
         }
         let transfer_id = recorder::insert_transfer(
@@ -835,7 +1331,7 @@ impl<'a> Runner<'a> {
             BTC,
             want,
             fee_qty,
-            Some(fee_id),
+            fee_id,
             &cfg.destination_label,
         )?;
         let change = self.portfolio.apply_withdrawal(BTC, want, fee_qty)?;
@@ -845,8 +1341,10 @@ impl<'a> Runner<'a> {
             &self.cfg.exchange,
             t,
             &change,
-            None,
-            Some(transfer_id),
+            CostRefs {
+                transfer_id: Some(transfer_id),
+                ..Default::default()
+            },
         )
     }
 
@@ -1042,6 +1540,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
                 destination: "external_wallet".into(),
                 destination_label: "cold".into(),
             }),
+            yield_cfg: None,
             benchmarks: vec![],
             split_role: None,
             note: None,
@@ -1064,6 +1563,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
                 fee_override_json: None,
                 exec_model_json: "{}".into(),
                 sweep_json: None,
+                yield_json: None,
                 initial_jpy: dec("20000"),
                 code_version: None,
                 data_from: cfg.range.from,
@@ -1080,8 +1580,8 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
             BTC.to_string(),
             Position {
                 qty: dec("0.00005"),
-                cold_qty: dec("0"),
                 avg_cost: dec("10000000"),
+                ..Default::default()
             },
         );
         let t = t0.plus_ms(2 * Interval::Day1.duration_ms());

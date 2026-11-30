@@ -40,6 +40,9 @@ target/release/crypto-analyzer grid --config grid.local.toml --out grid.csv
 # 5. 結果を見る・CSV で出す
 target/release/crypto-analyzer report --run 1 --total-average
 target/release/crypto-analyzer export --run 1 --table equity_snapshots --out equity.csv
+
+# 6. 実行を並べて比較する（例: 利確分の移し先を外部ウォレットと貸出で変えた 2 回）
+target/release/crypto-analyzer compare --run 1 --run 2 --haircut 0 --unprotected-haircut 1
 ```
 
 データベースの既定の場所は `data/crypto-analyzer.db`（`--db` で変更可）。閲覧ツール（Datasette など）では読み取り専用で開くこと。
@@ -48,4 +51,5 @@ target/release/crypto-analyzer export --run 1 --table equity_snapshots --out equ
 
 - 実装済み（#3）: DB 初期化、条件ファイルの取り込みと時点ごとの参照、bitbank 公開 API からのローソク足取得、CSV 取り込み、バックテスト（未来データの遮断、手数料の履歴、廃止の扱い、移動平均法、利確分の BTC 移送、複数の比較基準）、要約・CSV 出力・総平均法の年別集計
 - 実装済み（#4）: モメンタム・ローテーション戦略、パラメータ総当たり（探索用・確認用の期間を分けて実行し、試した組み合わせの数を表示）、結果の一覧と CSV 出力
-- 予定: 利回りサービス（#5）、他取引所（#6）、板を使ったデモ執行
+- 実装済み（#5）: 利回りサービス（ステーキング・貸出）の条件の取り込み、ロック期間・解除待ち・途中解約、報酬・貸借料の付与と年別の所得、利確分の移し先としての貸出、取引所破綻時に保全されない評価額の記録、実行の比較（`compare`）
+- 予定: 他取引所（#6）、板を使ったデモ執行

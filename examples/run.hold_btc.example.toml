@@ -35,10 +35,17 @@ delist_slippage_rate = "0.02"
 # half_spread_rate = "0.001"
 # slippage_rate = "0.001"
 
-# 利確分の BTC 移送（外部ウォレット）。使わなければ節ごと削除する。
+# 利確分の BTC 移送。使わなければ節ごと削除する。
 # [sweep]
 # base_capital_jpy = "50000"
 # threshold_jpy = "10000"
 # min_transfer_btc = "0.001"
-# destination = "external_wallet"   # lending は #5 で実装予定
+# destination = "external_wallet"   # または "lending"（取引所の BTC 貸出に回す。条件は [yield] の sweep_program）
 # destination_label = "cold-wallet-1"  # アドレスは書かない
+
+# 利回りサービス（ステーキング・貸出）。使わなければ節ごと削除する。条件は catalog の [[yield_programs]] で登録する。
+# [yield]
+# holding_kind = "staking"          # 保有中の銘柄を入れる種類（staking / lending）。省略すると保有中は使わない
+# holding_program = "名前"          # 同じ銘柄・種類で条件が複数あるときに指定
+# on_exit = "request"               # ロック期間中に売却を判断したとき: request（解除申請を待つ）/ early_exit（途中解約）
+# sweep_program = "名前"            # [sweep] destination = "lending" のときに使う条件

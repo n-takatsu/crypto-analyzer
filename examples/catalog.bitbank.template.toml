@@ -49,6 +49,24 @@ effective_from = "要確認"
 fee_qty = "要確認"
 source_url = "要確認"
 
+# 利回りサービス（ステーキング・貸出）の条件。使う場合だけコメントを外して記入する。
+# サービスの有無・対象銘柄・期間・料率・途中解約・破綻時の保全の扱いは公式サイト・利用規約で確認すること。
+# [[yield_programs]]
+# exchange = "bitbank"
+# asset = "BTC"
+# kind = "lending"              # staking / lending
+# name = "要確認"               # サービス名・プラン名
+# effective_from = "要確認"
+# annual_rate = "要確認"        # 年率（取引所の手数料控除後の受取ベース）
+# lock_days = 0                 # 開始後に売れない期間（貸出期間）
+# unbonding_days = 0            # 解除申請から売れるまでの期間
+# early_exit = "none"           # none / allowed / with_fee
+# # early_exit_fee_rate = "要確認"
+# payout_interval_days = 1      # 付与間隔（満期一括なら lock_days と同じ）
+# # min_qty = "要確認"
+# protected_on_default = false  # 取引所破綻時に分別管理で保全されるか（不明なら false）
+# source_url = "要確認"
+
 # 検証対象の銘柄リスト。どの銘柄を入れるかは利用者が判断する（本ツールは推奨しない）。
 [[watchlists]]
 name = "main"

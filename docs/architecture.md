@@ -116,7 +116,7 @@ src/
 ├── portfolio/
 │   ├── mod.rs           Portfolio（JPY 残高・保有・利回りサービス中・移送済み BTC）
 │   ├── cost_basis.rs    移動平均法の取得単価・実現損益
-│   ├── yields.rs        利回りサービスの開始・解除・満期・報酬（後続 Issue）
+│   ├── yields.rs        利回りサービスの開始・解除・満期・報酬（#5。現状は portfolio/mod.rs と engine/mod.rs）
 │   └── sweep.rs         利確分の BTC 移送ポリシー
 ├── engine/
 │   ├── mod.rs           実行ループ（Runner）
@@ -183,7 +183,8 @@ pub trait Catalog {
     fn fee_at(&self, ex: &ExchangeId, inst: &Instrument, t: Timestamp) -> Result<FeeRate, CatalogError>;
     fn withdrawal_fee_at(&self, ex: &ExchangeId, asset: &Asset, t: Timestamp) -> Result<Decimal, CatalogError>;
     fn listing_at(&self, inst: &Instrument, t: Timestamp) -> ListingStatus;
-    fn yield_programs_at(&self, ex: &ExchangeId, asset: &Asset, t: Timestamp) -> Vec<YieldProgram>;
+    /// 種類・名前で絞り込み、該当が複数なら名前の指定を求めるエラーにする（#5）
+    fn yield_program_at(&self, ex: &ExchangeId, asset: &Asset, kind: YieldKind, name: Option<&str>, t: Timestamp) -> Result<Option<YieldProgram>, CatalogError>;
     fn watchlist_at(&self, watchlist: WatchlistId, t: Timestamp) -> Vec<Asset>;
     /// t 時点で日程が公表済み（known_at <= t）の予定イベントのうち、range と重なるもの
     fn scheduled_events_known_at(&self, t: Timestamp, range: TimeRange) -> Vec<MarketEvent>;
@@ -303,8 +304,9 @@ pub trait Executor {
 - 保有 A → 目標 B：① A の売却可能な全量を売り（成行、刻みに切り捨て） → ② 得た JPY で B を買う（成行）
 - 保有 A → 目標 Cash：A の売却可能な全量を売り
 - Cash → 目標 B：JPY で B を買う
-- 目標が `use_yield: true` で、実行の設定（`runs.yield_json`）が許す利回りサービスがあれば、買った後に開始する。
-- **売れない場合**: A が利回りサービスのロック期間・解除待ち中なら売らず、`decisions.action = 'blocked'` を記録する。途中解約できる条件なら、設定に従って解除申請または途中解約を行う。
+- 目標が `use_yield: true` で、実行の設定（`runs.yield_json`）が許す利回りサービスがあれば、買った後に開始する（§9.3）。
+- **売れない場合**: A が利回りサービスのロック期間・解除待ち中なら売らず、`decisions.action = 'blocked'` を記録する。途中解約できる条件なら、設定に従って解除申請または途中解約を行う（§9.3）。
+- 目標銘柄を利回りサービス中で保有していれば、売却可能でなくても保有済みとみなし、買い直さない。
 - **端数**: 最小注文数量に満たない保有（§9.1）は売却の計画に含めない。最小数量未満の売り注文を毎回出して拒否される状態にしないため。
 - **買えない場合**: B が取引停止・廃止発表済みなら買わない（`MarketView` の対象銘柄に入らないので通常は起きない）。
 - ② の金額は ① の約定結果が確定してから計算する（順次実行）。
@@ -499,7 +501,7 @@ pub struct Position {
 - 取得・処分の事象ごとに `cost_basis_events` へ記録する（`kind` で種類を区別）。
 - 総平均法は年単位の集計が必要なため、`report::tax` で暦年（JST）ごとに算出する。
 
-### 9.3 利回りサービス：ステーキング・貸出（後続 Issue で実装）
+### 9.3 利回りサービス：ステーキング・貸出（#5）
 
 ステーキングと貸出を「利回りサービス」として同じ枠組みで扱い、条件は `yield_programs` に種類（`kind`）つきで持つ。
 
@@ -510,14 +512,33 @@ pub struct Position {
 | 取引所破綻時 | サービスによる | 分別管理の対象外で保全されない恐れがある（`protected_on_default = 0`） |
 | 所得 | 報酬（`staking_reward`） | 貸借料（`lending_fee`） |
 
-- `runs.yield_json` で、利用する種類・銘柄・用途（乗り換え資金の保有中に使うか、利確分の移し先に使うか、§9.4）を指定する。指定がなければ使わない。
-- 開始時から `lock_days` の間は売れない。解除申請から `unbonding_days` 後に売却可能になる。この時刻は `yield_events.available_at` に記録する。
-- 途中解約ができる条件なら、手数料（`early_exit_fee_rate`）を数量で差し引いて売却可能に戻す（`yield_events.kind = 'early_exit'`）。
-- 報酬・貸借料は `payout_interval_days` ごとに、`annual_rate` から日割りで計算した数量を付与する（満期一括なら満期時）。受取時の時価で `income_events` と `cost_basis_events` に記録する。
-- 一般に、ステーキング報酬・貸借料は受取時の時価で所得になるとされる。この扱いは公式の資料で確認する（§15）。
-- 戦略が乗り換えを判断しても売れない期間は、`decisions.action = 'blocked'` として記録する。乗り換え戦略と利回りサービスの相性は、この記録から評価する。
-- 取引所破綻時に保全されない分の評価額は、毎 tick `equity_snapshots.unprotected_jpy` に記録する。
-- bitbank の貸出・ステーキングの有無と条件（対象銘柄、期間、料率、途中解約、保全の扱い）は、実装時に公式情報で確認する（§15）。
+**条件の取り込み**: `catalog import` の `[[yield_programs]]` で登録する。識別キーは（取引所, 銘柄, 種類, 名前, 適用開始）。
+破綻時に保全されるか（`protected_on_default`）は必須で、不明なら `false` として記入する。
+
+**利用設定**（実行設定の `[yield]`、`runs.yield_json`。節がなければ保有中は使わない）:
+
+| 項目 | 意味 |
+|---|---|
+| `holding_kind` | 戦略が保有している銘柄を入れる種類（`staking` / `lending`）。省略すると保有中は使わない |
+| `holding_program` | 使う条件の名前。同じ銘柄・種類で有効な条件が複数あると名前の指定を求めるエラーにする |
+| `on_exit` | ロック期間中に戦略が売却・乗り換えを判断したときの扱い。`request`（既定。ロック期間の終わりを待って解除申請）／ `early_exit`（途中解約できる条件なら手数料を払って途中解約） |
+| `sweep_program` | 利確分の移し先が `lending` のとき（§9.4）に使う条件の名前 |
+
+**動作**（tick の最初に報酬・満期・解除完了を処理し、その後で通常の判断を行う）:
+
+- 条件は開始時に有効だったものを、その口（`YieldLot`）の終わりまで固定で使う（利率の途中改定は反映しない）。
+- 開始: 目標銘柄を保有していて、その時点で使える条件があれば、売却可能な全量を入れる（`yield_events.kind = 'start'`、`decisions.action = 'yield_start'`）。条件の最小数量（なければ最小注文数量）に満たない端数は入れない。
+- 開始から `lock_days` の間はロック期間。満期のある貸出（`lock_days > 0` の貸出）は満期で自動的に返還する（`exit_complete`）。ステーキングと期間のない貸出は、解除を申請するまで続く。
+- 解除申請（`exit_request`）はロック期間の後にでき、`unbonding_days` 後に売却可能に戻る（この時刻を `yield_events.available_at` に記録する）。解除待ちが 0 日なら同じ tick で売却できる。
+- 途中解約（`early_exit`）はロック期間中に、条件が許し、`on_exit = "early_exit"` のときに行う。手数料（`early_exit_fee_rate`）は数量で差し引き、`cost_basis_events.kind = 'yield_exit_fee'`（数量の減少のみ、平均単価は変えない）として記録する。途中解約後も `unbonding_days` の解除待ちがある。
+- 報酬・貸借料: 開始から `payout_interval_days` ごとに、`数量 × annual_rate × 経過日数 ÷ 365` を 8 桁で切り捨てて付与する。満期のある貸出は満期で端数の期間も付与する。解除申請・途中解約の後は付与しない（申請時点までの端数の期間は付与しない）。
+  受け取った数量は売却可能な保有に加え、その tick の終値を時価として `income_events` と `cost_basis_events`（`staking_reward` / `lending_fee`）に記録し、平均単価を更新する（§9.2）。
+- 戦略が別の銘柄（または JPY）を目標にしたとき、保有中の口について解除申請または途中解約を試みる（手続きをしたら `decisions.action = 'yield_exit'`）。売却可能に戻っていない口が残る間は売買せず、`decisions.action = 'blocked'` と売却可能になる見込みの時刻を記録する。乗り換え戦略と利回りサービスの相性は、この記録から評価する。
+- 戦略には `HoldingView.asset` に、銘柄ごとに売却可能な保有と保有目的の口を合算した評価額が最大の銘柄を渡す（利確分の貸出は含めない）。`HoldingView.locked_until` には、いま解除を申請した場合に売却可能になる見込みの時刻（満期のある貸出で未申請なら満期）を渡す。`CostView.yields` には、対象銘柄ごとにその時点で使える条件を渡す。
+- 廃止発表（§7.2）: 利回りサービス中の口は、途中解約できれば途中解約し、できなければロック期間の後に解除申請する（`on_exit` の設定によらない）。売却可能に戻った時点で売却する。手続きも売却もできない間は `blocked` を記録する。廃止（強制換金）の時点で残っている口は、返還されたものとして換金する。
+- 取引所破綻時に保全されない分の評価額は、毎 tick `equity_snapshots.unprotected_jpy` に記録する。利回りサービス中の数量は `locked_json` に種類別に記録し、`hot_jpy` に含める。
+- 一般に、ステーキング報酬・貸借料は受取時の時価で所得になるとされる。この扱いは公式の資料で確認する（§15）。年別の所得は `report` に表示する（`report::tax::yearly_income`）。
+- bitbank の貸出・ステーキングの有無と条件（対象銘柄、期間、料率、途中解約、保全の扱い）は、公式情報で確認して記入する（§15）。
 
 ### 9.4 利確分の BTC 移送（`sweep`）
 
@@ -543,8 +564,14 @@ pub struct Position {
 送金手数料として支払った BTC の税務上の扱いは要確認（§15）。初版では数量の減少として記録し（`kind = 'transfer_fee'`）、平均単価は変えない。
 
 **移し先の比較**: `destination` を変えた実行を並べると、「外部ウォレットへ移す（利回りなし・取引所のリスクから切り離す）」と「貸出に回す（貸借料あり・取引所破綻時に保全されない恐れ）」を比較できる。
-`lending` の場合は送金せず、§9.3 の貸出として記録する（`cold_btc` には加えず、取引所内の `unprotected_jpy` に含める）。
-取引所内資産の毀損シナリオ（§9.6）と組み合わせ、貸借料が破綻リスクに見合うかを評価する。
+`lending` の場合は送金せず、§9.3 の貸出として記録する（`cold_btc` には加えず、条件が保全されないものなら取引所内の `unprotected_jpy` に含める）。
+送金手数料はかからない。その時点で使える BTC の貸出の条件がなければ見送る。最小移送数量は `min_transfer_btc` と条件の最小数量（なければ最小注文数量）の大きいほうとする。
+貸し出した分は取引所内の評価額に含めるが、次の移送の判定（取引所内の評価額 − 元手）からは外す（二重に数えない）。
+満期で返還されたら、返還された口と同じ名前・種類の条件で貸し直す（その時点で条件が一意に決まらない、または数量が条件の最小数量（なければ最小注文数量）に満たなければ、売却可能な BTC に戻る）。貸借料は売却可能な BTC に加わる。
+
+`compare --run <id> --run <id> [--haircut Y] [--unprotected-haircut Z]` で実行を並べると（実行の状態も表示する）、最終評価額・移送済み・保全されない分・報酬と貸借料に加え、
+最終時点の内訳に損失率を当てた「取引所破綻を仮定した評価額」（移送済み ＋ 保全される分 ×（1 − Y）＋ 保全されない分 ×（1 − Z））を比較できる。
+時系列で損失を発生させるシナリオ（§9.6）は後続で実装する。
 
 ### 9.5 比較基準（ベンチマーク）
 
@@ -689,6 +716,7 @@ source_url = "https://..."
 | `backtest --strategy --params --watchlist --exchange [--fee-exchange] [--scenario]` | 1 回のバックテスト | #3 / #4 |
 | `grid --config <file> [--out <csv>]` | パラメータ総当たり（`[grid]` の候補値の全組み合わせを、`[split]` の探索用・確認用の期間で実行。親の実行に紐づける） | #4 |
 | `report --run <id>` | 実行要約と比較基準との差、イベント期間の切り分けを表示。総当たりの親の実行なら組み合わせの一覧 | #3 / #4 |
+| `compare --run <id> --run <id> [--haircut] [--unprotected-haircut]` | 複数の実行を並べて比較（利確分の移し先の比較、取引所破綻を仮定した評価額） | #5 |
 | `export --run <id> --table <名前>` | CSV 出力 | #3 |
 | `paper` | デモ運用 | 後続 |
 
@@ -790,7 +818,7 @@ source_url = "https://..."
 | 1 | スキーマ v1 の適用、catalog の取り込み、bitbank のローソク足取得、バックテスト基盤、比較基準、要約・CSV 出力 | #3 |
 | 2 | モメンタム・ローテーション、パラメータ総当たり、探索用・確認用の分離 | #4 |
 | 3 | 板を使ったデモ執行 | 後続 |
-| 4 | 利回りサービス（ステーキング・貸出。条件の履歴、ロック期間・途中解約、報酬・貸借料と税務記録、利確分の移し先としての貸出） | 後続 |
+| 4 | 利回りサービス（ステーキング・貸出。条件の履歴、ロック期間・途中解約、報酬・貸借料と税務記録、利確分の移し先としての貸出） | #5 |
 | 5 | 他の取引所の `CandleSource` と手数料データ | 後続 |
 | 6 | 市場イベントの切り分け（A）、予定イベントのルール（B）、異常な値動きの検出（C） | 後続 |
 | 7 | ストレスシナリオの拡充、本番移行の検討 | 後続 |

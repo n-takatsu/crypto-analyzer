@@ -1,6 +1,6 @@
 //! 手入力の条件ファイル（TOML）の取り込み。
 //!
-//! 取引所・銘柄・手数料・送金手数料・上場状態の変化・銘柄リスト・市場イベントを登録する。
+//! 取引所・銘柄・手数料・送金手数料・上場状態の変化・利回りサービス・銘柄リスト・市場イベントを登録する。
 //! 値は公式情報で確認したものを記入すること（本ツールは既定値を持たない）。
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -24,6 +24,8 @@ pub struct CatalogFile {
     pub withdrawal_fees: Vec<WithdrawalFeeEntry>,
     #[serde(default)]
     pub instrument_events: Vec<InstrumentEventEntry>,
+    #[serde(default)]
+    pub yield_programs: Vec<YieldProgramEntry>,
     #[serde(default)]
     pub watchlists: Vec<WatchlistEntry>,
     #[serde(default)]
@@ -93,6 +95,36 @@ pub struct InstrumentEventEntry {
     pub kind: String,
     pub effective_at: Option<String>,
     pub price: Option<String>,
+    pub source_url: Option<String>,
+    pub note: Option<String>,
+}
+
+/// 利回りサービス（ステーキング・貸出）の条件（docs/architecture.md §9.3）。
+/// 識別キーは（取引所, 銘柄, 種類, 名前, 適用開始）。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct YieldProgramEntry {
+    pub exchange: String,
+    pub asset: String,
+    /// `staking` または `lending`
+    pub kind: String,
+    pub name: Option<String>,
+    pub effective_from: String,
+    pub effective_to: Option<String>,
+    /// 年率（取引所の手数料控除後の受取ベース）
+    pub annual_rate: String,
+    #[serde(default)]
+    pub lock_days: u32,
+    #[serde(default)]
+    pub unbonding_days: u32,
+    /// `none` / `allowed` / `with_fee`（省略時は `none`）
+    pub early_exit: Option<String>,
+    pub early_exit_fee_rate: Option<String>,
+    /// 報酬・貸借料の付与間隔（日）。省略時は 1
+    pub payout_interval_days: Option<u32>,
+    pub min_qty: Option<String>,
+    /// 取引所破綻時に分別管理で保全されるか（必須。不明なら false として扱うこと）
+    pub protected_on_default: bool,
     pub source_url: Option<String>,
     pub note: Option<String>,
 }
@@ -298,6 +330,96 @@ pub fn import(conn: &Connection, f: &CatalogFile) -> Result<ImportSummary> {
                     "INSERT INTO instrument_events (exchange, pair, ts, kind, effective_at, price, source_url, note)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![ev.exchange, ev.pair, t, ev.kind, eff, price, ev.source_url, ev.note],
+                )
+            },
+        )?;
+    }
+    for y in &f.yield_programs {
+        let asset = y.asset.to_uppercase();
+        let from = ts(&y.effective_from)?;
+        let to = opt_ts(&y.effective_to)?;
+        let label = || {
+            format!(
+                "{} {asset} {} {:?} {}",
+                y.exchange, y.kind, y.name, y.effective_from
+            )
+        };
+        if !matches!(y.kind.as_str(), "staking" | "lending") {
+            return Err(Error::Invalid(format!(
+                "yield_programs.kind は \"staking\" か \"lending\" です（{}）",
+                label()
+            )));
+        }
+        let rate = parse_dec(&y.annual_rate)?;
+        if rate < rust_decimal::Decimal::ZERO {
+            return Err(Error::Invalid(format!(
+                "yield_programs.annual_rate は 0 以上にしてください（{}）",
+                label()
+            )));
+        }
+        let early = y.early_exit.clone().unwrap_or_else(|| "none".into());
+        if !matches!(early.as_str(), "none" | "allowed" | "with_fee") {
+            return Err(Error::Invalid(format!(
+                "yield_programs.early_exit は none / allowed / with_fee のいずれかです（{}）",
+                label()
+            )));
+        }
+        let fee_rate = y
+            .early_exit_fee_rate
+            .as_deref()
+            .map(parse_dec)
+            .transpose()?;
+        match (early.as_str(), fee_rate) {
+            ("with_fee", None) => {
+                return Err(Error::Invalid(format!(
+                    "early_exit = \"with_fee\" には early_exit_fee_rate が必要です（{}）",
+                    label()
+                )));
+            }
+            (_, Some(r)) if r < rust_decimal::Decimal::ZERO || r > rust_decimal::Decimal::ONE => {
+                return Err(Error::Invalid(format!(
+                    "yield_programs.early_exit_fee_rate は 0 以上 1 以下にしてください（{}）",
+                    label()
+                )));
+            }
+            _ => {}
+        }
+        let payout = y.payout_interval_days.unwrap_or(1);
+        if payout == 0 {
+            return Err(Error::Invalid(format!(
+                "yield_programs.payout_interval_days は 1 以上にしてください（{}）",
+                label()
+            )));
+        }
+        let min_qty = opt_dec_text(&y.min_qty)?;
+        let (rate, fee_rate) = (fmt_dec(rate), fee_rate.map(fmt_dec));
+        let protected = i64::from(y.protected_on_default);
+        upsert(
+            &|| {
+                tx.execute(
+                    "UPDATE yield_programs SET effective_to = ?6, annual_rate = ?7, lock_days = ?8,
+                       unbonding_days = ?9, early_exit = ?10, early_exit_fee_rate = ?11,
+                       payout_interval_days = ?12, min_qty = ?13, protected_on_default = ?14,
+                       source_url = ?15, note = ?16
+                     WHERE exchange = ?1 AND asset = ?2 AND kind = ?3 AND name IS ?4 AND effective_from = ?5",
+                    params![
+                        y.exchange, asset, y.kind, y.name, from, to, rate, y.lock_days,
+                        y.unbonding_days, early, fee_rate, payout, min_qty, protected,
+                        y.source_url, y.note
+                    ],
+                )
+            },
+            &|| {
+                tx.execute(
+                    "INSERT INTO yield_programs (exchange, asset, kind, name, effective_from, effective_to,
+                       annual_rate, lock_days, unbonding_days, early_exit, early_exit_fee_rate,
+                       payout_interval_days, min_qty, protected_on_default, source_url, note)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    params![
+                        y.exchange, asset, y.kind, y.name, from, to, rate, y.lock_days,
+                        y.unbonding_days, early, fee_rate, payout, min_qty, protected,
+                        y.source_url, y.note
+                    ],
                 )
             },
         )?;

@@ -9,13 +9,14 @@ use clap::{Parser, Subcommand};
 
 use crypto_analyzer::catalog::{Catalog, import};
 use crypto_analyzer::config::RunFile;
-use crypto_analyzer::domain::{Interval, TimeRange, Timestamp};
+use crypto_analyzer::domain::{Interval, TimeRange, Timestamp, parse_dec};
 use crypto_analyzer::engine::grid::run_grid;
 use crypto_analyzer::engine::run_backtest;
 use crypto_analyzer::market_data::CandleSource;
 use crypto_analyzer::market_data::bitbank::BitbankPublic;
 use crypto_analyzer::report;
 use crypto_analyzer::storage::{Db, candles::upsert_candles};
+use rust_decimal::Decimal;
 
 #[derive(Parser)]
 #[command(
@@ -89,6 +90,18 @@ enum Command {
         /// 総平均法の年別損益も表示する
         #[arg(long)]
         total_average: bool,
+    },
+    /// 複数の実行を並べて比較する（利確分の移し先の比較など）
+    Compare {
+        /// 比較する実行（複数指定）
+        #[arg(long = "run", required = true, num_args = 1..)]
+        runs: Vec<i64>,
+        /// 取引所破綻を仮定した評価額も表示する: 保全される取引所内資産の損失率（例: 0.1）
+        #[arg(long)]
+        haircut: Option<String>,
+        /// 保全されない取引所内資産（貸出中など）の損失率（省略時は 1 = 全損）
+        #[arg(long)]
+        unprotected_haircut: Option<String>,
     },
     /// 実行結果を CSV で出力する
     Export {
@@ -237,6 +250,22 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             print!("{}", report::summary(db.conn(), run)?);
+            let income = report::tax::yearly_income(db.conn(), run)?;
+            if !income.is_empty() {
+                println!(
+                    "年別の所得（ステーキング報酬・貸借料、受取時の時価。税務上の扱いは要確認）:"
+                );
+                for y in income {
+                    println!(
+                        "  {} {} {}: 数量 {}  {} 円",
+                        y.year,
+                        y.asset,
+                        y.kind,
+                        y.qty.normalize(),
+                        y.jpy.round_dp(0)
+                    );
+                }
+            }
             if total_average {
                 println!("総平均法による年別の実現損益（参考）:");
                 for y in report::tax::total_average(db.conn(), run)? {
@@ -249,6 +278,28 @@ fn main() -> Result<()> {
                     );
                 }
             }
+        }
+        Command::Compare {
+            runs,
+            haircut,
+            unprotected_haircut,
+        } => {
+            let db = Db::open(&cli.db)?;
+            let rate = |s: &str| -> Result<Decimal> {
+                let v = parse_dec(s)?;
+                if v < Decimal::ZERO || v > Decimal::ONE {
+                    bail!("損失率は 0 以上 1 以下で指定してください: {s}");
+                }
+                Ok(v)
+            };
+            let h = match (haircut.as_deref(), unprotected_haircut.as_deref()) {
+                (None, None) => None,
+                (p, u) => Some(report::FailureHaircut {
+                    protected: rate(p.unwrap_or("0"))?,
+                    unprotected: rate(u.unwrap_or("1"))?,
+                }),
+            };
+            print!("{}", report::compare_table(db.conn(), &runs, h)?);
         }
         Command::Export { run, table, out } => {
             let db = Db::open(&cli.db)?;

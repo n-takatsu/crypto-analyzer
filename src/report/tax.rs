@@ -84,3 +84,49 @@ pub fn total_average(conn: &Connection, run_id: i64) -> Result<Vec<YearlyTotalAv
     }
     Ok(out)
 }
+
+/// 年別の所得（ステーキング報酬・貸借料。受取時の時価）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct YearlyIncome {
+    pub year: i32,
+    pub asset: String,
+    /// `staking_reward` または `lending_fee`
+    pub kind: String,
+    pub qty: Decimal,
+    pub jpy: Decimal,
+}
+
+/// 実行の報酬・貸借料を JST の暦年・銘柄・種類ごとに集計する。
+pub fn yearly_income(conn: &Connection, run_id: i64) -> Result<Vec<YearlyIncome>> {
+    let mut stmt = conn.prepare(
+        "SELECT ts, asset, kind, qty, jpy_value FROM income_events WHERE run_id = ?1 ORDER BY ts",
+    )?;
+    let rows = stmt.query_map([run_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut by: BTreeMap<(i32, String, String), (Decimal, Decimal)> = BTreeMap::new();
+    for row in rows {
+        let (ts, asset, kind, q, v) = row?;
+        let e = by
+            .entry((jst_year(Timestamp(ts)), asset, kind))
+            .or_default();
+        e.0 += parse_dec(&q)?;
+        e.1 += parse_dec(&v)?;
+    }
+    Ok(by
+        .into_iter()
+        .map(|((year, asset, kind), (qty, jpy))| YearlyIncome {
+            year,
+            asset,
+            kind,
+            qty,
+            jpy,
+        })
+        .collect())
+}
