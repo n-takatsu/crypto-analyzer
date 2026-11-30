@@ -12,8 +12,7 @@ use crypto_analyzer::config::RunFile;
 use crypto_analyzer::domain::{Interval, TimeRange, Timestamp, parse_dec};
 use crypto_analyzer::engine::grid::run_grid;
 use crypto_analyzer::engine::run_backtest;
-use crypto_analyzer::market_data::CandleSource;
-use crypto_analyzer::market_data::bitbank::BitbankPublic;
+use crypto_analyzer::market_data;
 use crypto_analyzer::report;
 use crypto_analyzer::storage::{Db, candles::upsert_candles};
 use rust_decimal::Decimal;
@@ -45,6 +44,7 @@ enum Command {
     },
     /// 公開 API からローソク足を取得して保存する（API キー不要）
     Fetch {
+        /// 取引所（bitbank / gmocoin）
         #[arg(long, default_value = "bitbank")]
         exchange: String,
         #[arg(long)]
@@ -91,11 +91,18 @@ enum Command {
         #[arg(long)]
         total_average: bool,
     },
-    /// 複数の実行を並べて比較する（利確分の移し先の比較など）
+    /// 複数の実行を並べて比較する（取引所の比較、利確分の移し先の比較など）
     Compare {
         /// 比較する実行（複数指定）
-        #[arg(long = "run", required = true, num_args = 1..)]
+        #[arg(long = "run", num_args = 1..)]
         runs: Vec<i64>,
+        /// この実行と同じ戦略・パラメータ・期間・元手・移送と利回りの設定で、
+        /// 取引所または手数料の当て方だけが異なる実行も並べる
+        #[arg(long)]
+        peers_of: Option<i64>,
+        /// 結果を CSV でも出力する
+        #[arg(long)]
+        out: Option<PathBuf>,
         /// 取引所破綻を仮定した評価額も表示する: 保全される取引所内資産の損失率（例: 0.1）
         #[arg(long)]
         haircut: Option<String>,
@@ -157,14 +164,11 @@ fn main() -> Result<()> {
             from,
             to,
         } => {
-            if exchange != "bitbank" {
-                bail!("未対応の取引所です: {exchange}（現在は bitbank のみ）");
-            }
+            let src = market_data::public_source(&exchange)?;
             let db = Db::open(&cli.db)?;
             let iv = Interval::parse(&interval)?;
             let range = TimeRange::new(Timestamp::parse(&from)?, Timestamp::parse(&to)?)?;
             ensure_instrument(&db, &exchange, &pair)?;
-            let src = BitbankPublic::new()?;
             let candles = src.fetch(&pair, iv, range)?;
             let now = Timestamp(chrono::Utc::now().timestamp_millis());
             let n = upsert_candles(
@@ -173,7 +177,7 @@ fn main() -> Result<()> {
                 &pair,
                 iv,
                 &candles,
-                "bitbank_public",
+                &format!("{exchange}_public"),
                 now,
             )?;
             println!("{exchange} {pair} {interval}: {n} 本を保存しました");
@@ -280,7 +284,9 @@ fn main() -> Result<()> {
             }
         }
         Command::Compare {
-            runs,
+            mut runs,
+            peers_of,
+            out,
             haircut,
             unprotected_haircut,
         } => {
@@ -299,7 +305,22 @@ fn main() -> Result<()> {
                     unprotected: rate(u.unwrap_or("1"))?,
                 }),
             };
+            if let Some(base) = peers_of {
+                runs.extend(report::exchange_peers(db.conn(), base)?);
+            }
+            // 指定順を保ったまま重複を除く
+            let mut seen = std::collections::HashSet::new();
+            runs.retain(|r| seen.insert(*r));
+            if runs.is_empty() {
+                bail!("--run か --peers-of で比較する実行を指定してください");
+            }
             print!("{}", report::compare_table(db.conn(), &runs, h)?);
+            if let Some(path) = out {
+                let f = File::create(&path)
+                    .with_context(|| format!("{} を作成できません", path.display()))?;
+                let n = report::compare_csv(db.conn(), &runs, h, f)?;
+                eprintln!("{n} 行を {} に出力しました", path.display());
+            }
         }
         Command::Export { run, table, out } => {
             let db = Db::open(&cli.db)?;
