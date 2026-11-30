@@ -31,12 +31,15 @@ use crate::execution::{ExecContext, Executor, PriceModel};
 use crate::market_data::CandleSource;
 use crate::market_data::book::BookSource;
 use crate::portfolio::{LotPurpose, Portfolio, YieldLot};
-use crate::recorder::{self, CostRefs, DecisionRecord, EquityRecord, RunRecord, YieldEventRecord};
+use crate::recorder::{
+    self, CostRefs, DecisionRecord, EquityRecord, PhaseEventRecord, RunRecord, YieldEventRecord,
+};
 use crate::storage::{
     Db,
     candles::{load_candles, load_candles_before, store_refreshed_candles},
 };
 use crate::strategy::accumulate::DepositPlan;
+use crate::strategy::phased::{DepositsAfter, PostponeMode, SwitchRule};
 use crate::strategy::{CostView, HoldingView, MarketView, Strategy, Target};
 use crate::{Error, Result};
 
@@ -49,6 +52,15 @@ pub use config::{
 const BTC: &str = "BTC";
 
 /// 暗号資産の数量を 8 桁で切り捨てる。
+/// 保有の含み損の比率（含み損 ÷ 取得価額）。含み益や保有なしなら 0（#23）。
+fn unrealized_loss_ratio(cost: Decimal, value: Decimal) -> Decimal {
+    if cost <= Decimal::ZERO || value >= cost {
+        Decimal::ZERO
+    } else {
+        (cost - value) / cost
+    }
+}
+
 fn floor8(d: Decimal) -> Decimal {
     d.round_dp_with_strategy(8, rust_decimal::RoundingStrategy::ToZero)
 }
@@ -445,6 +457,21 @@ struct Runner<'a> {
     /// 入金の起点を外から決める場合の時刻（複数候補のデモで全候補にそろえる）。`None` なら
     /// バックテストは実行の期間の開始時刻、デモはその実行の最初の判断時刻。
     deposit_origin: Option<Timestamp>,
+    /// 段階の切替（#23）の状態。
+    phase: PhaseState,
+}
+
+/// 段階の切替の進み具合（#23）。切り替えるたびに初めに戻す（`started` を除く）。
+#[derive(Debug, Default)]
+struct PhaseState {
+    /// 最初の段階の始まりを記録したか。
+    started: bool,
+    /// 延期中なら、次に条件を見る日時（日時指定の延期）。`None` なら予定日（無期限の延期は毎回見る）。
+    due: Option<Timestamp>,
+    /// 延期を始めた判断時刻。延期していなければ `None`。
+    postponed_since: Option<Timestamp>,
+    /// この切替の延期の回数。
+    postponed_count: u32,
 }
 
 impl<'a> Runner<'a> {
@@ -461,6 +488,13 @@ impl<'a> Runner<'a> {
 
         let deposit = strategy.deposit_plan();
         validate_with_deposits(cfg, deposit.as_ref())?;
+        if strategy.deposits_may_stop()
+            && let Some(b) = cfg.benchmarks.iter().find(|b| b.starts_with("lump:"))
+        {
+            return Err(Error::Invalid(format!(
+                "比較基準 {b} は、段階の切替で入金をやめる実行では使えません（一括購入は入金の予定の全額で始めるため。dca:first_day と比べてください）"
+            )));
+        }
         let mut benchmarks: Vec<String> = vec![format!("hold:{BTC}")];
         for b in &cfg.benchmarks {
             if !benchmarks.contains(b) {
@@ -639,6 +673,7 @@ impl<'a> Runner<'a> {
             pre_deposit_jpy: None,
             deposited_jpy: cfg.initial_jpy,
             deposit_origin: None,
+            phase: PhaseState::default(),
         })
     }
 
@@ -1256,6 +1291,8 @@ impl<'a> Runner<'a> {
     fn tick(&mut self, t: Timestamp) -> Result<()> {
         // 積立の入金（#22）。期間に入った最初の判断時刻に、その期間（と判断時刻がなかった期間）の分を入金する
         self.credit_deposits(t)?;
+        // 段階の切替（#23）。予定日の後の最初の判断時刻に、延期の条件を見てから切り替える（売買はしない）
+        self.update_phase(t)?;
         let prices = self.prices(t);
 
         // 0. 利回りサービス: 報酬・貸借料の付与、満期返還、解除完了。
@@ -1407,6 +1444,10 @@ impl<'a> Runner<'a> {
                 max_weight: self.portfolio.max_weight(&prices),
                 deposited_jpy: self.deposited_jpy,
                 pre_deposit_jpy: self.pre_deposit_jpy.take(),
+                unrealized_pnl_jpy: {
+                    let (cost, value) = self.portfolio.holdings_cost_value(&prices);
+                    value - cost
+                },
             },
         )?;
         for b in &self.benches {
@@ -1459,6 +1500,173 @@ impl<'a> Runner<'a> {
             b.deposit(amount);
         }
         Ok(())
+    }
+
+    /// 段階の切替（#23）。次の段階の予定日（延期中は延期先）を過ぎていれば、延期の条件を見て
+    /// 切り替えるか延期する。後の段階の予定日も過ぎていれば、続けて同じように判断する。
+    fn update_phase(&mut self, t: Timestamp) -> Result<()> {
+        let Some((cur, name)) = self.strategy.current_phase() else {
+            return Ok(());
+        };
+        let prices = self.prices(t);
+        let (cost, value) = self.portfolio.holdings_cost_value(&prices);
+        if !self.phase.started {
+            self.phase.started = true;
+            recorder::insert_phase_event(
+                self.conn,
+                self.run_id,
+                &PhaseEventRecord {
+                    ts: t,
+                    kind: "start",
+                    phase_index: cur,
+                    strategy: &name,
+                    scheduled_at: None,
+                    holdings_cost_jpy: cost,
+                    holdings_value_jpy: value,
+                    postponed_until: None,
+                    reason: "最初の段階で開始",
+                },
+            )?;
+        }
+        while let Some(rule) = self.strategy.next_switch() {
+            let due = self.phase.due.unwrap_or(rule.from);
+            if t < due {
+                break;
+            }
+            let ratio = unrealized_loss_ratio(cost, value);
+            if let Some(next) = self.postpone_until(&rule, t, ratio) {
+                self.record_postpone(t, &rule, cost, value, ratio, next)?;
+                break;
+            }
+            self.strategy.switch_phase();
+            let (to, to_name) = self
+                .strategy
+                .current_phase()
+                .ok_or_else(|| Error::Invalid("段階を切り替えられません".into()))?;
+            let reason = match self.phase.postponed_since {
+                None => format!(
+                    "予定日 {} の後の判断時刻で切替（含み損の比率 {}）",
+                    rule.from.to_jst_string(),
+                    fmt_dec(ratio.round_dp(4))
+                ),
+                Some(since) => format!(
+                    "延期の後に切替（予定日 {}、延期 {} 回、{} から延期、含み損の比率 {}）",
+                    rule.from.to_jst_string(),
+                    self.phase.postponed_count,
+                    since.to_jst_string(),
+                    fmt_dec(ratio.round_dp(4))
+                ),
+            };
+            recorder::insert_phase_event(
+                self.conn,
+                self.run_id,
+                &PhaseEventRecord {
+                    ts: t,
+                    kind: "switch",
+                    phase_index: to,
+                    strategy: &to_name,
+                    scheduled_at: Some(rule.from),
+                    holdings_cost_jpy: cost,
+                    holdings_value_jpy: value,
+                    postponed_until: None,
+                    reason: &reason,
+                },
+            )?;
+            if rule.deposits == DepositsAfter::Stop {
+                // 入金をやめる（入金の累計と記録は残す）
+                self.deposit = None;
+            }
+            let started = self.phase.started;
+            self.phase = PhaseState {
+                started,
+                ..PhaseState::default()
+            };
+        }
+        Ok(())
+    }
+
+    /// 延期するなら、次に条件を見る日時（無期限の延期は `t` のまま）を返す。延期しないなら `None`。
+    fn postpone_until(&self, rule: &SwitchRule, t: Timestamp, ratio: Decimal) -> Option<Timestamp> {
+        let p = rule.postpone?;
+        if ratio < p.max_unrealized_loss {
+            return None;
+        }
+        match p.mode {
+            PostponeMode::Indefinite => Some(t),
+            PostponeMode::Until { until, recheck } => {
+                if self.phase.postponed_since.is_none() {
+                    return Some(until);
+                }
+                if !recheck {
+                    // 延期先で条件を見直さない設定では、延期先で切り替える
+                    return None;
+                }
+                // 同じ長さだけ延期を重ねる（判断時刻がなく延期先を過ぎていれば、t の後になるまで重ねる）
+                let len = until.ms() - rule.from.ms();
+                let mut next = self.phase.due.unwrap_or(until);
+                while next <= t {
+                    next = next.plus_ms(len);
+                }
+                Some(next)
+            }
+        }
+    }
+
+    fn record_postpone(
+        &mut self,
+        t: Timestamp,
+        rule: &SwitchRule,
+        cost: Decimal,
+        value: Decimal,
+        ratio: Decimal,
+        next: Timestamp,
+    ) -> Result<()> {
+        let Some(p) = rule.postpone else {
+            return Ok(());
+        };
+        let indefinite = p.mode == PostponeMode::Indefinite;
+        // 無期限の延期は、延期を始めたときだけ記録する（条件に当たっている間の判断時刻ごとには記録しない。
+        // 含み損の推移は equity_snapshots.unrealized_pnl_jpy に残る）
+        if indefinite && self.phase.postponed_since.is_some() {
+            return Ok(());
+        }
+        self.phase.postponed_since.get_or_insert(t);
+        self.phase.postponed_count += 1;
+        self.phase.due = (!indefinite).then_some(next);
+        let name = self.phase_name(rule.to_index);
+        let reason = format!(
+            "含み損の比率 {} が延期の条件 {} 以上のため延期（{}）",
+            fmt_dec(ratio.round_dp(4)),
+            fmt_dec(p.max_unrealized_loss),
+            if indefinite {
+                "無期限。条件から外れた最初の判断時刻で切り替える".to_string()
+            } else {
+                format!("{} まで", next.to_jst_string())
+            }
+        );
+        recorder::insert_phase_event(
+            self.conn,
+            self.run_id,
+            &PhaseEventRecord {
+                ts: t,
+                kind: "postpone",
+                phase_index: rule.to_index,
+                strategy: &name,
+                scheduled_at: Some(rule.from),
+                holdings_cost_jpy: cost,
+                holdings_value_jpy: value,
+                postponed_until: (!indefinite).then_some(next),
+                reason: &reason,
+            },
+        )
+    }
+
+    /// 段階の戦略の名前（params の phases から引く）。
+    fn phase_name(&self, index: usize) -> String {
+        self.strategy.params()["phases"][index]["strategy"]
+            .as_str()
+            .unwrap_or("?")
+            .to_string()
     }
 
     /// 入金の起点を決める（最初の判断時刻で 1 回だけ）。バックテストは実行の期間の開始時刻、

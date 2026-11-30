@@ -2,6 +2,7 @@
 
 pub mod book;
 pub mod events;
+pub mod phases;
 pub mod risk;
 pub mod tax;
 
@@ -800,6 +801,16 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
         pct(m.max_drawdown),
         m.avg_max_weight.map(pct).unwrap_or_else(|| "-".into())
     ));
+    // 含み損で保有していた期間（#23。戦略によらず示す）
+    let (loss_days, days) = phases::loss_days(conn, run_id, None)?;
+    if days > 0 {
+        s.push_str(&format!(
+            "含み損で保有していた日 {loss_days} 日／記録のある日 {days} 日（JST の日ごとの最後の記録で、保有の評価額が取得価額を下回った日）\n"
+        ));
+    }
+    if let Some(r) = phases::phase_report(conn, run_id, None)? {
+        s.push_str(&phases::summary_lines(&r));
+    }
     s.push_str(&format!(
         "約定 {} 件  手数料 {}  滑り {}\n",
         m.fills,
@@ -852,6 +863,19 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
             yen(t.holdings_value_jpy),
             yen(t.holdings_cost_jpy)
         ));
+        // 税率の期間（#23）があれば、期間ごとの実現損益と税率を示す
+        if t.realized_by_rate.iter().any(|(from, _, _)| from.is_some()) {
+            for (from, rate, pnl) in &t.realized_by_rate {
+                s.push_str(&format!(
+                    "  {}: 税率 {}、実現損益 {}\n",
+                    from.map(|f| format!("{} から", f.to_jst_string()))
+                        .unwrap_or_else(|| "最初の税率の期間".into()),
+                    pct(*rate),
+                    signed_yen(*pnl)
+                ));
+            }
+            s.push_str("  ※ 税率の期間があるため、実現損益は売却の時点の税率、含み益は最終時点の税率（上の「設定の税率」）で見込みます（税率の期間をまたぐ損益の通算はしません）。\n");
+        }
         s.push_str(&format!(
             "  実現損益にかかる税額の見込み {}、いま全部売った場合に含み益にかかる税額の見込み {}\n",
             yen(t.tax_on_realized_jpy()),

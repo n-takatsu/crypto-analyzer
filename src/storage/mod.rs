@@ -26,6 +26,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "market_events",
     "run_market_events",
     "deposits",
+    "phase_events",
     "watchlists",
     "watchlist_members",
     "candles",
@@ -164,12 +165,13 @@ fn verify_tables(conn: &Connection) -> Result<()> {
         )));
     }
     // v1 に後から加えた列（#14 で runs.interval・market_events_digest、#22 で runs.tax_json・
-    // equity_snapshots.deposited_jpy・pre_deposit_jpy を追加。移行は用意しない、§10.1）
+    // equity_snapshots.deposited_jpy・pre_deposit_jpy、#23 で equity_snapshots.unrealized_pnl_jpy を追加。
+    // 移行は用意しない、§10.1）
     let added: i64 = conn.query_row(
         "SELECT (SELECT COUNT(*) FROM pragma_table_info('runs')
                   WHERE name IN ('interval', 'market_events_digest', 'tax_json'))
               + (SELECT COUNT(*) FROM pragma_table_info('equity_snapshots')
-                  WHERE name IN ('deposited_jpy', 'pre_deposit_jpy'))",
+                  WHERE name IN ('deposited_jpy', 'pre_deposit_jpy', 'unrealized_pnl_jpy'))",
         [],
         |r| r.get(0),
     )?;
@@ -179,7 +181,7 @@ fn verify_tables(conn: &Connection) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    if added == 5 && decisions_sql.contains("'accumulate'") {
+    if added == 6 && decisions_sql.contains("'accumulate'") {
         Ok(())
     } else {
         Err(Error::Invalid(

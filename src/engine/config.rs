@@ -6,7 +6,7 @@ use rust_decimal::Decimal;
 use serde_json::json;
 
 use crate::catalog::YieldKind;
-use crate::domain::{Interval, TimeRange, fmt_dec};
+use crate::domain::{Interval, TimeRange, Timestamp, fmt_dec};
 use crate::execution::PriceModel;
 
 /// 手数料の当て方（docs/architecture.md §4.2）。
@@ -236,24 +236,87 @@ impl AnomalyRule {
 }
 
 /// 税額の見込みに使う税率（#22）。税率は利用者が決め、コードに決め打ちで書かない。
+/// 税率の変更を見込む場合は `periods` に期間ごとの税率を並べる（#23）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaxConfig {
-    /// 売却益にかかる税率（比率。例: 0.2）。
+    /// 売却益にかかる税率（比率。例: 0.2）。`periods` があれば、最初の期間より前に使う税率。
     pub rate: Decimal,
+    /// 税率の変更（開始時刻の古い順）。開始時刻から後の売却・評価にその税率を使う。
+    pub periods: Vec<(Timestamp, Decimal)>,
 }
 
 impl TaxConfig {
+    /// 税率が 1 つだけの設定。
+    pub fn flat(rate: Decimal) -> Self {
+        TaxConfig {
+            rate,
+            periods: Vec::new(),
+        }
+    }
+
     pub fn validate(&self) -> crate::Result<()> {
-        if self.rate < Decimal::ZERO || self.rate >= Decimal::ONE {
+        let bad = |r: Decimal| r < Decimal::ZERO || r >= Decimal::ONE;
+        if bad(self.rate) || self.periods.iter().any(|(_, r)| bad(*r)) {
             return Err(crate::Error::Invalid(
-                "tax.rate は 0 以上 1 未満の比率で指定してください".into(),
+                "tax.rate・tax.periods の rate は 0 以上 1 未満の比率で指定してください".into(),
+            ));
+        }
+        if self.periods.windows(2).any(|w| w[1].0 <= w[0].0) {
+            return Err(crate::Error::Invalid(
+                "tax.periods は from の古い順に、重ならないように並べてください".into(),
             ));
         }
         Ok(())
     }
 
+    /// 時刻 `t` に有効な税率。
+    pub fn rate_at(&self, t: Timestamp) -> Decimal {
+        self.periods
+            .iter()
+            .rev()
+            .find(|(from, _)| *from <= t)
+            .map(|(_, r)| *r)
+            .unwrap_or(self.rate)
+    }
+
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "rate": crate::domain::fmt_dec(self.rate) })
+        let mut v = serde_json::json!({ "rate": crate::domain::fmt_dec(self.rate) });
+        if !self.periods.is_empty() {
+            v["periods"] = self
+                .periods
+                .iter()
+                .map(|(from, r)| {
+                    serde_json::json!({
+                        "from": from.to_jst_string(),
+                        "from_ms": from.ms(),
+                        "rate": crate::domain::fmt_dec(*r),
+                    })
+                })
+                .collect();
+        }
+        v
+    }
+
+    /// `runs.tax_json` から読み戻す。
+    pub fn from_json(v: &serde_json::Value) -> crate::Result<Self> {
+        let dec = |x: &serde_json::Value, what: &str| {
+            crate::domain::parse_dec(x.as_str().ok_or_else(|| {
+                crate::Error::Invalid(format!("runs.tax_json に {what} がありません"))
+            })?)
+        };
+        let mut periods = Vec::new();
+        if let Some(ps) = v.get("periods").and_then(|p| p.as_array()) {
+            for p in ps {
+                let from = p["from_ms"].as_i64().ok_or_else(|| {
+                    crate::Error::Invalid("runs.tax_json の periods に from_ms がありません".into())
+                })?;
+                periods.push((Timestamp(from), dec(&p["rate"], "periods.rate")?));
+            }
+        }
+        Ok(TaxConfig {
+            rate: dec(&v["rate"], "rate")?,
+            periods,
+        })
     }
 }
 

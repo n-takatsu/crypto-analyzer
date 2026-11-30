@@ -21,6 +21,7 @@ use crate::strategy::accumulate::{Accumulate, AccumulateParams, Period};
 use crate::strategy::hold::HoldStrategy;
 use crate::strategy::mean_reversion::{MeanReversion, MeanReversionParams};
 use crate::strategy::momentum::{MomentumParams, MomentumRotation};
+use crate::strategy::phased::{DepositsAfter, Phase, Phased, Postpone, PostponeMode};
 use crate::{Error, Result};
 
 #[derive(Debug, Deserialize)]
@@ -40,8 +41,11 @@ pub struct RunFile {
     pub event_rule: Option<EventRuleSection>,
     /// 異常な値動きの検出（docs/architecture.md §13.3）
     pub anomaly_rule: Option<AnomalyRuleSection>,
-    /// 税額の見込みに使う税率（#22）
+    /// 税額の見込みに使う税率（#22。期間ごとの税率は #23）
     pub tax: Option<TaxSection>,
+    /// 段階の切替（#23）。`[strategy]` が最初の段階で、ここに開始日の順に次の段階を並べる
+    #[serde(default)]
+    pub phases: Vec<PhaseSection>,
     /// 以下は未実装。指定するとエラーになる。
     pub scenario: Option<toml::Value>,
 }
@@ -50,8 +54,43 @@ pub struct RunFile {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaxSection {
-    /// 売却益にかかる税率（比率。10 進文字列。例: "0.2"）
+    /// 売却益にかかる税率（比率。10 進文字列）。`periods` を使うときは、最初の期間より前に使う税率
     pub rate: String,
+    /// 税率の変更（#23）。`from`（JST の日付か RFC 3339）から後の売却・評価にその税率を使う
+    #[serde(default)]
+    pub periods: Vec<TaxPeriodSection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaxPeriodSection {
+    pub from: String,
+    pub rate: String,
+}
+
+/// 段階（#23）。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhaseSection {
+    /// 開始日（JST の日付か RFC 3339）。この時刻以降の最初の判断時刻で切り替える
+    pub from: String,
+    /// 切替の後の入金: `stop`（既定）または `continue`
+    pub deposits: Option<String>,
+    pub strategy: StrategySection,
+    pub postpone: Option<PostponeSection>,
+}
+
+/// 切替の延期の条件（#23）。延期の仕方（`mode`）は省略できない（無期限の延期を既定にしない）。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostponeSection {
+    /// 予定日の時点の含み損の比率（含み損 ÷ 取得価額）がこの値以上なら延期する（10 進文字列）
+    pub max_unrealized_loss: String,
+    /// `until`（日時指定）または `indefinite`（無期限）
+    pub mode: String,
+    pub until: Option<String>,
+    /// `until` で、延期先でも条件に当たれば同じ長さだけ延期を重ねるか（既定 false）
+    pub recheck: Option<bool>,
 }
 
 /// 積立で買う銘柄と配分比率。
@@ -203,6 +242,153 @@ pub struct YieldSection {
     pub sweep_program: Option<String>,
 }
 
+impl StrategySection {
+    /// 戦略を組み立てる。`interval` と `from` は積立の期間の起点に使う（実行の設定の値）。
+    pub fn build(&self, interval: Interval, from: Timestamp) -> Result<Box<dyn Strategy>> {
+        match self.name.as_str() {
+            "hold" => {
+                let asset = self.asset.as_deref().ok_or_else(|| {
+                    Error::Invalid("strategy.name = \"hold\" には asset が必要です".into())
+                })?;
+                Ok(Box::new(HoldStrategy::new(asset)))
+            }
+            "momentum_rotation" => Ok(Box::new(MomentumRotation::new(self.momentum_params()?)?)),
+            "mean_reversion" => Ok(Box::new(MeanReversion::new(self.mean_reversion_params()?)?)),
+            "accumulate" => Ok(Box::new(Accumulate::new(
+                self.accumulate_params()?,
+                interval,
+                from,
+            )?)),
+            other => Err(Error::Unsupported(format!("戦略 {other}"))),
+        }
+    }
+
+    /// `[strategy]` のモメンタム・ローテーションのパラメータ（省略時の既定: min_return = 0、cost_aware = true）。
+    pub fn momentum_params(&self) -> Result<MomentumParams> {
+        let s = self;
+        let p = MomentumParams {
+            lookback: s.lookback.ok_or_else(|| {
+                Error::Invalid(
+                    "strategy.name = \"momentum_rotation\" には lookback が必要です".into(),
+                )
+            })?,
+            switch_threshold: parse_dec(s.switch_threshold.as_deref().ok_or_else(|| {
+                Error::Invalid(
+                    "strategy.name = \"momentum_rotation\" には switch_threshold が必要です".into(),
+                )
+            })?)?,
+            min_return: parse_dec(s.min_return.as_deref().unwrap_or("0"))?,
+            cost_aware: s.cost_aware.unwrap_or(true),
+        };
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// `[strategy]` の積立のパラメータ（#22）。N 日ごとの期間の起点は、実行の期間の開始日にする。
+    pub fn accumulate_params(&self) -> Result<AccumulateParams> {
+        let s = self;
+        let need = |what: &str| {
+            Error::Invalid(format!(
+                "strategy.name = \"accumulate\" には {what} が必要です"
+            ))
+        };
+        let period = match s.period.as_deref().ok_or_else(|| need("period"))? {
+            "weekly" => {
+                if s.period_days.is_some() {
+                    return Err(Error::Invalid(
+                        "period = \"weekly\" では period_days は使えません".into(),
+                    ));
+                }
+                Period::Weekly
+            }
+            "days" => Period::Days {
+                days: s
+                    .period_days
+                    .ok_or_else(|| need("period_days（period = \"days\" のとき）"))?,
+                anchor_day: 0, // Accumulate::new で実行の期間の開始日にする
+            },
+            other => {
+                return Err(Error::Invalid(format!(
+                    "strategy.period は weekly か days です: {other}"
+                )));
+            }
+        };
+        let targets = match (&s.asset, s.targets.is_empty()) {
+            (Some(a), true) => vec![(a.to_uppercase(), Decimal::ONE)],
+            (None, false) => s
+                .targets
+                .iter()
+                .map(|t| Ok((t.asset.to_uppercase(), parse_dec(&t.weight)?)))
+                .collect::<Result<Vec<_>>>()?,
+            (Some(_), false) => {
+                return Err(Error::Invalid(
+                    "積立の銘柄は asset か targets のどちらか一方で指定してください".into(),
+                ));
+            }
+            (None, true) => return Err(need("asset または targets")),
+        };
+        let p = AccumulateParams {
+            period,
+            budget_jpy: parse_dec(s.budget_jpy.as_deref().ok_or_else(|| need("budget_jpy"))?)?,
+            targets,
+            lookback: s.lookback.ok_or_else(|| need("lookback"))?,
+            delay_rise: s.delay_rise.as_deref().map(parse_dec).transpose()?,
+            buy_below_mean: s.buy_below_mean.unwrap_or(false),
+        };
+        p.validate()?;
+        Ok(p)
+    }
+
+    pub fn mean_reversion_params(&self) -> Result<MeanReversionParams> {
+        let s = self;
+        let p = MeanReversionParams {
+            lookback: s.lookback.ok_or_else(|| {
+                Error::Invalid("strategy.name = \"mean_reversion\" には lookback が必要です".into())
+            })?,
+            entry_drop: parse_dec(s.entry_drop.as_deref().ok_or_else(|| {
+                Error::Invalid(
+                    "strategy.name = \"mean_reversion\" には entry_drop が必要です".into(),
+                )
+            })?)?,
+            max_hold_bars: s.max_hold_bars.unwrap_or(0),
+        };
+        p.validate()?;
+        Ok(p)
+    }
+}
+
+impl PostponeSection {
+    fn to_postpone(&self, what: &str) -> Result<Postpone> {
+        let mode = match self.mode.as_str() {
+            "until" => PostponeMode::Until {
+                until: Timestamp::parse(self.until.as_deref().ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "{what}.postpone の mode = \"until\" には until が必要です"
+                    ))
+                })?)?,
+                recheck: self.recheck.unwrap_or(false),
+            },
+            "indefinite" => {
+                if self.until.is_some() || self.recheck.is_some() {
+                    return Err(Error::Invalid(format!(
+                        "{what}.postpone の mode = \"indefinite\" では until・recheck は使えません"
+                    )));
+                }
+                PostponeMode::Indefinite
+            }
+            other => {
+                return Err(Error::Invalid(format!(
+                    "{what}.postpone.mode は until か indefinite です: {other}"
+                )));
+            }
+        };
+        Ok(Postpone {
+            max_unrealized_loss: parse_dec(&self.max_unrealized_loss)?,
+            mode,
+        })
+    }
+}
+
 impl RunFile {
     pub fn parse(text: &str) -> Result<Self> {
         Ok(toml::from_str(text)?)
@@ -344,6 +530,11 @@ impl RunFile {
                 .map(|t| -> Result<TaxConfig> {
                     let c = TaxConfig {
                         rate: parse_dec(&t.rate)?,
+                        periods: t
+                            .periods
+                            .iter()
+                            .map(|p| Ok((Timestamp::parse(&p.from)?, parse_dec(&p.rate)?)))
+                            .collect::<Result<_>>()?,
                     };
                     c.validate()?;
                     Ok(c)
@@ -353,119 +544,61 @@ impl RunFile {
     }
 
     pub fn build_strategy(&self) -> Result<Box<dyn Strategy>> {
-        match self.strategy.name.as_str() {
-            "hold" => {
-                let asset = self.strategy.asset.as_deref().ok_or_else(|| {
-                    Error::Invalid("strategy.name = \"hold\" には asset が必要です".into())
-                })?;
-                Ok(Box::new(HoldStrategy::new(asset)))
-            }
-            "momentum_rotation" => Ok(Box::new(MomentumRotation::new(self.momentum_params()?)?)),
-            "mean_reversion" => Ok(Box::new(MeanReversion::new(self.mean_reversion_params()?)?)),
-            "accumulate" => Ok(Box::new(Accumulate::new(
-                self.accumulate_params()?,
-                Interval::parse(&self.run.interval)?,
-                Timestamp::parse(&self.run.from)?,
-            )?)),
-            other => Err(Error::Unsupported(format!("戦略 {other}"))),
+        let interval = Interval::parse(&self.run.interval)?;
+        let from = Timestamp::parse(&self.run.from)?;
+        let first = self.strategy.build(interval, from)?;
+        if self.phases.is_empty() {
+            return Ok(first);
         }
+        let mut phases = vec![Phase {
+            from: None,
+            strategy: first,
+            postpone: None,
+            deposits: DepositsAfter::Stop,
+        }];
+        for (i, p) in self.phases.iter().enumerate() {
+            let what = format!("phases[{i}]");
+            phases.push(Phase {
+                from: Some(Timestamp::parse(&p.from)?),
+                strategy: p.strategy.build(interval, from)?,
+                postpone: p
+                    .postpone
+                    .as_ref()
+                    .map(|pp| pp.to_postpone(&what))
+                    .transpose()?,
+                deposits: match p.deposits.as_deref().unwrap_or("stop") {
+                    "stop" => DepositsAfter::Stop,
+                    "continue" => DepositsAfter::Continue,
+                    other => {
+                        return Err(Error::Invalid(format!(
+                            "{what}.deposits は stop か continue です: {other}"
+                        )));
+                    }
+                },
+            });
+        }
+        Ok(Box::new(Phased::new(phases)?))
     }
 
-    /// `[strategy]` のモメンタム・ローテーションのパラメータ（省略時の既定: min_return = 0、cost_aware = true）。
     pub fn momentum_params(&self) -> Result<MomentumParams> {
-        let s = &self.strategy;
-        let p = MomentumParams {
-            lookback: s.lookback.ok_or_else(|| {
-                Error::Invalid(
-                    "strategy.name = \"momentum_rotation\" には lookback が必要です".into(),
-                )
-            })?,
-            switch_threshold: parse_dec(s.switch_threshold.as_deref().ok_or_else(|| {
-                Error::Invalid(
-                    "strategy.name = \"momentum_rotation\" には switch_threshold が必要です".into(),
-                )
-            })?)?,
-            min_return: parse_dec(s.min_return.as_deref().unwrap_or("0"))?,
-            cost_aware: s.cost_aware.unwrap_or(true),
-        };
-        p.validate()?;
-        Ok(p)
+        self.strategy.momentum_params()
     }
 
-    /// `[strategy]` の積立のパラメータ（#22）。N 日ごとの期間の起点は、実行の期間の開始日にする。
     pub fn accumulate_params(&self) -> Result<AccumulateParams> {
-        let s = &self.strategy;
-        let need = |what: &str| {
-            Error::Invalid(format!(
-                "strategy.name = \"accumulate\" には {what} が必要です"
-            ))
-        };
-        let period = match s.period.as_deref().ok_or_else(|| need("period"))? {
-            "weekly" => {
-                if s.period_days.is_some() {
-                    return Err(Error::Invalid(
-                        "period = \"weekly\" では period_days は使えません".into(),
-                    ));
-                }
-                Period::Weekly
-            }
-            "days" => Period::Days {
-                days: s
-                    .period_days
-                    .ok_or_else(|| need("period_days（period = \"days\" のとき）"))?,
-                anchor_day: 0, // Accumulate::new で実行の期間の開始日にする
-            },
-            other => {
-                return Err(Error::Invalid(format!(
-                    "strategy.period は weekly か days です: {other}"
-                )));
-            }
-        };
-        let targets = match (&s.asset, s.targets.is_empty()) {
-            (Some(a), true) => vec![(a.to_uppercase(), Decimal::ONE)],
-            (None, false) => s
-                .targets
-                .iter()
-                .map(|t| Ok((t.asset.to_uppercase(), parse_dec(&t.weight)?)))
-                .collect::<Result<Vec<_>>>()?,
-            (Some(_), false) => {
-                return Err(Error::Invalid(
-                    "積立の銘柄は asset か targets のどちらか一方で指定してください".into(),
-                ));
-            }
-            (None, true) => return Err(need("asset または targets")),
-        };
-        let p = AccumulateParams {
-            period,
-            budget_jpy: parse_dec(s.budget_jpy.as_deref().ok_or_else(|| need("budget_jpy"))?)?,
-            targets,
-            lookback: s.lookback.ok_or_else(|| need("lookback"))?,
-            delay_rise: s.delay_rise.as_deref().map(parse_dec).transpose()?,
-            buy_below_mean: s.buy_below_mean.unwrap_or(false),
-        };
-        p.validate()?;
-        Ok(p)
+        self.strategy.accumulate_params()
     }
 
     pub fn mean_reversion_params(&self) -> Result<MeanReversionParams> {
-        let s = &self.strategy;
-        let p = MeanReversionParams {
-            lookback: s.lookback.ok_or_else(|| {
-                Error::Invalid("strategy.name = \"mean_reversion\" には lookback が必要です".into())
-            })?,
-            entry_drop: parse_dec(s.entry_drop.as_deref().ok_or_else(|| {
-                Error::Invalid(
-                    "strategy.name = \"mean_reversion\" には entry_drop が必要です".into(),
-                )
-            })?)?,
-            max_hold_bars: s.max_hold_bars.unwrap_or(0),
-        };
-        p.validate()?;
-        Ok(p)
+        self.strategy.mean_reversion_params()
     }
 
     /// パラメータで決まる戦略（`hold` は対象外）。
     pub fn strategy_params(&self) -> Result<StrategyParams> {
+        if !self.phases.is_empty() {
+            return Err(Error::Unsupported(
+                "段階の切替（[[phases]]）はパラメータ総当たりに使えません".into(),
+            ));
+        }
         match self.strategy.name.as_str() {
             "momentum_rotation" => Ok(StrategyParams::Momentum(self.momentum_params()?)),
             "mean_reversion" => Ok(StrategyParams::MeanReversion(self.mean_reversion_params()?)),
@@ -474,9 +607,13 @@ impl RunFile {
             ))),
         }
     }
-
     /// `grid` コマンド用: 候補値の全組み合わせと、探索用・確認用の期間。
     pub fn grid_spec(&self) -> Result<GridSpec> {
+        if !self.phases.is_empty() {
+            return Err(Error::Unsupported(
+                "段階の切替（[[phases]]）はパラメータ総当たりに使えません（切替の日付や延期の条件は複数パターンの比較で比べてください）".into(),
+            ));
+        }
         let combos = match self.strategy.name.as_str() {
             "momentum_rotation" => self.momentum_grid()?,
             "mean_reversion" => self.mean_reversion_grid()?,

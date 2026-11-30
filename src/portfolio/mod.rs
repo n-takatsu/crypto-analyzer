@@ -429,6 +429,25 @@ impl Portfolio {
                 .sum::<Decimal>()
     }
 
+    /// 保有（取引所内・利回りサービス中・移送済みのすべて）の取得価額と評価額（#23 の含み損）。
+    /// 価格の分からない銘柄は両方から除く（評価額 0 として含み損に数えないため）。
+    pub fn holdings_cost_value(&self, prices: &HashMap<Asset, Decimal>) -> (Decimal, Decimal) {
+        let mut cost = Decimal::ZERO;
+        let mut value = Decimal::ZERO;
+        for (a, p) in &self.positions {
+            let q = p.total_qty();
+            if q <= Decimal::ZERO {
+                continue;
+            }
+            let Some(price) = prices.get(a) else {
+                continue;
+            };
+            cost += q * p.avg_cost;
+            value += q * *price;
+        }
+        (cost, value)
+    }
+
     /// 移送済みの評価額。
     pub fn cold_value(&self, prices: &HashMap<Asset, Decimal>) -> Decimal {
         self.positions

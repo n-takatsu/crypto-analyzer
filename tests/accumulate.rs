@@ -152,7 +152,7 @@ fn config() -> RunConfig {
         parent_run_id: None,
         event_rule: None,
         anomaly_rule: None,
-        tax: Some(TaxConfig { rate: dec("0.2") }),
+        tax: Some(TaxConfig::flat(dec("0.2"))),
     }
 }
 
@@ -440,7 +440,7 @@ rate = "0.2"
 "#;
     let file = RunFile::parse(text).unwrap();
     let cfg = file.to_run_config(None).unwrap();
-    assert_eq!(cfg.tax, Some(TaxConfig { rate: dec("0.2") }));
+    assert_eq!(cfg.tax, Some(TaxConfig::flat(dec("0.2"))));
     let mut s = file.build_strategy().unwrap();
     assert_eq!(s.name(), "accumulate");
     let (db, catalog) = setup("", None);
