@@ -601,7 +601,14 @@ impl<'a> Runner<'a> {
                 fetched_at,
             )?;
             // DB に以前から形成中の足（CSV の末尾など）があっても、判断時刻より後に確定する足は使わない
-            let mut candles = load_candles(self.conn, &self.cfg.exchange, &pair, iv, range)?;
+            // 保存済みの値を解釈できないのは取得元の問題ではないので、再試行しないエラーにする
+            let mut candles = load_candles(self.conn, &self.cfg.exchange, &pair, iv, range)
+                .map_err(|e| match e {
+                    Error::Parse(m) => {
+                        Error::Invalid(format!("保存済みの {pair} の足を解釈できません（{m}）"))
+                    }
+                    other => other,
+                })?;
             candles.retain(|c| c.close_time(iv) <= t);
             let close_times = candles.iter().map(|c| c.close_time(iv)).collect();
             if let Some(s) = self.series.get_mut(&asset) {

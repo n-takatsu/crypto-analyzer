@@ -633,3 +633,33 @@ fn stop_before_startup_fetch_does_not_fetch() {
     assert_eq!(count(&f.db, "SELECT COUNT(*) FROM candles"), 0);
     assert_eq!(count(&f.db, "SELECT COUNT(*) FROM runs"), 0);
 }
+
+#[test]
+fn unreadable_stored_candle_fails_the_run_instead_of_skipping() {
+    let f = fixture();
+    // 解釈できない値の行。実行の準備で読む範囲（設定の期間）の外で、判断時刻 tick(102) の取り直しでだけ読む
+    // （判断時刻に始まる行なので、取得した形成中の足は保存されず上書きされない）
+    f.db.conn()
+        .execute(
+            "INSERT INTO candles (exchange, pair, interval, open_time, open, high, low, close, volume, source, fetched_at)
+             VALUES ('ex', 'btc_jpy', '1hour', ?1, 'x', 'x', 'x', 'x', 'x', 'test', 0)",
+            [tick(102).ms()],
+        )
+        .unwrap();
+    let mut s = HoldStrategy::new("BTC");
+    let e = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            retries: 3,
+            ..Opts::new(vec![tick(102)])
+        },
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("解釈できません"), "{e}");
+    let status: String =
+        f.db.conn()
+            .query_row("SELECT status FROM runs", [], |x| x.get(0))
+            .unwrap();
+    assert_eq!(status, "failed");
+}
