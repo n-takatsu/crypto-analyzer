@@ -11,11 +11,16 @@
 //!   （開始時刻の昇順）。エラー時は `status` が 0 以外で、`messages` に `message_code` と `message_string` が入る。
 //!   `symbol`・`interval`・`date` が不正なら `ERR-5207`、メンテナンス中は `ERR-5201`・`ERR-5202`。
 //!
-//! 未確認の点と、その扱い:
-//! - ドキュメントの応答例（`date=20210417` に対し 2021-04-17 01:00 JST 始まりの 1 分足）は朝 6 時の切り替えと
-//!   合わないため、日単位は前後 1 日を余分に要求する。年単位の区切り（JST の 1 月 1 日 0 時か 6 時か）も
-//!   記載がないため、前後 1 年を余分に要求する。余分に要求した単位の `ERR-5207`（取扱開始前など）は無視し、
-//!   取得後に期間で絞り込む。
+//! 実際の応答で確認した点（2026-11-30）:
+//! - `interval=1hour&date=20240101` は 2024-01-01 06:00 JST 〜 01-02 05:00 JST の 24 本（朝 6 時切り替え）。
+//!   ドキュメントの応答例（`date=20210417` に 01:00 JST 始まりの足）はこれと合わないが、実際の応答に従う。
+//! - `interval=1day&date=2024` の最初の足は 2024-01-01 06:00 JST 始まり。日足は朝 6 時（JST）始まりで、
+//!   年単位も朝 6 時切り替えの日付で区切られる。
+//! - 土曜午前の定期メンテナンス中などは足が欠ける（例: 2024-06-01 09:00・10:00 JST の 1 時間足）。
+//!
+//! 扱い:
+//! - 区切りの変更に備えて前後 1 単位を余分に要求し、取得後に期間で絞り込む。余分に要求した単位の
+//!   `ERR-5207`（取扱開始前など）は無視する。
 //! - Public API（REST）の呼び出し上限は記載がないため、リクエストの間隔を空ける（`request_interval`）。
 
 use std::thread::sleep;
@@ -105,7 +110,8 @@ pub struct PeriodKey {
 ///
 /// - 日単位: 朝 6 時（JST）切り替えの日付（UTC の時刻に 3 時間を足した日付）で期間を覆い、前後 1 日を余分に加える。
 ///   20210415 より前と、現在の日付より後は含めない。
-/// - 年単位: JST の年で期間を覆い、前後 1 日がまたぐ年も余分に加える。現在の年より後は含めない。
+/// - 年単位: 朝 6 時（JST）切り替えの日付の年で期間を覆い、前後 1 日がまたぐ年も余分に加える。
+///   現在の年より後は含めない。
 pub fn period_keys(interval: Interval, range: TimeRange, now: Timestamp) -> Result<Vec<PeriodKey>> {
     let to_excl = range.to.min(now.plus_ms(1));
     if to_excl <= range.from {
@@ -146,11 +152,12 @@ pub fn period_keys(interval: Interval, range: TimeRange, now: Timestamp) -> Resu
                 .ok_or_else(|| Error::Invalid("日付が範囲外です".into()))?;
         }
     } else {
-        let (first, last) = (shifted(range.from, 9)?.year(), shifted(last_ms, 9)?.year());
-        let lo = (shifted(range.from, 9)? - ChronoDuration::days(1)).year();
-        let hi = (shifted(last_ms, 9)? + ChronoDuration::days(1))
+        // 年も朝 6 時（JST）切り替えの日付で区切られる（2024 年の日足は 2024-01-01 06:00 JST 始まり）
+        let (first, last) = (shifted(range.from, 3)?.year(), shifted(last_ms, 3)?.year());
+        let lo = (shifted(range.from, 3)? - ChronoDuration::days(1)).year();
+        let hi = (shifted(last_ms, 3)? + ChronoDuration::days(1))
             .year()
-            .min(shifted(now, 9)?.year());
+            .min(shifted(now, 3)?.year());
         for y in lo..=hi {
             keys.push(PeriodKey {
                 key: format!("{y:04}"),
@@ -326,6 +333,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_recorded_hourly_response() {
+        // 実際の応答（interval=1hour&date=20240101、2026-11-30 取得）。朝 6 時（JST）から 24 本
+        let body = include_str!("../../tests/fixtures/gmocoin_klines_1hour_20240101.json");
+        let candles = parse_klines(body).unwrap();
+        assert_eq!(candles.len(), 24);
+        assert_eq!(
+            candles[0].open_time,
+            Timestamp::parse("2024-01-01T06:00:00+09:00").unwrap()
+        );
+        assert_eq!(
+            candles[23].open_time,
+            Timestamp::parse("2024-01-02T05:00:00+09:00").unwrap()
+        );
+        assert!(
+            candles
+                .windows(2)
+                .all(|w| w[1].open_time.ms() - w[0].open_time.ms() == 3_600_000)
+        );
+        assert!(candles.iter().all(|c| aligned(c, Interval::Hour1)));
+        assert!(candles.iter().all(|c| c.low <= c.open && c.open <= c.high));
+    }
+
+    #[test]
     fn invalid_date_error_is_recognized() {
         let body = r#"{"status":1,"messages":[{"message_code":"ERR-5207","message_string":"The symbol, interval, or date is invalid."}],"responsetime":"2024-01-01T00:00:00.000Z"}"#;
         assert!(is_invalid_date_error(&parse_klines(body).unwrap_err()));
@@ -400,7 +430,21 @@ mod tests {
     fn yearly_keys_add_neighbouring_years_only_near_the_boundary() {
         let t = |s: &str| Timestamp::parse(s).unwrap();
         let now = t("2026-11-29T12:00:00Z");
+        // JST 2024-01-01 00:00 〜 06:00 の足は 2023 年の単位に入る（朝 6 時切り替え）
         let r = TimeRange::new(t("2024-01-01"), t("2025-01-01")).unwrap();
+        assert_eq!(
+            keys(period_keys(Interval::Day1, r, now).unwrap()),
+            vec![
+                ("2023".to_string(), false),
+                ("2024".to_string(), false),
+                ("2025".to_string(), true),
+            ]
+        );
+        let r = TimeRange::new(
+            t("2024-01-01T06:00:00+09:00"),
+            t("2025-01-01T06:00:00+09:00"),
+        )
+        .unwrap();
         assert_eq!(
             keys(period_keys(Interval::Day1, r, now).unwrap()),
             vec![
