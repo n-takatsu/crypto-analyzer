@@ -398,10 +398,11 @@ fn exclude_from_signal_drops_bars_around_events_known_at_the_time() {
     };
     // 売買は見送らない
     assert!(decision_times(&db, run_id, "skipped_event").is_empty());
-    // 1/12 の判断: 1/8・1/9・1/10 に始まる足を飛ばして 3 本そろえる
+    // 1/12 の判断: 1/8〜1/11 に始まる足を飛ばして 3 本そろえる
+    // （範囲は閉区間なので、範囲の上限 1/11 に始まる足も外す）
     assert_eq!(
         seen("2024-01-12"),
-        ["2024-01-06", "2024-01-07", "2024-01-11"].map(day).to_vec()
+        ["2024-01-05", "2024-01-06", "2024-01-07"].map(day).to_vec()
     );
     // 1/19 の判断: B の日程はまだ公表されていないので、1/18 の足も使う
     assert_eq!(
@@ -421,7 +422,19 @@ fn exclude_from_signal_drops_bars_around_events_known_at_the_time() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(reason.contains("3 本を指標から除外"), "{reason}");
+    assert!(reason.contains("4 本を指標から除外"), "{reason}");
+
+    // 期間の最初の判断（1/12）でも、外した足の分だけ古い足を読み込んで 3 本そろえる
+    let late = RunConfig {
+        range: TimeRange::new(day("2024-01-12"), day("2024-01-14")).unwrap(),
+        ..cfg.clone()
+    };
+    let (_, calls) = run(&db, &catalog, "BTC", 3, &late);
+    assert_eq!(calls[0].0, day("2024-01-12"));
+    assert_eq!(
+        calls[0].1,
+        ["2024-01-05", "2024-01-06", "2024-01-07"].map(day).to_vec()
+    );
 }
 
 #[test]
@@ -487,6 +500,41 @@ effective_at = "2024-01-25"
         )
         .unwrap();
     assert_eq!(sold, 1);
+
+    // 見送りの範囲にある判断時刻では、廃止に伴う売却をした回も、移送のための BTC の買いを出さない。
+    // 範囲外（1/12 以降）では移送のための買いをする
+    let (swept, _) = run(
+        &db,
+        &catalog,
+        "ETH",
+        1,
+        &RunConfig {
+            sweep: Some(SweepConfig {
+                base_capital_jpy: dec("30000"),
+                threshold_jpy: dec("1000"),
+                min_transfer_btc: dec("0.0001"),
+                destination: "external_wallet".into(),
+                destination_label: "cold".into(),
+            }),
+            ..cfg.clone()
+        },
+    );
+    let btc_buys = |t: &str| -> i64 {
+        db.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM fills WHERE run_id = ?1 AND pair = 'btc_jpy' AND side = 'buy' AND ts = ?2",
+                rusqlite::params![swept, day(t).ms()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        decision_times(&db, swept, "forced_exit"),
+        vec![day("2024-01-10")]
+    );
+    assert_eq!(btc_buys("2024-01-10"), 0);
+    assert_eq!(btc_buys("2024-01-11"), 0);
+    assert_eq!(btc_buys("2024-01-12"), 1);
 }
 
 #[test]

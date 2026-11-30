@@ -56,10 +56,13 @@ pub fn exclusion_windows(
         .collect()
 }
 
-/// 足 `[開始, 確定)` が、いずれかの範囲と重なるか。
+/// 足 `[開始, 確定)` が、いずれかの範囲（閉区間 `[from, to]`）と重なるか。
+/// 開始時刻が範囲の上限と同じ足は重なり、確定時刻が範囲の下限と同じ足は重ならない。
 fn overlaps(c: &Candle, iv: Interval, windows: &[(Timestamp, Timestamp)]) -> bool {
     let (open, close) = (c.open_time, c.close_time(iv));
-    windows.iter().any(|(from, to)| open < *to && close > *from)
+    windows
+        .iter()
+        .any(|(from, to)| open <= *to && close > *from)
 }
 
 /// 範囲に重なる足を除いた、末尾の足（古い順）と、そのために飛ばした足の本数。
@@ -86,6 +89,40 @@ pub fn signal_tail(
     }
     kept.reverse();
     (kept, skipped)
+}
+
+/// 判断時刻 t に、範囲に重なる足を除いて `need` 本の足をそろえるために必要な、最も古い足の開始時刻。
+///
+/// 足は間隔 `iv` で、t に確定する足（開始 t − iv）から順に過去へ並ぶものとして、時刻だけで数える
+/// （データを読まずに読み込み範囲を決めるため）。範囲が長く続いても止まるよう、遡る本数に上限を置く。
+pub fn history_start(
+    t: Timestamp,
+    iv: Interval,
+    windows: &[(Timestamp, Timestamp)],
+    need: usize,
+) -> Timestamp {
+    const MAX_BARS: i64 = 100_000;
+    let step = iv.duration_ms();
+    let mut kept = 0;
+    let mut k = 1;
+    loop {
+        let open = t.plus_ms(-k * step);
+        let bar = Candle {
+            open_time: open,
+            open: Decimal::ZERO,
+            high: Decimal::ZERO,
+            low: Decimal::ZERO,
+            close: Decimal::ZERO,
+            volume: Decimal::ZERO,
+        };
+        if !overlaps(&bar, iv, windows) {
+            kept += 1;
+        }
+        if kept >= need || k >= MAX_BARS {
+            return open;
+        }
+        k += 1;
+    }
 }
 
 /// 異常な値動きの判定結果。
@@ -254,6 +291,20 @@ window_to = "2024-06-02T00:00:00Z"
         assert_eq!(tail[1].open_time, h(10));
         // 公表前（7 時）の判断では、20 時のイベントの範囲は使わない
         assert_eq!(exclusion_windows(&c, &r, h(7)).len(), 1);
+
+        // 範囲は閉区間: 上限の 11 時に始まる足は外し、下限の 8 時に確定する足（7 時に始まる足）は残す
+        let candles: Vec<Candle> = (0..12).map(|k| bar(h(k), "100")).collect();
+        let (tail, skipped) = signal_tail(&candles, Interval::Hour1, &w, 3);
+        assert_eq!(skipped, 4);
+        assert_eq!(
+            tail.iter().map(|c| c.open_time).collect::<Vec<_>>(),
+            vec![h(5), h(6), h(7)]
+        );
+
+        // 12 時の判断で 3 本そろえるのに必要な最も古い足は 5 時に始まる足（8〜11 時の 4 本を飛ばす）
+        assert_eq!(history_start(h(12), Interval::Hour1, &w, 3), h(5));
+        // 範囲がなければ直近 3 本
+        assert_eq!(history_start(h(12), Interval::Hour1, &[], 3), h(9));
     }
 
     #[test]

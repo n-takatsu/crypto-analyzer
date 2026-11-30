@@ -13,7 +13,9 @@ use rust_decimal::Decimal;
 
 use crypto_analyzer::catalog::{Catalog, import};
 use crypto_analyzer::domain::{Candle, Interval, TimeRange, Timestamp, dec, parse_dec};
-use crypto_analyzer::engine::{Clock, ExecModel, FeeMode, PaperOptions, RunConfig, run_paper};
+use crypto_analyzer::engine::{
+    AnomalyRule, Clock, ExecModel, FeeMode, PaperOptions, RunConfig, run_paper,
+};
 use crypto_analyzer::execution::PriceModel;
 use crypto_analyzer::market_data::CandleSource;
 use crypto_analyzer::market_data::book::{BookLevel, BookSource, OrderBook};
@@ -284,6 +286,8 @@ struct Opts {
     books_exchange: &'static str,
     /// 時刻源を渡さず、実時間の時刻源を使う（起動時の取得を通す）。
     realtime: bool,
+    /// 異常な値動きの検出ルール。
+    anomaly: Option<AnomalyRule>,
 }
 
 impl Opts {
@@ -299,6 +303,7 @@ impl Opts {
             snapshot_levels: 5,
             books_exchange: "ex",
             realtime: false,
+            anomaly: None,
         }
     }
 }
@@ -349,7 +354,10 @@ fn try_run_with(
         &f.db,
         &f.catalog,
         strategy,
-        &config(),
+        &RunConfig {
+            anomaly_rule: o.anomaly.clone(),
+            ..config()
+        },
         PaperOptions {
             candles: &candles,
             books: Box::new(Renamed(o.books_exchange, books)),
@@ -885,4 +893,30 @@ fn stop_during_book_prefetch_does_not_process_the_tick() {
     assert_eq!((r.ticks, r.status), (0, "aborted"));
     assert_eq!(f.calls.get(), 1);
     assert_eq!(count(&f.db, "SELECT COUNT(*) FROM decisions"), 0);
+}
+
+#[test]
+fn refresh_fetches_enough_history_for_the_anomaly_rule() {
+    let f = fixture();
+    let mut s = HoldStrategy::new("BTC");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            anomaly: Some(AnomalyRule {
+                lookback: 30,
+                multiplier: dec("3"),
+            }),
+            ..Opts::new(vec![tick(1)])
+        },
+    )
+    .unwrap();
+    assert_eq!(r.ticks, 1);
+    // 異常な値動きの判定には直近 lookback + 2 = 32 本が要る。戦略（必要 1 本）の分だけでなく、
+    // その本数を取得して保存し、判断に使えるようにする
+    let n = count(
+        &f.db,
+        "SELECT COUNT(*) FROM candles WHERE pair = 'btc_jpy' AND source = 'ex_paper'",
+    );
+    assert!(n >= 32, "{n}");
 }

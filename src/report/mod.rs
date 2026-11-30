@@ -604,7 +604,17 @@ fn signed_yen(v: Decimal) -> String {
 }
 
 /// 実行要約を文字列で返す。
+/// 成績とイベント期間との切り分けを 1 つの読み取りスナップショット（SAVEPOINT）で読み、
+/// デモの実行中に開いても両者が食い違わないようにする（`metrics` の SAVEPOINT は入れ子になる）。
 pub fn summary(conn: &Connection, run_id: i64) -> Result<String> {
+    conn.execute_batch("SAVEPOINT report_summary")?;
+    let result = summary_inner(conn, run_id);
+    // 読み取りのみなので、成功・失敗のどちらでも RELEASE で閉じる
+    conn.execute_batch("RELEASE report_summary")?;
+    result
+}
+
+fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
     let m = metrics(conn, run_id)?;
     let mut s = String::new();
     s.push_str(&format!(

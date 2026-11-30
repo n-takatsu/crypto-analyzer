@@ -187,6 +187,36 @@ impl BookSource for NoBooks {
     }
 }
 
+/// 判断時刻 t の判断に使う足を、どの時刻から読み込むか（開始時刻）。
+///
+/// 戦略が必要とする本数（`warmup_bars`）と、異常な値動きの検出に必要な本数（`lookback + 2`）の多い方に、
+/// `margin` 本の余裕を足す。`exclude_from_signal` なら、`known_at` までに日程が分かる予定イベントの前後の足を
+/// 除いても戦略の必要本数がそろう時刻まで遡る（§13）。ルールがなければ従来どおり `warmup_bars + margin` 本。
+fn history_from(
+    cfg: &RunConfig,
+    catalog: &Catalog,
+    warmup: usize,
+    t: Timestamp,
+    known_at: Timestamp,
+    margin: i64,
+) -> Timestamp {
+    let iv = cfg.interval;
+    let warmup = warmup.max(1);
+    let mut need = warmup;
+    if let Some(a) = &cfg.anomaly_rule {
+        need = need.max(a.lookback + 2);
+    }
+    let mut from = t.plus_ms(-(need as i64 + margin) * iv.duration_ms());
+    if let Some(r) = &cfg.event_rule
+        && r.mode == EventRuleMode::ExcludeFromSignal
+    {
+        let windows = rules::exclusion_windows(catalog, r, known_at);
+        let start = rules::history_start(t, iv, &windows, warmup);
+        from = from.min(start.plus_ms(-margin * iv.duration_ms()));
+    }
+    from
+}
+
 /// ルールで判断を見送るときに記録する内容。
 struct RuleSkip {
     action: &'static str,
@@ -319,9 +349,17 @@ impl<'a> Runner<'a> {
         }
 
         let iv = cfg.interval;
-        let warmup = strategy.warmup_bars().max(1) as i64;
+        // 期間の最初の判断に必要な足から読む。範囲を除外する予定イベントは、期間の終わりまでに
+        // 日程が分かるものを使う（多めに読むだけで、判断には各時点で分かっていたものだけを使う）
         let load_range = TimeRange::new(
-            cfg.range.from.plus_ms(-(warmup + 1) * iv.duration_ms()),
+            history_from(
+                cfg,
+                catalog,
+                strategy.warmup_bars(),
+                cfg.range.from,
+                cfg.range.to,
+                1,
+            ),
             cfg.range.to.plus_ms(1),
         )?;
         let mut series = HashMap::new();
@@ -635,8 +673,8 @@ impl<'a> Runner<'a> {
     /// （`store_refreshed_candles`、docs/architecture.md §6.1）。
     fn refresh(&mut self, src: &dyn CandleSource, t: Timestamp) -> Result<()> {
         let iv = self.cfg.interval;
-        let warmup = self.strategy.warmup_bars().max(1) as i64;
-        let range = TimeRange::new(t.plus_ms(-(warmup + 2) * iv.duration_ms()), t.plus_ms(1))?;
+        let from = history_from(self.cfg, self.catalog, self.strategy.warmup_bars(), t, t, 2);
+        let range = TimeRange::new(from, t.plus_ms(1))?;
         let fetched_at = Timestamp(chrono::Utc::now().timestamp_millis());
         // `fetch` コマンド（`<取引所>_public`）とは別の保存元にし、`fetch` で保存した確定足を上書きしない
         let source = format!("{}_paper", self.cfg.exchange);
@@ -929,7 +967,6 @@ impl<'a> Runner<'a> {
 
     fn tick(&mut self, t: Timestamp) -> Result<()> {
         let prices = self.prices(t);
-        let mut skipped_by_rule = false;
 
         // 0. 利回りサービス: 報酬・貸借料の付与、満期返還、解除完了。
         self.process_yield(t, &prices)?;
@@ -966,6 +1003,10 @@ impl<'a> Runner<'a> {
 
         let sellable = self.portfolio.sellable(&prices, |a| self.sell_threshold(a));
         let (primary, _) = self.holding_primary(t, &sellable);
+        // 予定イベント・異常な値動きのルールに該当するか。どの経路でも、該当する判断時刻には
+        // 移送のための買い（注文）を出さない（廃止に伴う売却だけはルールより優先して行う、§6・§13）。
+        let mut rule_skip = self.rule_skip(t, &sellable)?;
+        let allow_sweep_order = rule_skip.is_none();
 
         // 2. 廃止発表済みの保有は売却する（見送りルール・通常の判断より優先）。
         //    利回りサービス中なら、途中解約できれば途中解約し、できなければ解除を申請する。
@@ -1032,7 +1073,7 @@ impl<'a> Runner<'a> {
                 None,
                 "保有銘柄が取引停止中",
             )?;
-        } else if let Some(skip) = self.rule_skip(t, &sellable)? {
+        } else if let Some(skip) = rule_skip.take() {
             // 4a. 予定イベント・異常な値動きのルールで見送る（戦略も注文の組み立ても呼ばない、§13）。
             self.decision(
                 t,
@@ -1043,16 +1084,15 @@ impl<'a> Runner<'a> {
                 None,
                 &skip.reason,
             )?;
-            skipped_by_rule = true;
         } else {
             // 4. 通常の判断。
             self.normal_decision(t, &prices, &sellable)?;
         }
 
-        // 5. 利確分の移送。ルールで見送った判断時刻は、保有中の BTC の移送だけを行い、
-        //    移送のための買い（注文）は出さない（§6、§13）。
+        // 5. 利確分の移送。ルールに該当する判断時刻は、保有中の BTC の移送だけを行い、
+        //    移送のための買い（注文）は出さない（廃止に伴う売却をした回も同じ、§6、§13）。
         if self.cfg.sweep.is_some() {
-            self.sweep(t, !skipped_by_rule)?;
+            self.sweep(t, allow_sweep_order)?;
         }
 
         // 6. 比較基準。
