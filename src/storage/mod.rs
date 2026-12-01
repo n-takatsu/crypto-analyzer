@@ -343,12 +343,7 @@ mod tests {
             .collect::<std::result::Result<_, _>>()
             .unwrap();
         for (ty, name, sql) in rows {
-            let code: String = sql
-                .lines()
-                .map(|l| l.split("--").next().unwrap_or(""))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let mut lits: Vec<&str> = code.split('\'').skip(1).step_by(2).collect();
+            let mut lits = migrations::sql_literals(&sql);
             lits.sort_unstable();
             out.push(format!("{ty} {name} literals {lits:?}"));
         }

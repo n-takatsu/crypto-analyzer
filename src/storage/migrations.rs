@@ -187,16 +187,99 @@ fn index_columns(conn: &Connection, index: &str) -> Result<Vec<String>> {
     Ok(cols)
 }
 
-/// 定義の SQL から注釈（`--` から行末）を除き、空白をまとめ、`IF NOT EXISTS` の有無をそろえる。
+/// 定義の SQL から注釈（`--` から行末、`/* */`）を除き、空白をまとめ、`IF NOT EXISTS` の有無をそろえる。
 #[cfg(test)]
 fn normalize_sql(sql: &str) -> String {
-    let code: Vec<&str> = sql
-        .lines()
-        .map(|l| l.split("--").next().unwrap_or(""))
-        .collect();
-    code.join(" ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace(" IF NOT EXISTS", "")
+    scan_sql(sql).0.replace(" IF NOT EXISTS", "")
+}
+
+/// 定義の SQL に現れる文字列の定数（`'...'`）を、現れた順に返す。
+#[cfg(test)]
+pub fn sql_literals(sql: &str) -> Vec<String> {
+    scan_sql(sql).1
+}
+
+/// SQL を読み、注釈を除いて空白をまとめた文と、文字列の定数を返す。
+/// 引用符（`'...'`・`"..."`、`''` などの重ねた引用符を含む）の中は、注釈の記号も空白もそのまま扱う。
+#[cfg(test)]
+fn scan_sql(sql: &str) -> (String, Vec<String>) {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::new();
+    let mut lits = Vec::new();
+    let mut space = false;
+    let mut i = 0;
+    let push_space = |out: &mut String, space: &mut bool| {
+        if *space && !out.is_empty() {
+            out.push(' ');
+        }
+        *space = false;
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '-' && next == Some('-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            space = true;
+        } else if c == '/' && next == Some('*') {
+            i += 2;
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+            space = true;
+        } else if c == '\'' || c == '"' {
+            push_space(&mut out, &mut space);
+            let mut j = i + 1;
+            let mut body = String::new();
+            while j < chars.len() {
+                if chars[j] == c {
+                    if chars.get(j + 1) == Some(&c) {
+                        body.push(c);
+                        j += 2;
+                        continue;
+                    }
+                    break;
+                }
+                body.push(chars[j]);
+                j += 1;
+            }
+            out.extend(&chars[i..(j + 1).min(chars.len())]);
+            if c == '\'' {
+                lits.push(body);
+            }
+            i = j + 1;
+        } else if c.is_whitespace() {
+            space = true;
+            i += 1;
+        } else {
+            push_space(&mut out, &mut space);
+            out.push(c);
+            i += 1;
+        }
+    }
+    (out, lits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_sql_keeps_comment_marks_inside_quotes() {
+        let a = normalize_sql("SELECT '--' AS t, 1 AS r -- 注釈\n FROM x /* c */");
+        let b = normalize_sql("SELECT '--' AS t, 2 AS r");
+        assert_eq!(a, "SELECT '--' AS t, 1 AS r FROM x");
+        assert_ne!(a, b);
+        assert_eq!(
+            sql_literals("SELECT 'it''s', '--', \"a--b\" -- 'x'"),
+            vec!["it's".to_string(), "--".to_string()]
+        );
+        // 引用符の中の空白はまとめない
+        assert_ne!(
+            normalize_sql("SELECT 'a  b'"),
+            normalize_sql("SELECT 'a b'")
+        );
+    }
 }
