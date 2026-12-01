@@ -511,6 +511,11 @@ fn exchange_haircut_after_the_last_decision_is_marked_as_not_applied() {
     assert!(table.contains("（毀損は未適用）"), "{table}");
     let summary = report::summary(db.conn(), r.run_id).unwrap();
     assert!(summary.contains("当てていません"), "{summary}");
+    // CSV でも見分けられる
+    let mut csv = Vec::new();
+    report::compare_csv(db.conn(), &[r.run_id], None, &mut csv).unwrap();
+    let csv = String::from_utf8(csv).unwrap();
+    assert!(csv.lines().nth(1).unwrap().ends_with(",true"), "{csv}");
 
     // 当てた実行（損失がある）は未適用と出さない
     let mut cfg = config(&[]);
@@ -567,4 +572,36 @@ fn grid_with_split_rejects_an_exchange_haircut_before_running() {
         )
         .unwrap();
     assert!(parent.unwrap().contains("delist_haircut"));
+}
+
+/// 期間を分けないパラメータ総当たりでは毀損を使える。親の実行は自分では売買しないので、
+/// 「未適用」とは出さない（子の実行が当てる）。
+#[test]
+fn unsplit_grid_applies_the_haircut_in_children_and_parent_is_not_marked() {
+    let (db, catalog) = setup();
+    let mut cfg = config(&[]);
+    cfg.scenario = exchange("2024-02-10");
+    let spec = GridSpec {
+        combos: vec![StrategyParams::Momentum(MomentumParams {
+            lookback: 3,
+            switch_threshold: dec("0.1"),
+            min_return: dec("0"),
+            cost_aware: true,
+        })],
+        train: cfg.range,
+        test: None,
+    };
+    let g = run_grid(&db, &catalog, &cfg, &spec).unwrap();
+    let child = g.rows[0].train_run;
+    let applied: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM scenario_events WHERE run_id = ?1 AND kind = 'exchange_haircut'",
+            [child],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert_eq!(applied, 1, "子の実行で当てる");
+    let table = report::compare_table(db.conn(), &[g.parent_run_id, child], None).unwrap();
+    assert!(!table.contains("未適用"), "{table}");
 }

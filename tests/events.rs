@@ -644,7 +644,7 @@ fn report_and_compare_show_rules_and_event_split() {
     let csv = String::from_utf8(csv).unwrap();
     assert!(
         csv.lines().next().unwrap().ends_with(
-            "event_rule_json,anomaly_rule_json,skipped_event,skipped_anomaly,skipped_data,scenario_json,scenario_loss_jpy"
+            "event_rule_json,anomaly_rule_json,skipped_event,skipped_anomaly,skipped_data,scenario_json,scenario_loss_jpy,exchange_haircut_skipped"
         )
     );
 }

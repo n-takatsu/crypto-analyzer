@@ -510,6 +510,19 @@ pub fn compare_rows(
     run_ids: &[i64],
     haircut: Option<FailureHaircut>,
 ) -> Result<Vec<CompareRow>> {
+    // 成績・状態・シナリオの損失を 1 つの読み取りスナップショットで読む（実行中の書き込みと混ぜない）
+    conn.execute_batch("SAVEPOINT report_compare")?;
+    let result = compare_rows_inner(conn, run_ids, haircut);
+    // 読み取りのみなので、成功・失敗のどちらでも RELEASE で閉じる
+    conn.execute_batch("RELEASE report_compare")?;
+    result
+}
+
+fn compare_rows_inner(
+    conn: &Connection,
+    run_ids: &[i64],
+    haircut: Option<FailureHaircut>,
+) -> Result<Vec<CompareRow>> {
     let mut out = Vec::new();
     for &id in run_ids {
         let m = metrics(conn, id)?;
@@ -626,6 +639,7 @@ pub fn scenario_label(json: Option<&str>) -> String {
 /// 取引所内資産の毀損を設定したのに当てなかったか（指定時刻以後に判断時刻がなかった）。
 /// 当てた場合は損失が 0 でも `scenario_events` に 1 行を記録するので、行がないことで見分ける。
 /// 途中で止まった実行（finished 以外）は、まだ当てていないだけの場合があるので未適用とはしない。
+/// 親の実行（パラメータ総当たり・複数パターンの比較）は自分では売買せず、子の実行が当てるので対象外。
 fn exchange_haircut_skipped(conn: &Connection, run_id: i64, json: Option<&str>) -> Result<bool> {
     let configured = json
         .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
@@ -633,14 +647,15 @@ fn exchange_haircut_skipped(conn: &Connection, run_id: i64, json: Option<&str>) 
     if !configured {
         return Ok(false);
     }
-    let (status, applied): (String, i64) = conn.query_row(
-        "SELECT status, (SELECT COUNT(*) FROM scenario_events
-                         WHERE run_id = ?1 AND kind = 'exchange_haircut')
+    let (status, strategy, applied): (String, String, i64) = conn.query_row(
+        "SELECT status, strategy, (SELECT COUNT(*) FROM scenario_events
+                                   WHERE run_id = ?1 AND kind = 'exchange_haircut')
          FROM runs WHERE run_id = ?1",
         [run_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    Ok(status == "finished" && applied == 0)
+    let parent = strategy.starts_with("grid:") || strategy.starts_with("set:");
+    Ok(!parent && status == "finished" && applied == 0)
 }
 
 /// ストレスシナリオ（#15）の要約。シナリオのない実行では空。
@@ -868,6 +883,7 @@ pub fn compare_csv<W: Write>(
         "skipped_data",
         "scenario_json",
         "scenario_loss_jpy",
+        "exchange_haircut_skipped",
     ])?;
     let d = |v: Option<Decimal>| v.map(|x| x.normalize().to_string()).unwrap_or_default();
     for r in &rows {
@@ -904,6 +920,11 @@ pub fn compare_csv<W: Write>(
             r.scenario_json.clone().unwrap_or_default(),
             if r.scenario_json.is_some() {
                 d(Some(r.scenario_loss_jpy))
+            } else {
+                String::new()
+            },
+            if r.exchange_haircut_skipped {
+                "true".into()
             } else {
                 String::new()
             },
