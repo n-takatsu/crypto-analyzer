@@ -457,6 +457,8 @@ pub struct CompareRow {
     pub scenario_json: Option<String>,
     /// シナリオで発生させた損失の合計（`scenario_events.jpy_value_lost`）。
     pub scenario_loss_jpy: Decimal,
+    /// 取引所内資産の毀損を設定したのに、指定時刻以後に判断時刻がなく当てなかったか。
+    pub exchange_haircut_skipped: bool,
 }
 
 impl CompareRow {
@@ -472,7 +474,12 @@ impl CompareRow {
 
     /// ストレスシナリオの表示（使っていなければ "-"）。
     pub fn scenario_label(&self) -> String {
-        scenario_label(self.scenario_json.as_deref())
+        let label = scenario_label(self.scenario_json.as_deref());
+        if self.exchange_haircut_skipped {
+            format!("{label}（毀損は未適用）")
+        } else {
+            label
+        }
     }
 
     /// 予定イベント・異常な値動きのルールの表示（使っていなければ "-"）。
@@ -522,6 +529,8 @@ pub fn compare_rows(
             [id],
             |r| r.get(0),
         )?;
+        let exchange_haircut_skipped =
+            exchange_haircut_skipped(conn, id, scenario_json.as_deref())?;
         let mut scenario_loss_jpy = Decimal::ZERO;
         let mut stmt =
             conn.prepare("SELECT jpy_value_lost FROM scenario_events WHERE run_id = ?1")?;
@@ -535,6 +544,7 @@ pub fn compare_rows(
             after_failure_jpy,
             scenario_json,
             scenario_loss_jpy,
+            exchange_haircut_skipped,
         });
     }
     Ok(out)
@@ -613,6 +623,26 @@ pub fn scenario_label(json: Option<&str>) -> String {
     parts.join("＋")
 }
 
+/// 取引所内資産の毀損を設定したのに当てなかったか（指定時刻以後に判断時刻がなかった）。
+/// 当てた場合は損失が 0 でも `scenario_events` に 1 行を記録するので、行がないことで見分ける。
+/// 途中で止まった実行（finished 以外）は、まだ当てていないだけの場合があるので未適用とはしない。
+fn exchange_haircut_skipped(conn: &Connection, run_id: i64, json: Option<&str>) -> Result<bool> {
+    let configured = json
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .is_some_and(|v| v.get("exchange_haircut").is_some());
+    if !configured {
+        return Ok(false);
+    }
+    let (status, applied): (String, i64) = conn.query_row(
+        "SELECT status, (SELECT COUNT(*) FROM scenario_events
+                         WHERE run_id = ?1 AND kind = 'exchange_haircut')
+         FROM runs WHERE run_id = ?1",
+        [run_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(status == "finished" && applied == 0)
+}
+
 /// ストレスシナリオ（#15）の要約。シナリオのない実行では空。
 fn scenario_lines(conn: &Connection, run_id: i64) -> Result<String> {
     let json: Option<String> = conn.query_row(
@@ -654,6 +684,11 @@ fn scenario_lines(conn: &Connection, run_id: i64) -> Result<String> {
             yen(v),
             note.map(|n| format!("（{n}）")).unwrap_or_default()
         ));
+    }
+    if exchange_haircut_skipped(conn, run_id, Some(&json))? {
+        lines.push_str(
+            "  取引所内資産の毀損は、指定時刻以後に判断時刻がなかったため当てていません\n",
+        );
     }
     Ok(format!(
         "ストレスシナリオ {label}: 仮定の損失の合計 {}（損失率は設定した仮定の値）\n{lines}",

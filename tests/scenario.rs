@@ -7,14 +7,18 @@ use std::collections::HashMap;
 use rust_decimal::Decimal;
 
 use crypto_analyzer::catalog::{Catalog, import};
+use crypto_analyzer::config::GridSpec;
 use crypto_analyzer::domain::{Candle, Interval, TimeRange, Timestamp, dec, parse_dec};
+use crypto_analyzer::engine::grid::run_grid;
 use crypto_analyzer::engine::{
     ExchangeHaircut, ExecModel, FeeMode, RunConfig, ScenarioConfig, SweepConfig, run_backtest,
 };
 use crypto_analyzer::execution::PriceModel;
 use crypto_analyzer::report;
 use crypto_analyzer::storage::{Db, candles::upsert_candles};
+use crypto_analyzer::strategy::StrategyParams;
 use crypto_analyzer::strategy::hold::HoldStrategy;
+use crypto_analyzer::strategy::momentum::MomentumParams;
 
 const DAY: i64 = 86_400_000;
 
@@ -480,4 +484,87 @@ fn invalid_scenarios_are_rejected() {
         .query_row("SELECT COUNT(*) FROM runs", [], |x| x.get(0))
         .unwrap();
     assert_eq!(runs, 0);
+}
+
+fn exchange(at: &str) -> Option<ScenarioConfig> {
+    Some(ScenarioConfig {
+        delist_haircut: None,
+        exchange_haircut: Some(ExchangeHaircut {
+            at: Timestamp::parse(at).unwrap(),
+            rate: dec("0.5"),
+            unprotected_rate: dec("0.5"),
+        }),
+    })
+}
+
+/// 毀損の時刻が期間の中でも、その後に判断時刻がなければ当てられない。比較の表と要約で
+/// 「未適用」と分かるようにする（損失 0 で当てた場合と見分ける）。
+#[test]
+fn exchange_haircut_after_the_last_decision_is_marked_as_not_applied() {
+    let (db, catalog) = setup();
+    // 実行の期間の終わり（JST の 0 時）。最後の判断時刻（足の確定時刻、JST の 9 時）より後
+    let mut cfg = config(&[]);
+    cfg.scenario = exchange("2024-02-28");
+    let mut s = HoldStrategy::new("BTC");
+    let r = run_backtest(&db, &catalog, &mut s, &cfg).unwrap();
+    let table = report::compare_table(db.conn(), &[r.run_id], None).unwrap();
+    assert!(table.contains("（毀損は未適用）"), "{table}");
+    let summary = report::summary(db.conn(), r.run_id).unwrap();
+    assert!(summary.contains("当てていません"), "{summary}");
+
+    // 当てた実行（損失がある）は未適用と出さない
+    let mut cfg = config(&[]);
+    cfg.scenario = exchange("2024-02-10");
+    let mut s = HoldStrategy::new("BTC");
+    let r = run_backtest(&db, &catalog, &mut s, &cfg).unwrap();
+    let table = report::compare_table(db.conn(), &[r.run_id], None).unwrap();
+    assert!(!table.contains("未適用"), "{table}");
+}
+
+/// パラメータ総当たりで期間を分けると、毀損の時刻は両方の期間に入らない。子の実行を作る前に拒否する。
+#[test]
+fn grid_with_split_rejects_an_exchange_haircut_before_running() {
+    let (db, catalog) = setup();
+    let mut cfg = config(&[]);
+    cfg.scenario = exchange("2024-01-10");
+    let spec = GridSpec {
+        combos: vec![StrategyParams::Momentum(MomentumParams {
+            lookback: 3,
+            switch_threshold: dec("0.1"),
+            min_return: dec("0"),
+            cost_aware: true,
+        })],
+        train: TimeRange::new(
+            Timestamp::parse("2024-01-03").unwrap(),
+            Timestamp::parse("2024-01-31").unwrap(),
+        )
+        .unwrap(),
+        test: Some(
+            TimeRange::new(
+                Timestamp::parse("2024-02-01").unwrap(),
+                Timestamp::parse("2024-02-28").unwrap(),
+            )
+            .unwrap(),
+        ),
+    };
+    let e = run_grid(&db, &catalog, &cfg, &spec).unwrap_err();
+    assert!(e.to_string().contains("確認用（test）"), "{e}");
+    let runs: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM runs", [], |x| x.get(0))
+        .unwrap();
+    assert_eq!(runs, 0, "親も子も作らない");
+
+    // 換金割引だけなら（時刻がないので）期間を分けても使える。親の実行にもシナリオを記録する
+    cfg.scenario = delist("0.3");
+    let g = run_grid(&db, &catalog, &cfg, &spec).unwrap();
+    let parent: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT scenario_json FROM runs WHERE run_id = ?1",
+            [g.parent_run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert!(parent.unwrap().contains("delist_haircut"));
 }
