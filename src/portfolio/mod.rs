@@ -419,6 +419,71 @@ impl Portfolio {
         })
     }
 
+    /// 取引所内資産の毀損（ストレスシナリオ、#15）。JPY と売却可能な保有、保全される利回りサービス中の
+    /// 保有を `rate`、保全されない利回りサービス中の保有を `unprotected_rate` の割合で失ったものとする。
+    /// 移送済み（cold）は減らさない。失った JPY と、銘柄ごとの減少（`loss_writeoff`）を返す。
+    /// 減少は途中解約手数料・送金手数料と同じく平均単価を変えず、処分額・実現損益は 0 とする
+    /// （税務上の扱いは要確認、§15）。
+    pub fn apply_exchange_loss(
+        &mut self,
+        rate: Decimal,
+        unprotected_rate: Decimal,
+    ) -> Result<(Decimal, Vec<CostBasisChange>)> {
+        let bad = |r: Decimal| r < Decimal::ZERO || r > Decimal::ONE;
+        if bad(rate) || bad(unprotected_rate) {
+            return Err(Error::Invalid(format!(
+                "毀損の損失率は 0 以上 1 以下にしてください（{rate}、{unprotected_rate}）"
+            )));
+        }
+        let jpy_lost = self.jpy * rate;
+        self.jpy -= jpy_lost;
+        let mut lost: BTreeMap<Asset, Decimal> = BTreeMap::new();
+        for (a, p) in self.positions.iter_mut() {
+            let q = p.qty * rate;
+            if q > Decimal::ZERO {
+                p.qty -= q;
+                *lost.entry(a.clone()).or_default() += q;
+            }
+        }
+        for l in self.lots.iter_mut() {
+            let r = if l.program.protected_on_default {
+                rate
+            } else {
+                unprotected_rate
+            };
+            let q = l.qty * r;
+            if q > Decimal::ZERO {
+                l.qty -= q;
+                let p = self
+                    .positions
+                    .get_mut(&l.asset)
+                    .ok_or_else(|| Error::Invalid(format!("{} を保有していません", l.asset)))?;
+                p.locked_qty -= q;
+                *lost.entry(l.asset.clone()).or_default() += q;
+            }
+        }
+        let mut changes = Vec::new();
+        for (a, q) in lost {
+            let p = self
+                .positions
+                .get(&a)
+                .ok_or_else(|| Error::Invalid(format!("{a} を保有していません")))?;
+            changes.push(CostBasisChange {
+                asset: a.clone(),
+                kind: "loss_writeoff",
+                qty_change: -q,
+                jpy_amount: Decimal::ZERO,
+                qty_after: p.total_qty(),
+                avg_cost_after: p.avg_cost,
+                realized_pnl_jpy: Decimal::ZERO,
+            });
+            if p.total_qty().is_zero() && !self.lots.iter().any(|l| l.asset == a) {
+                self.positions.remove(&a);
+            }
+        }
+        Ok((jpy_lost, changes))
+    }
+
     /// 取引所内の評価額（JPY ＋ 売却可能な保有 ＋ 利回りサービス中の保有）。
     pub fn hot_value(&self, prices: &HashMap<Asset, Decimal>) -> Decimal {
         self.jpy
@@ -589,6 +654,40 @@ mod tests {
         };
         assert_eq!(p.sellable(&prices, min), vec!["ETH".to_string()]);
         assert_eq!(p.hot_value(&prices), dec("400500"));
+    }
+
+    /// 取引所内資産の毀損（#15）: JPY・売却可能な保有・保全される口は rate、保全されない口は
+    /// unprotected_rate の割合で減り、移送済みは減らない。平均単価は変えない。
+    #[test]
+    fn exchange_loss_spares_cold_and_uses_the_unprotected_rate() {
+        let mut p = Portfolio::new(dec("100000"));
+        p.apply_buy("ETH", dec("4"), dec("1000"), Decimal::ZERO)
+            .unwrap();
+        p.apply_buy("BTC", dec("2"), dec("10000"), Decimal::ZERO)
+            .unwrap();
+        p.apply_withdrawal("BTC", dec("1"), Decimal::ZERO).unwrap();
+        p.start_lot(&program(true), dec("1"), LotPurpose::Holding, Timestamp(0))
+            .unwrap();
+        p.start_lot(&program(false), dec("2"), LotPurpose::Holding, Timestamp(0))
+            .unwrap();
+        let jpy = p.jpy;
+        let (jpy_lost, changes) = p.apply_exchange_loss(dec("0.5"), dec("1")).unwrap();
+        assert_eq!(jpy_lost, jpy * dec("0.5"));
+        assert_eq!(p.jpy, jpy * dec("0.5"));
+        // ETH: 売却可能 1 → 0.5、保全される口 1 → 0.5、保全されない口 2 → 0（合計 3 を失う）
+        let eth = &p.positions["ETH"];
+        assert_eq!((eth.qty, eth.locked_qty), (dec("0.5"), dec("0.5")));
+        assert_eq!(eth.avg_cost, dec("1000"), "平均単価は変えない");
+        // BTC: 取引所内 1 → 0.5、移送済み 1 はそのまま
+        let btc = &p.positions["BTC"];
+        assert_eq!((btc.qty, btc.cold_qty), (dec("0.5"), dec("1")));
+        let by: std::collections::HashMap<_, _> = changes
+            .iter()
+            .map(|c| (c.asset.as_str(), (c.kind, c.qty_change, c.qty_after)))
+            .collect();
+        assert_eq!(by["ETH"], ("loss_writeoff", dec("-3"), dec("1")));
+        assert_eq!(by["BTC"], ("loss_writeoff", dec("-0.5"), dec("1.5")));
+        assert!(p.apply_exchange_loss(dec("1.5"), dec("1")).is_err());
     }
 
     fn program(protected: bool) -> YieldProgram {

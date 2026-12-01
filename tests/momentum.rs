@@ -136,6 +136,7 @@ fn config() -> RunConfig {
         event_rule: None,
         anomaly_rule: None,
         tax: None,
+        scenario: None,
     }
 }
 

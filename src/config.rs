@@ -11,8 +11,8 @@ use rust_decimal::Decimal;
 use crate::catalog::YieldKind;
 use crate::domain::{Interval, TimeRange, Timestamp, parse_dec};
 use crate::engine::{
-    AnomalyRule, EventRule, EventRuleMode, ExecModel, FeeMode, OnExit, RunConfig, SweepConfig,
-    TaxConfig, YieldConfig,
+    AnomalyRule, EventRule, EventRuleMode, ExchangeHaircut, ExecModel, FeeMode, OnExit, RunConfig,
+    ScenarioConfig, SweepConfig, TaxConfig, YieldConfig,
 };
 use crate::execution::PriceModel;
 use crate::strategy::Strategy;
@@ -46,8 +46,29 @@ pub struct RunFile {
     /// 段階の切替（#23）。`[strategy]` が最初の段階で、ここに開始日の順に次の段階を並べる
     #[serde(default)]
     pub phases: Vec<PhaseSection>,
-    /// 以下は未実装。指定するとエラーになる。
-    pub scenario: Option<toml::Value>,
+    /// ストレスシナリオ（#15、docs/architecture.md §9.6。バックテストのみ）
+    pub scenario: Option<ScenarioSection>,
+}
+
+/// ストレスシナリオ（#15）。損失率は利用者が決める仮定の値（比率。10 進文字列）。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioSection {
+    /// 廃止時の換金割引: 廃止発表後の売却・強制換金の価格を、この比率だけ下げる
+    pub delist_haircut: Option<String>,
+    /// 取引所内資産の毀損
+    pub exchange_haircut: Option<ExchangeHaircutSection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExchangeHaircutSection {
+    /// 毀損の時刻（JST の日付か RFC 3339）。この時刻以後の最初の判断時刻に当てる
+    pub at: String,
+    /// 取引所内の資産（JPY・売却可能な保有・保全される利回りサービス中の保有）の損失率
+    pub rate: String,
+    /// 保全されない利回りサービス中の保有（貸出中など）の損失率。省略時は rate と同じ
+    pub unprotected_rate: Option<String>,
 }
 
 /// 税額の見込み（#22）。税率は利用者が決める（本ツールは決め打ちの税率を持たない）。
@@ -480,10 +501,35 @@ impl RunFile {
                 })
             })
             .transpose()?;
-        let mut unsupported = Vec::new();
-        if self.scenario.is_some() {
-            unsupported.push("scenario（ストレスシナリオ）".to_string());
-        }
+        let unsupported = Vec::new();
+        let scenario = self
+            .scenario
+            .as_ref()
+            .map(|sc| -> Result<ScenarioConfig> {
+                let c = ScenarioConfig {
+                    delist_haircut: sc.delist_haircut.as_deref().map(parse_dec).transpose()?,
+                    exchange_haircut: sc
+                        .exchange_haircut
+                        .as_ref()
+                        .map(|h| -> Result<ExchangeHaircut> {
+                            let rate = parse_dec(&h.rate)?;
+                            Ok(ExchangeHaircut {
+                                at: Timestamp::parse(&h.at)?,
+                                rate,
+                                unprotected_rate: h
+                                    .unprotected_rate
+                                    .as_deref()
+                                    .map(parse_dec)
+                                    .transpose()?
+                                    .unwrap_or(rate),
+                            })
+                        })
+                        .transpose()?,
+                };
+                c.validate(&exec_model, &range)?;
+                Ok(c)
+            })
+            .transpose()?;
         let event_rule = self
             .event_rule
             .as_ref()
@@ -552,6 +598,7 @@ impl RunFile {
                     Ok(c)
                 })
                 .transpose()?,
+            scenario,
         })
     }
 
@@ -916,10 +963,44 @@ delist_slippage_rate = "0.02"
     }
 
     #[test]
-    fn unsupported_sections_are_reported() {
-        let y = format!("{BASE}\n[scenario]\nkind = \"exchange_haircut\"\n");
+    fn scenario_section_is_parsed_and_validated() {
+        let y = format!(
+            "{BASE}\n[scenario]\ndelist_haircut = \"0.3\"\n\n[scenario.exchange_haircut]\nat = \"2024-01-15\"\nrate = \"0.5\"\n"
+        );
         let cfg = RunFile::parse(&y).unwrap().to_run_config(None).unwrap();
-        assert_eq!(cfg.unsupported.len(), 1);
+        let sc = cfg.scenario.unwrap();
+        assert_eq!(sc.delist_haircut, Some(crate::domain::dec("0.3")));
+        let h = sc.exchange_haircut.unwrap();
+        assert_eq!(h.at, Timestamp::parse("2024-01-15").unwrap());
+        // 保全されない資産の損失率は、省略すれば rate と同じ
+        assert_eq!(
+            (h.rate, h.unprotected_rate),
+            (crate::domain::dec("0.5"), crate::domain::dec("0.5"))
+        );
+        assert!(cfg.unsupported.is_empty());
+
+        let bad = |extra: &str| {
+            RunFile::parse(&format!("{BASE}\n{extra}"))
+                .unwrap()
+                .to_run_config(None)
+                .unwrap_err()
+                .to_string()
+        };
+        // 何も指定しない・損失率が範囲外・時刻が期間の外
+        assert!(bad("[scenario]\n").contains("delist_haircut か exchange_haircut"));
+        assert!(bad("[scenario]\ndelist_haircut = \"1\"\n").contains("1 未満"));
+        assert!(
+            bad("[scenario.exchange_haircut]\nat = \"2024-01-15\"\nrate = \"1.5\"\n")
+                .contains("0 以上 1 以下")
+        );
+        assert!(
+            bad("[scenario.exchange_haircut]\nat = \"2024-03-01\"\nrate = \"0.5\"\n")
+                .contains("期間")
+        );
+        // 換金割引と、半スプレッド・廃止時の滑りの合計が 1 以上
+        assert!(bad("[scenario]\ndelist_haircut = \"0.99\"\n").contains("合計は 1 未満"));
+        // 知らない項目
+        assert!(RunFile::parse(&format!("{BASE}\n[scenario]\nkind = \"x\"\n")).is_err());
     }
 
     #[test]

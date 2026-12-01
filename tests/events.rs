@@ -186,6 +186,7 @@ fn config(event_rule: Option<EventRule>, anomaly_rule: Option<AnomalyRule>) -> R
         event_rule,
         anomaly_rule,
         tax: None,
+        scenario: None,
     }
 }
 
@@ -643,7 +644,7 @@ fn report_and_compare_show_rules_and_event_split() {
     let csv = String::from_utf8(csv).unwrap();
     assert!(
         csv.lines().next().unwrap().ends_with(
-            "event_rule_json,anomaly_rule_json,skipped_event,skipped_anomaly,skipped_data"
+            "event_rule_json,anomaly_rule_json,skipped_event,skipped_anomaly,skipped_data,scenario_json,scenario_loss_jpy"
         )
     );
 }

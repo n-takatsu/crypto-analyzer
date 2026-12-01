@@ -167,6 +167,9 @@ enum Command {
         /// この実行と同じ条件で、予定イベント・異常な値動きのルールだけが異なる実行も並べる
         #[arg(long)]
         rule_peers_of: Option<i64>,
+        /// この実行と同じ条件で、ストレスシナリオ（scenario）だけが異なる実行も並べる
+        #[arg(long)]
+        scenario_peers_of: Option<i64>,
         /// この親の実行（パラメータ総当たり・複数パターンの比較）に紐づく実行も並べる
         #[arg(long)]
         children_of: Option<i64>,
@@ -840,6 +843,7 @@ fn run(cli: Cli) -> Result<()> {
             mut runs,
             peers_of,
             rule_peers_of,
+            scenario_peers_of,
             children_of,
             out,
             haircut,
@@ -866,6 +870,9 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(base) = rule_peers_of {
                 runs.extend(report::rule_peers(db.conn(), base)?);
             }
+            if let Some(base) = scenario_peers_of {
+                runs.extend(report::scenario_peers(db.conn(), base)?);
+            }
             if let Some(parent) = children_of {
                 runs.extend(report::children_of(db.conn(), parent)?);
             }
@@ -874,7 +881,7 @@ fn run(cli: Cli) -> Result<()> {
             runs.retain(|r| seen.insert(*r));
             if runs.is_empty() {
                 bail!(
-                    "--run・--peers-of・--rule-peers-of・--children-of のいずれかで比較する実行を指定してください"
+                    "--run・--peers-of・--rule-peers-of・--scenario-peers-of・--children-of のいずれかで比較する実行を指定してください"
                 );
             }
             print!("{}", report::compare_table(db.conn(), &runs, h)?);

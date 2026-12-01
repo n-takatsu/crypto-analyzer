@@ -173,6 +173,7 @@ fn config(initial: &str, to_day: i64) -> RunConfig {
         event_rule: None,
         anomaly_rule: None,
         tax: None,
+        scenario: None,
     }
 }
 

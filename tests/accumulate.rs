@@ -154,6 +154,7 @@ fn config() -> RunConfig {
         event_rule: None,
         anomaly_rule: None,
         tax: Some(TaxConfig::flat(dec("0.2"))),
+        scenario: None,
     }
 }
 

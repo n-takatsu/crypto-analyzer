@@ -453,6 +453,10 @@ pub struct CompareRow {
     pub cold_jpy: Option<Decimal>,
     /// 取引所破綻を仮定した評価額（損失率を指定したときだけ）。
     pub after_failure_jpy: Option<Decimal>,
+    /// ストレスシナリオの設定（`runs.scenario_json`、#15）。
+    pub scenario_json: Option<String>,
+    /// シナリオで発生させた損失の合計（`scenario_events.jpy_value_lost`）。
+    pub scenario_loss_jpy: Decimal,
 }
 
 impl CompareRow {
@@ -464,6 +468,11 @@ impl CompareRow {
             _ if m.fee_exchange != m.exchange => format!("{} の体系", m.fee_exchange),
             _ => "履歴".to_string(),
         }
+    }
+
+    /// ストレスシナリオの表示（使っていなければ "-"）。
+    pub fn scenario_label(&self) -> String {
+        scenario_label(self.scenario_json.as_deref())
     }
 
     /// 予定イベント・異常な値動きのルールの表示（使っていなければ "-"）。
@@ -508,11 +517,24 @@ pub fn compare_rows(
         };
         let after_failure_jpy =
             haircut.and_then(|h| value_after_exchange_failure(&m, h.protected, h.unprotected));
+        let scenario_json: Option<String> = conn.query_row(
+            "SELECT scenario_json FROM runs WHERE run_id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let mut scenario_loss_jpy = Decimal::ZERO;
+        let mut stmt =
+            conn.prepare("SELECT jpy_value_lost FROM scenario_events WHERE run_id = ?1")?;
+        for v in stmt.query_map([id], |r| r.get::<_, String>(0))? {
+            scenario_loss_jpy += parse_dec(&v?)?;
+        }
         out.push(CompareRow {
             metrics: m,
             status,
             cold_jpy,
             after_failure_jpy,
+            scenario_json,
+            scenario_loss_jpy,
         });
     }
     Ok(out)
@@ -565,6 +587,112 @@ pub fn children_of(conn: &Connection, parent: i64) -> Result<Vec<i64>> {
     Ok(ids)
 }
 
+/// ストレスシナリオ（`runs.scenario_json`）の表示（使っていなければ "-"）。
+pub fn scenario_label(json: Option<&str>) -> String {
+    let Some(v) = json.and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok()) else {
+        return "-".to_string();
+    };
+    let rate = |x: &serde_json::Value| {
+        x.as_str()
+            .and_then(|s| crate::domain::parse_dec(s).ok())
+            .map(|v| format!("{}%", (v * Decimal::ONE_HUNDRED).round_dp(2).normalize()))
+            .unwrap_or_else(|| "?".into())
+    };
+    let mut parts = Vec::new();
+    if let Some(x) = v.get("delist_haircut") {
+        parts.push(format!("換金割引 {}", rate(x)));
+    }
+    if let Some(h) = v.get("exchange_haircut") {
+        parts.push(format!(
+            "毀損 {} {}（保全されない分 {}）",
+            h.get("at").and_then(|a| a.as_str()).unwrap_or("?"),
+            rate(&h["rate"]),
+            rate(&h["unprotected_rate"])
+        ));
+    }
+    parts.join("＋")
+}
+
+/// ストレスシナリオ（#15）の要約。シナリオのない実行では空。
+fn scenario_lines(conn: &Connection, run_id: i64) -> Result<String> {
+    let json: Option<String> = conn.query_row(
+        "SELECT scenario_json FROM runs WHERE run_id = ?1",
+        [run_id],
+        |r| r.get(0),
+    )?;
+    let Some(json) = json else {
+        return Ok(String::new());
+    };
+    let label = scenario_label(Some(&json));
+    let mut stmt = conn.prepare(
+        "SELECT ts, kind, asset, jpy_value_lost, note FROM scenario_events WHERE run_id = ?1
+         ORDER BY ts, scenario_event_id",
+    )?;
+    let rows = stmt
+        .query_map([run_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut total = Decimal::ZERO;
+    let mut lines = String::new();
+    for (ts, kind, asset, v, note) in rows {
+        let v = parse_dec(&v)?;
+        total += v;
+        let what = match kind.as_str() {
+            "delist_haircut" => format!("換金割引 {}", asset.unwrap_or_default()),
+            _ => "取引所内資産の毀損".to_string(),
+        };
+        lines.push_str(&format!(
+            "  {} {what}: {}{}\n",
+            crate::domain::Timestamp(ts).to_jst_string(),
+            yen(v),
+            note.map(|n| format!("（{n}）")).unwrap_or_default()
+        ));
+    }
+    Ok(format!(
+        "ストレスシナリオ {label}: 仮定の損失の合計 {}（損失率は設定した仮定の値）\n{lines}",
+        yen(total)
+    ))
+}
+
+/// ストレスシナリオ（`runs.scenario_json`）だけが異なる実行を探す（基準の実行を含め、実行 ID の順、#15）。
+/// 取引所・手数料の当て方・約定モデル・銘柄リスト・戦略・パラメータ・期間・足の間隔・元手・移送と利回りサービス・
+/// 予定イベントと異常な値動きのルールが同じ実行を並べる。総当たりの親の実行は含めない。
+pub fn scenario_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
+    let found: Option<i64> = conn
+        .query_row("SELECT run_id FROM runs WHERE run_id = ?1", [run_id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if found.is_none() {
+        return Err(Error::NotFound(format!("実行 {run_id}")));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT p.run_id FROM runs p JOIN runs b ON b.run_id = ?1
+         WHERE p.exchange = b.exchange AND p.fee_mode = b.fee_mode
+           AND p.fee_exchange IS b.fee_exchange AND p.fee_override_json IS b.fee_override_json
+           AND p.exec_model_json = b.exec_model_json AND p.watchlist_id IS b.watchlist_id
+           AND p.strategy = b.strategy AND p.params_json = b.params_json
+           AND p.data_from IS b.data_from AND p.data_to IS b.data_to AND p.interval = b.interval
+           AND p.initial_jpy = b.initial_jpy
+           AND p.sweep_json IS b.sweep_json AND p.yield_json IS b.yield_json
+           AND p.market_events_digest IS b.market_events_digest
+           AND p.event_rule_json IS b.event_rule_json AND p.anomaly_rule_json IS b.anomaly_rule_json
+           AND p.mode = b.mode AND p.strategy NOT LIKE 'grid:%' AND p.strategy NOT LIKE 'set:%'
+         ORDER BY p.run_id",
+    )?;
+    let ids = stmt
+        .query_map([run_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(ids)
+}
+
 /// 予定イベント・異常な値動きのルールだけが異なる実行を探す（基準の実行を含め、実行 ID の順）。
 /// 取引所・手数料の当て方・約定モデル・銘柄リスト・戦略・パラメータ・期間・足の間隔・元手・移送と利回りサービスの設定が
 /// 同じ実行を並べる（docs/architecture.md §13.2、§13.3）。総当たりの親の実行は含めない。
@@ -605,7 +733,7 @@ pub fn compare_table(
 ) -> Result<String> {
     let rows = compare_rows(conn, run_ids, haircut)?;
     let mut s = String::from(
-        "実行 | 状態 | 取引所 | 手数料 | 戦略 | 移し先 | ルール | 最終評価額 | 損益率 | BTC保有との差 | 最大DD | 約定 | 手数料合計 | 滑り | うち移送済み | うち保全されない分 | 報酬・貸借料 | 動けなかった判断 | ルールで見送り",
+        "実行 | 状態 | 取引所 | 手数料 | 戦略 | 移し先 | ルール | シナリオ | 最終評価額 | 損益率 | BTC保有との差 | 最大DD | 約定 | 手数料合計 | 滑り | うち移送済み | うち保全されない分 | 報酬・貸借料 | 動けなかった判断 | ルールで見送り | シナリオの損失",
     );
     if let Some(h) = haircut {
         s.push_str(&format!(
@@ -619,7 +747,7 @@ pub fn compare_table(
     for r in &rows {
         let m = &r.metrics;
         s.push_str(&format!(
-            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
             m.run_id,
             r.status,
             m.exchange,
@@ -627,6 +755,7 @@ pub fn compare_table(
             m.strategy,
             m.sweep_destination.as_deref().unwrap_or("-"),
             r.rule_label(),
+            r.scenario_label(),
             opt(m.final_total_jpy),
             m.total_return.map(pct).unwrap_or_else(|| "-".into()),
             m.diff_vs("hold:BTC")
@@ -640,7 +769,12 @@ pub fn compare_table(
             opt(m.final_unprotected_jpy),
             yen(m.staking_income_jpy + m.lending_income_jpy),
             m.blocked,
-            m.skipped_event + m.skipped_anomaly
+            m.skipped_event + m.skipped_anomaly,
+            if r.scenario_json.is_some() {
+                yen(r.scenario_loss_jpy)
+            } else {
+                "-".into()
+            }
         ));
         if haircut.is_some() {
             s.push_str(&format!(" | {}", opt(r.after_failure_jpy)));
@@ -651,6 +785,9 @@ pub fn compare_table(
     s.push_str("※ 状態が finished 以外の実行は、途中で止まった時点の評価額です。\n");
     if haircut.is_some() {
         s.push_str("※ 破綻を仮定した評価額は、最終時点の内訳に損失率を当てた参考値です。\n");
+    }
+    if rows.iter().any(|r| r.scenario_json.is_some()) {
+        s.push_str("※ シナリオは、実行の途中で仮定の損失（換金割引・取引所内資産の毀損）を発生させた実行です。損失率は設定した仮定の値です。\n");
     }
     s.push_str("※ 本ツールは投資助言を行いません。結果は検証用の参考値です。\n");
     Ok(s)
@@ -694,6 +831,8 @@ pub fn compare_csv<W: Write>(
         "skipped_event",
         "skipped_anomaly",
         "skipped_data",
+        "scenario_json",
+        "scenario_loss_jpy",
     ])?;
     let d = |v: Option<Decimal>| v.map(|x| x.normalize().to_string()).unwrap_or_default();
     for r in &rows {
@@ -727,6 +866,12 @@ pub fn compare_csv<W: Write>(
             m.skipped_event.to_string(),
             m.skipped_anomaly.to_string(),
             m.skipped_data.to_string(),
+            r.scenario_json.clone().unwrap_or_default(),
+            if r.scenario_json.is_some() {
+                d(Some(r.scenario_loss_jpy))
+            } else {
+                String::new()
+            },
         ])?;
     }
     w.flush()?;
@@ -860,6 +1005,7 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
             m.skipped_anomaly
         ));
     }
+    s.push_str(&scenario_lines(conn, run_id)?);
     if let Some(t) = tax::estimate(conn, run_id)? {
         s.push_str(&format!(
             "税額の見込み（設定の税率 {}、移動平均法）: 売却済みの実現損益 {}、保有の含み益 {}（評価額 {} − 取得価額 {}）\n",

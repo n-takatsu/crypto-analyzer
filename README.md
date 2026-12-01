@@ -46,6 +46,9 @@ target/release/crypto-analyzer export --run 1 --table equity_snapshots --out equ
 # 6. 実行を並べて比較する（例: 利確分の移し先を外部ウォレットと貸出で変えた 2 回）
 target/release/crypto-analyzer compare --run 1 --run 2 --haircut 0 --unprotected-haircut 1
 
+#    最悪の場合を仮定した実行（[scenario]、設定例の末尾）と、シナリオのない実行を並べる（損失率は仮定の値）
+target/release/crypto-analyzer compare --scenario-peers-of 1
+
 # 7. 取引所だけを変えた実行を並べる（GMOコインの条件ファイル・ローソク足を用意してから）
 target/release/crypto-analyzer catalog import examples/catalog.gmocoin.template.toml   # 「要確認」を記入してから
 target/release/crypto-analyzer fetch --exchange gmocoin --pair btc_jpy --interval 1day --from 2024-01-01 --to 2025-01-01
@@ -231,4 +234,6 @@ http://127.0.0.1:8001/crypto-analyzer/vs_benchmark?run_id=3#g.mark=line&g.x_colu
 - 実装済み（#31）: 常駐運用（`paper --state-file` での自動再開、実行のロックによる二重起動の防止、Docker・systemd の例）、データベースのバックアップ・写しの確認・復元（`db backup`・`db check-backup`・`db restore`）
 - 実装済み（#16）: Datasette での閲覧（`viewer/serve.py`、`127.0.0.1` だけ・読み取り専用。画面のクエリ `viewer/queries/`）、別の PC から SSH のポート転送で見る手順
 - 実装済み（#27）: 判断時刻が抜けたとき（デモの中断・足の欠け）の積立は、再開した期間の 1 回分だけ入金・購入し残りは見送る扱いに揃えた。逆張りの保有の上限は既定で時間（足の本数）で数える（`hold_basis = "decisions"` で判断の回数）
-- 予定: ストレスシナリオ（#15）、閲覧ツールの選定と接続（#16）、評価分析の統計と係数の提案（#20）
+- 実装済み（#36）: 入金のある実行で、ビュー（実行の要約・日次損益・市場イベントの切り分け）の損益・損益率に入金額を入れない（スキーマ v2）
+- 実装済み（#15）: ストレスシナリオ（`[scenario]`。廃止時の換金割引、取引所内資産の毀損。移送済みの BTC は減らない。比較基準にも同じシナリオを当てる。バックテストのみ）、シナリオだけを変えた実行の比較（`compare --scenario-peers-of`）
+- 予定: 評価分析の統計と係数の提案（#20）

@@ -157,6 +157,7 @@ fn insert_parent(db: &Db, catalog: &Catalog, candidates: &[Candidate], mode: &st
             anomaly_rule_json: None,
             market_events_digest: None,
             tax_json: None,
+            scenario_json: None,
             conditions_digest: None,
             initial_jpy: first.initial_jpy,
             code_version: first.code_version.as_deref(),
@@ -329,6 +330,9 @@ pub fn run_paper_set(
     mut opts: PaperOptions<'_>,
 ) -> Result<SetResult> {
     validate_candidates(candidates)?;
+    for c in candidates.iter() {
+        super::reject_scenario_in_paper(&c.cfg)?;
+    }
     let first = &candidates[0].cfg;
     for (what, ex) in [
         ("ローソク足", opts.candles.exchange()),
