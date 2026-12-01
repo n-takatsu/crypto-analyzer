@@ -18,6 +18,7 @@ use crypto_analyzer::daemon;
 use crypto_analyzer::domain::{Interval, TimeRange, Timestamp, parse_dec};
 use crypto_analyzer::engine::grid::run_grid;
 use crypto_analyzer::engine::set::{Candidate, SetResult, run_backtest_set, run_paper_set};
+use crypto_analyzer::engine::walk_forward;
 use crypto_analyzer::engine::{
     PaperOptions, ResumeOptions, RunConfig, resume_paper, run_backtest, run_paper,
 };
@@ -147,6 +148,22 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// 評価分析（ウォークフォワード）: 期間をずらしながら探索用の期間で係数を選び、直後の確認用の期間の
+    /// 成績を見る。直近の探索用の期間で選んだ係数を、根拠と注意書きとともに示す
+    ///
+    /// 推定は過去のデータからの計算で、将来の成績を保証せず、投資助言でもありません。
+    /// 動いているデモの設定は変えません（書き出した設定で利用者が起動し直します）。
+    Evaluate {
+        /// [grid]（候補）と [walk_forward]（期間・基準）を含む実行設定ファイル（TOML）
+        #[arg(long)]
+        config: PathBuf,
+        /// 窓ごとの結果を CSV でも出力する
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// 提案した係数で実行設定ファイルを書き出す（新しいファイル。既にあれば書かない）
+        #[arg(long)]
+        write_config: Option<PathBuf>,
+    },
     /// 実行結果の要約を表示する（総当たりの親の実行なら組み合わせの一覧）
     Report {
         #[arg(long)]
@@ -211,6 +228,12 @@ enum Command {
         /// 結果を CSV でも出力する（新しいファイルとして作る。既にあるファイルには書き出さない）
         #[arg(long)]
         out: Option<PathBuf>,
+        /// デモの中断した区間を除いた指標も並べる（評価額・損益は区間を含めた実際の値のまま）
+        #[arg(long)]
+        exclude_gaps: bool,
+        /// 実績の下限（日数）。指標に使った日数が足りなければ「実績不足」と示す
+        #[arg(long)]
+        min_days: Option<usize>,
     },
     /// 実行結果を CSV で出力する
     Export {
@@ -786,6 +809,74 @@ fn run(cli: Cli) -> Result<()> {
                 eprintln!("{n} 行を {} に出力しました", path.display());
             }
         }
+        Command::Evaluate {
+            config,
+            out,
+            write_config,
+        } => {
+            let db = Db::open(&cli.db)?;
+            let text = std::fs::read_to_string(&config)
+                .with_context(|| format!("{} を読めません", config.display()))?;
+            let file = RunFile::parse(&text)?;
+            let cfg =
+                file.to_run_config(option_env!("CRYPTO_ANALYZER_GIT_HASH").map(str::to_string))?;
+            let catalog = Catalog::load(db.conn())?;
+            let spec = file.walk_forward_spec(|| {
+                walk_forward::data_range(&db, &catalog, &cfg.exchange, cfg.interval, &cfg.watchlist)
+            })?;
+            // 書き出し先は実行の前に確かめる（長い評価の後で書けないと分からないように）
+            if let Some(path) = &write_config
+                && path.exists()
+            {
+                bail!(
+                    "{} は既にあります。提案は新しいファイルに書き出します（上書きしません）",
+                    path.display()
+                );
+            }
+            let windows = spec.windows()?;
+            eprintln!(
+                "{} 通りの組み合わせを、窓 {} 件（提案の窓を含む）で実行します（実行 {} 回）",
+                spec.combos.len(),
+                windows.len(),
+                spec.combos.len()
+                    * windows
+                        .iter()
+                        .map(|w| 1 + usize::from(w.test.is_some()))
+                        .sum::<usize>()
+            );
+            let parent = walk_forward::run_walk_forward(&db, &catalog, &cfg, &spec)?;
+            print!(
+                "{}",
+                report::walk_forward::walk_forward_table(db.conn(), parent)?
+            );
+            if let Some(path) = out {
+                let f = File::create(&path)
+                    .with_context(|| format!("{} を作成できません", path.display()))?;
+                let n = report::walk_forward::walk_forward_csv(db.conn(), parent, f)?;
+                eprintln!("{n} 行を {} に出力しました", path.display());
+            }
+            if let Some(path) = write_config {
+                let r = report::walk_forward::walk_forward_report(db.conn(), parent)?;
+                let Some(i) = r.proposal.selected else {
+                    bail!("評価の基準に合う組み合わせがなかったため、設定ファイルは書き出しません");
+                };
+                let header = proposal_header(&file, &r, i, &config);
+                let out_text =
+                    crypto_analyzer::config::proposed_config(&text, &r.params[i], &header)?;
+                // 書き出しは新しいファイルとして作る（途中で同じ名前のファイルができていても上書きしない）
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .with_context(|| format!("{} を作成できません", path.display()))?;
+                f.write_all(out_text.as_bytes())?;
+                eprintln!(
+                    "提案した係数で {} を書き出しました（反映の記録は先頭の注釈）。動いているデモには反映しません",
+                    path.display()
+                );
+            }
+        }
         Command::Report { run, total_average } => {
             let db = Db::open(&cli.db)?;
             let strategy: String = db
@@ -796,6 +887,13 @@ fn run(cli: Cli) -> Result<()> {
                 .with_context(|| format!("実行 {run} が見つかりません"))?;
             if strategy.starts_with("grid:") {
                 print!("{}", report::grid_table(db.conn(), run)?);
+                return Ok(());
+            }
+            if strategy.starts_with("wf:") {
+                print!(
+                    "{}",
+                    report::walk_forward::walk_forward_table(db.conn(), run)?
+                );
                 return Ok(());
             }
             if strategy.starts_with("set:") {
@@ -901,6 +999,8 @@ fn run(cli: Cli) -> Result<()> {
             levels,
             sort,
             out,
+            exclude_gaps,
+            min_days,
         } => {
             let db = Db::open(&cli.db)?;
             if let Some(parent) = children_of {
@@ -925,6 +1025,8 @@ fn run(cli: Cli) -> Result<()> {
                 bucket_by: report::risk::RiskMeasure::parse(&bucket_by)?,
                 levels,
                 sort: report::risk::RiskSort::parse(&sort)?,
+                exclude_gaps,
+                min_days,
             };
             print!("{}", report::risk::risk_table(db.conn(), &runs, &opts)?);
             if let Some(path) = out {
@@ -1072,4 +1174,62 @@ fn print_check(c: &storage::backup::Check) {
         c.schema_version
             .map_or("不明".to_string(), |v| format!("v{v}"))
     );
+}
+
+/// 提案から書き出す設定ファイルの先頭に付ける、反映の記録（元の係数・日時・根拠・注意書き）。
+fn proposal_header(
+    file: &RunFile,
+    r: &report::walk_forward::WalkForwardReport,
+    i: usize,
+    source: &std::path::Path,
+) -> String {
+    let original = file
+        .build_strategy()
+        .map(|s| s.params().to_string())
+        .unwrap_or_else(|_| "-".into());
+    let opt = |v: Option<Decimal>| v.map(report::pct).unwrap_or_else(|| "-".into());
+    let train = r.proposal.train;
+    let mut h = vec![
+        "評価分析（evaluate、#20）の提案から書き出した実行設定".to_string(),
+        format!(
+            "書き出した日時: {}",
+            Timestamp(chrono::Utc::now().timestamp_millis()).to_jst_string()
+        ),
+        format!("元の設定ファイル: {}", source.display()),
+        format!("元の係数: {original}"),
+        format!("反映した係数: {}", r.params[i]),
+        format!(
+            "根拠: 評価分析の実行 {}（crypto-analyzer report --run {} で確認できる）",
+            r.parent_run_id, r.parent_run_id
+        ),
+        format!(
+            "  評価の基準: {}{}",
+            r.criterion.label(),
+            r.max_drawdown
+                .map(|d| format!("（最大ドローダウン {} 以内）", report::pct(d)))
+                .unwrap_or_default()
+        ),
+        format!(
+            "  直近の探索用の期間 {} 〜 {} の成績: 損益率 {}、最大ドローダウン {}",
+            train.from.to_jst_string(),
+            train.to.to_jst_string(),
+            opt(r.proposal.train_score.and_then(|s| s.0)),
+            opt(r.proposal.train_score.map(|s| s.1))
+        ),
+        format!(
+            "  確認用の期間のある窓 {} 件のうちこの係数が選ばれた窓 {} 件、確認用の期間をつないだ損益率 {}",
+            r.windows.len(),
+            r.proposal_support(),
+            opt(r.chained_test_return())
+        ),
+        format!(
+            "  試した組み合わせ {} 件、探索用と確認用の損益率の差の平均 {}",
+            r.params.len(),
+            opt(r.mean_train_test_gap())
+        ),
+        "注意: 過去のデータから計算した推定値で、将来の成績を保証しません。投資助言ではありません。".to_string(),
+        "動いているデモには反映していません。この設定で利用者が起動し直してください。".to_string(),
+    ];
+    h.retain(|l| !l.is_empty());
+    h.join("\n")
 }

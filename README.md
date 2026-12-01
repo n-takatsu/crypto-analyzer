@@ -39,6 +39,10 @@ target/release/crypto-analyzer backtest --config run.local.toml
 # 4'. モメンタム・ローテーションのパラメータ総当たり（設定例: examples/grid.momentum.example.toml）
 target/release/crypto-analyzer grid --config grid.local.toml --out grid.csv
 
+# 4''. 評価分析: 期間をずらしながら係数を選び、確認用の期間の成績を見る（設定例: examples/walk_forward.momentum.example.toml）
+#      直近の期間で選んだ係数で、新しい実行設定ファイルを書き出せる（推定であり推奨ではない。動いているデモには反映しない）
+target/release/crypto-analyzer evaluate --config wf.local.toml --out wf.csv --write-config run.proposed.local.toml
+
 # 5. 結果を見る・CSV で出す
 target/release/crypto-analyzer report --run 1 --total-average
 target/release/crypto-analyzer export --run 1 --table equity_snapshots --out equity.csv
@@ -236,4 +240,4 @@ http://127.0.0.1:8001/crypto-analyzer/vs_benchmark?run_id=3#g.mark=line&g.x_colu
 - 実装済み（#27）: 判断時刻が抜けたとき（デモの中断・足の欠け）の積立は、再開した期間の 1 回分だけ入金・購入し残りは見送る扱いに揃えた。逆張りの保有の上限は既定で時間（足の本数）で数える（`hold_basis = "decisions"` で判断の回数）
 - 実装済み（#36）: 入金のある実行で、ビュー（実行の要約・日次損益・市場イベントの切り分け）の損益・損益率に入金額を入れない（スキーマ v2）
 - 実装済み（#15）: ストレスシナリオ（`[scenario]`。廃止時の換金割引、取引所内資産の毀損。移送済みの BTC は減らない。比較基準にも同じシナリオを当てる。バックテストのみ）、シナリオだけを変えた実行の比較（`compare --scenario-peers-of`）
-- 予定: 評価分析の統計と係数の提案（#20）
+- 実装済み（#20）: 評価分析（`evaluate`。ウォークフォワードで探索用の期間ごとに係数を選び直後の確認用の期間の成績を見る、組み合わせごとの成績のばらつき、直近の探索用の期間での係数の推定と根拠・安定性・過剰適合の目安、提案から実行設定を書き出す `--write-config`）、デモの中断した区間を除いた指標と実績の下限（`risk --exclude-gaps --min-days`）。推定は過去のデータからの計算で、推奨ではない

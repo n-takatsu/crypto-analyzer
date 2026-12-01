@@ -8,6 +8,7 @@ pub mod config;
 pub mod grid;
 pub mod rules;
 pub mod set;
+pub mod walk_forward;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;

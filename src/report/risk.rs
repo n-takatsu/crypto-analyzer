@@ -43,6 +43,9 @@ pub struct RunRisk {
     /// 直近 `window_days` 日（JST の暦日。指定したときだけ）。
     pub recent: Option<RiskStats>,
     pub window_days: Option<usize>,
+    /// デモの中断した区間（`run_gaps`）を除いた期間全体の指標（除くよう指定したときだけ、#20）。
+    /// 中断をまたぐ日の損益率を数えず、残りの日の損益率をつないで求める。`days` は残った日数。
+    pub excluding_gaps: Option<RiskStats>,
 }
 
 /// JST の日付（UNIX 時刻を JST に換算した日の通し番号）。
@@ -54,6 +57,8 @@ fn jst_day(t: Timestamp) -> i64 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DayPoint {
     day: i64,
+    /// その日最後の記録の時刻（UTC ms）。中断した区間との重なりを見るのに使う。
+    ts: i64,
     /// その日最後の評価額と、元手と入金の累計。
     value: Decimal,
     deposited: Decimal,
@@ -66,6 +71,7 @@ impl DayPoint {
     fn start(initial: Decimal) -> Self {
         DayPoint {
             day: i64::MIN,
+            ts: i64::MIN,
             value: initial,
             deposited: initial,
             index: Decimal::ONE,
@@ -104,6 +110,7 @@ fn daily_totals(
         twr.push(value, deposited, pre.as_deref().map(parse_dec).transpose()?);
         let p = DayPoint {
             day,
+            ts,
             value,
             deposited,
             index: twr.index(),
@@ -150,6 +157,12 @@ fn stats(start: DayPoint, points: &[DayPoint]) -> RiskStats {
     {
         s.total_return = Some(last.index / start.index - Decimal::ONE);
     }
+    dispersion(&mut s, &returns);
+    s
+}
+
+/// 日次の損益率の標準偏差（標本）と下方偏差を `s` に入れる。
+fn dispersion(s: &mut RiskStats, returns: &[Decimal]) {
     let n = Decimal::from(returns.len());
     if returns.len() >= 2 {
         let mean = returns.iter().sum::<Decimal>() / n;
@@ -169,6 +182,43 @@ fn stats(start: DayPoint, points: &[DayPoint]) -> RiskStats {
             / n;
         s.downside_deviation = down.sqrt();
     }
+}
+
+/// デモの中断した区間（`(中断前の最後の判断時刻, 再開して最初の判断時刻)`、UTC ms）を除いた指標。
+/// 前の日の最後の記録からその日の最後の記録までの間が区間と重なる日の損益率は数えず、残りの日の
+/// 損益率をつないで損益率・最大ドローダウンを求める（中断中の値動きを戦略の成績に数えない）。
+/// `days` は数えた日の数。
+fn stats_excluding_gaps(start: DayPoint, points: &[DayPoint], gaps: &[(i64, i64)]) -> RiskStats {
+    let mut s = RiskStats {
+        max_drawdown: (!points.is_empty()).then_some(Decimal::ZERO),
+        ..Default::default()
+    };
+    let mut returns = Vec::with_capacity(points.len());
+    let mut prev = start;
+    let (mut idx, mut peak) = (Decimal::ONE, Decimal::ONE);
+    for &p in points {
+        let overlaps = gaps.iter().any(|&(f, t)| f < p.ts && t > prev.ts);
+        if !overlaps && prev.index > Decimal::ZERO {
+            let r = p.index / prev.index - Decimal::ONE;
+            let pnl = (p.value - p.deposited) - (prev.value - prev.deposited);
+            returns.push(r);
+            if s.worst_day_return.is_none_or(|w| r < w) {
+                s.worst_day_return = Some(r);
+                s.worst_day_jpy = Some(pnl);
+            }
+            idx *= Decimal::ONE + r;
+            peak = peak.max(idx);
+            if let Some(dd) = s.max_drawdown.as_mut() {
+                *dd = (*dd).max((peak - idx) / peak);
+            }
+        }
+        prev = p;
+    }
+    s.days = returns.len();
+    if !points.is_empty() {
+        s.total_return = Some(idx - Decimal::ONE);
+    }
+    dispersion(&mut s, &returns);
     s
 }
 
@@ -194,6 +244,7 @@ pub fn run_risk(
     run_id: i64,
     as_of: Option<Timestamp>,
     window_days: Option<usize>,
+    exclude_gaps: bool,
 ) -> Result<RunRisk> {
     let initial: Option<String> = conn
         .query_row(
@@ -210,11 +261,23 @@ pub fn run_risk(
         let end = as_of.map(jst_day).or_else(|| daily.last().map(|p| p.day));
         window_stats(initial, &daily, end, n)
     });
+    let excluding_gaps = if exclude_gaps {
+        let gaps = super::gaps::gap_summary(conn, run_id, as_of.map(|t| t.ms()))?;
+        let ranges: Vec<(i64, i64)> = gaps.gaps.iter().map(|g| (g.from.ms(), g.to.ms())).collect();
+        Some(stats_excluding_gaps(
+            DayPoint::start(initial),
+            &daily,
+            &ranges,
+        ))
+    } else {
+        None
+    };
     Ok(RunRisk {
         run_id,
         all,
         recent,
         window_days: window_days.filter(|n| *n > 0),
+        excluding_gaps,
     })
 }
 
@@ -308,6 +371,11 @@ pub struct RiskOptions {
     pub bucket_by: RiskMeasure,
     pub levels: Vec<Decimal>,
     pub sort: RiskSort,
+    /// デモの中断した区間を除いた指標も出すか（#20）。最終評価額・損益（円）は区間を含めた実際の値のまま。
+    pub exclude_gaps: bool,
+    /// 実績の下限（日数）。指標に使った日数（中断を除くなら除いた後の日数）がこれに足りなければ
+    /// 「実績不足」と示す。下限は利用者が決める（既定値は持たない）。
+    pub min_days: Option<usize>,
 }
 
 /// 比較表の 1 行。
@@ -336,6 +404,21 @@ pub struct RiskRow {
     pub gaps: super::gaps::GapSummary,
     pub risk: RunRisk,
     pub bucket: Option<String>,
+}
+
+impl RiskRow {
+    /// 実績の判定に使う日数（中断を除くなら除いた後の日数）。
+    pub fn record_days(&self) -> usize {
+        self.risk
+            .excluding_gaps
+            .as_ref()
+            .map_or(self.risk.all.days, |x| x.days)
+    }
+
+    /// 実績が下限に足りないか（下限を指定したときだけ）。
+    pub fn insufficient(&self, min_days: Option<usize>) -> Option<bool> {
+        min_days.map(|m| self.record_days() < m)
+    }
 }
 
 fn label_from_note(note: Option<&str>) -> Option<String> {
@@ -398,7 +481,7 @@ fn risk_rows_inner(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Re
              WHERE run_id = ?1 AND benchmark = 'hold:BTC' AND (?2 IS NULL OR ts <= ?2)
              ORDER BY ts DESC LIMIT 1",
         )?;
-        let risk = run_risk(conn, id, opts.as_of, opts.window_days)?;
+        let risk = run_risk(conn, id, opts.as_of, opts.window_days, opts.exclude_gaps)?;
         let postpone = super::phases::postpone_totals(conn, id, as_of)?;
         let (loss, observed) = super::phases::loss_days(conn, id, as_of)?;
         let loss_days = (observed > 0).then_some(loss);
@@ -500,6 +583,12 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
     if !opts.levels.is_empty() {
         s.push_str(&format!(" | 区分（{}）", opts.bucket_by.label()));
     }
+    if opts.exclude_gaps {
+        s.push_str(" | 中断を除く: 日数・判断時刻 | 中断を除く: 損益率 | 中断を除く: 最大DD（日次） | 中断を除く: 日次の変動 | 中断を除く: 下方偏差 | 中断を除く: 最悪の日");
+    }
+    if let Some(m) = opts.min_days {
+        s.push_str(&format!(" | 実績（下限 {m} 日）"));
+    }
     s.push('\n');
     for r in &rows {
         let a = &r.risk.all;
@@ -549,6 +638,28 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
         if !opts.levels.is_empty() {
             s.push_str(&format!(" | {}", r.bucket.as_deref().unwrap_or("-")));
         }
+        if let Some(x) = r.risk.excluding_gaps.as_ref() {
+            s.push_str(&format!(
+                " | {} 日・{} 回 | {} | {} | {} | {} | {}",
+                x.days,
+                r.gaps.processed,
+                opt_pct(x.total_return),
+                opt_pct(x.max_drawdown),
+                opt_pct(x.volatility),
+                opt_pct(x.downside_deviation),
+                worst_day(x),
+            ));
+        }
+        if let Some(insufficient) = r.insufficient(opts.min_days) {
+            s.push_str(&format!(
+                " | {}",
+                if insufficient {
+                    format!("実績不足（{} 日）", r.record_days())
+                } else {
+                    format!("{} 日", r.record_days())
+                }
+            ));
+        }
         s.push('\n');
     }
     s.push_str("※ 日次の変動・下方偏差・最悪の日は JST の日ごとの損益率から求めた値です。\n");
@@ -567,6 +678,14 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
     s.push_str("※ 含み損の日数は、JST の日ごとの最後の記録で保有の評価額が取得価額を下回った日の数です。切替の延期は段階の切替のある実行だけに示します（延期の回数と日数。日数は延期を始めてから、切り替えた判断時刻まで。まだ延期中なら集計対象の最後の記録まで）。\n");
     if rows.iter().any(|r| !r.gaps.gaps.is_empty()) {
         s.push_str("※ 中断は、デモを止めていた間に処理しなかった判断時刻です（回数・日数・稼働率＝処理した判断時刻の割合）。中断した区間は戦略が判断していないため、分析の信頼性は Low です。損益率・日次の指標はこの区間を含めた値です。\n");
+    }
+    if opts.exclude_gaps {
+        s.push_str("※ 中断を除く指標は、中断した区間（デモを止めていた間）をまたぐ日の損益率を数えず、残りの日の損益率をつないで求めた値です。日数は数えた日、判断時刻は処理した判断時刻の数です。評価額・損益（円）は区間を含めた実際の値のままです。\n");
+    }
+    if let Some(m) = opts.min_days {
+        s.push_str(&format!(
+            "※ 実績は、指標に使った日数（中断を除くなら除いた後の日数）が、利用者が決めた下限 {m} 日に足りるかです。足りなければ「実績不足」と示します。\n"
+        ));
     }
     s.push_str("※ 「-」は記録がなく求められない値です。\n");
     if let Some(t) = opts.as_of {
@@ -632,6 +751,14 @@ pub fn risk_csv<W: std::io::Write>(
         "recent_worst_day_return",
         "recent_worst_day_jpy",
         "bucket",
+        "excl_gaps_days",
+        "excl_gaps_total_return",
+        "excl_gaps_max_drawdown_daily",
+        "excl_gaps_volatility",
+        "excl_gaps_downside_deviation",
+        "excl_gaps_worst_day_return",
+        "processed_ticks",
+        "insufficient",
     ])?;
     let d = |v: Option<Decimal>| v.map(|x| x.normalize().to_string()).unwrap_or_default();
     for r in &rows {
@@ -672,6 +799,26 @@ pub fn risk_csv<W: std::io::Write>(
             d(rec.and_then(|x| x.worst_day_return)),
             d(rec.and_then(|x| x.worst_day_jpy)),
             r.bucket.clone().unwrap_or_default(),
+            r.risk
+                .excluding_gaps
+                .as_ref()
+                .map(|x| x.days.to_string())
+                .unwrap_or_default(),
+            d(r.risk.excluding_gaps.as_ref().and_then(|x| x.total_return)),
+            d(r.risk.excluding_gaps.as_ref().and_then(|x| x.max_drawdown)),
+            d(r.risk.excluding_gaps.as_ref().and_then(|x| x.volatility)),
+            d(r.risk
+                .excluding_gaps
+                .as_ref()
+                .and_then(|x| x.downside_deviation)),
+            d(r.risk
+                .excluding_gaps
+                .as_ref()
+                .and_then(|x| x.worst_day_return)),
+            r.gaps.processed.to_string(),
+            r.insufficient(opts.min_days)
+                .map(|b| b.to_string())
+                .unwrap_or_default(),
         ])?;
     }
     w.flush()?;
@@ -694,8 +841,10 @@ mod tests {
             .enumerate()
             .map(|(i, &(v, d, pre))| {
                 twr.push(v, d, pre);
+                let day = days.map_or(i as i64 + 1, |x| x[i]);
                 DayPoint {
-                    day: days.map_or(i as i64 + 1, |x| x[i]),
+                    day,
+                    ts: day * DAY_MS,
                     value: v,
                     deposited: d,
                     index: twr.index(),
@@ -712,6 +861,32 @@ mod tests {
 
     fn start() -> DayPoint {
         DayPoint::start(dec("100"))
+    }
+
+    /// 中断した区間をまたぐ日の損益率を数えず、残りの日でつなぐ（#20）。
+    #[test]
+    fn stats_excluding_gaps_skip_the_days_across_a_gap() {
+        // 元手 100 → 110（+10%）→ 99（−10%、1 日目から 2 日目まで中断）→ 108.9（+10%）
+        let pts = plain(&["110", "99", "108.9"]);
+        let gap = [(DAY_MS, 2 * DAY_MS)];
+        let s = stats_excluding_gaps(start(), &pts, &gap);
+        assert_eq!(s.days, 2);
+        assert_eq!(s.total_return, Some(dec("0.21")));
+        assert_eq!(s.max_drawdown, Some(Decimal::ZERO));
+        assert_eq!(s.worst_day_return, Some(dec("0.1")));
+        // 区間がなければ、通常の指標と同じ値
+        let all = stats(start(), &pts);
+        let none = stats_excluding_gaps(start(), &pts, &[]);
+        assert_eq!(none.days, all.days);
+        assert_eq!(
+            none.total_return.unwrap().round_dp(12),
+            all.total_return.unwrap().round_dp(12)
+        );
+        assert_eq!(
+            none.max_drawdown.unwrap().round_dp(12),
+            all.max_drawdown.unwrap().round_dp(12)
+        );
+        assert_eq!(none.volatility, all.volatility);
     }
 
     #[test]
