@@ -113,11 +113,12 @@ impl Db {
                 }
                 let mut snapshot = None;
                 if let Some(p) = path {
-                    let backup = backup_before_migration(&self.conn, p, v)?;
+                    // 基準は複製の前に読む（読んだ後の書き込みは、移行の始めの確認で見つかる）
                     snapshot = Some(
                         self.conn
                             .query_row("PRAGMA data_version", [], |r| r.get(0))?,
                     );
+                    let backup = backup_before_migration(&self.conn, p, v)?;
                     tracing::info!(
                         "スキーマを v{v} から v{latest} に移行します（移行前の複製: {}）",
                         backup.display()
@@ -191,24 +192,29 @@ fn backup_before_migration(
             .unwrap_or_else(|| "db".into())
     );
     let backup = path.with_file_name(name);
-    // 複製は元と同じ権限の空のファイルとして先に作り、そこへ書き込む（元より広く読めないように）
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&backup)
-        .map_err(|e| {
-            Error::Invalid(format!(
-                "移行前の複製 {} を作れません: {e}",
-                backup.display()
-            ))
-        })?;
-    file.set_permissions(std::fs::metadata(path)?.permissions())?;
-    drop(file);
+    // 複製は、作った時点から持ち主だけが読み書きできる空のファイルとして作り、そこへ書き込む
+    create_private_file(&backup)?;
     if let Err(e) = conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().to_string()]) {
         let _ = std::fs::remove_file(&backup);
         return Err(e.into());
     }
     Ok(backup)
+}
+
+/// 持ち主だけが読み書きできる空のファイルを新しく作る（Unix では作った時点から 0600）。
+/// 元のファイルの権限は写さない（持ち主・グループが違うと、同じ権限でも読める人が変わるため）。
+fn create_private_file(path: &Path) -> Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).map_err(|e| {
+        Error::Invalid(format!("移行前の複製 {} を作れません: {e}", path.display()))
+    })?;
+    Ok(())
 }
 
 /// このコードが必要とする形（最新のスキーマ）か確かめる。
@@ -569,14 +575,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 移行前の複製は元のファイルと同じ権限にする。
+    /// 移行前の複製は、作った時点から持ち主だけが読み書きできる（元のファイルより広くしない）。
     #[cfg(unix)]
     #[test]
-    fn backup_keeps_original_permissions() {
+    fn backup_is_private_from_creation() {
         use std::os::unix::fs::PermissionsExt;
         let (dir, path) = temp_db("perm");
         Db::open(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // 作った直後（書き込む前）の権限
+        let probe = dir.join("probe.bak");
+        create_private_file(&probe).unwrap();
+        let mode = std::fs::metadata(&probe).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(create_private_file(&probe).is_err(), "既にあれば作らない");
+        std::fs::remove_file(&probe).unwrap();
+        // 元が広く読めても、複製は持ち主だけ
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         open_with(&path, &[FAKE_V2]).unwrap();
         let bak = std::fs::read_dir(&dir)
             .unwrap()
