@@ -36,6 +36,11 @@ pub struct BackupResult {
     pub check: Check,
     /// `keep` で消した古い写し。
     pub removed: Vec<PathBuf>,
+    /// 写しの隣（`<写し>.state`）に残した状態ファイルの実行 ID。
+    pub state_recorded: Option<i64>,
+    /// 状態ファイルの実行 ID が写しにデモの実行として見つからず、残さなかったときのその ID
+    /// （復元した写しで再開できない ID を残さないため）。
+    pub state_not_in_backup: Option<i64>,
 }
 
 fn file_name(db_path: &Path) -> String {
@@ -64,8 +69,9 @@ pub fn state_companion(backup: &Path) -> PathBuf {
 /// データベースの一貫した写しを `dir` に作る。`keep` を指定すれば、同じ DB の写しを新しい順に
 /// その数だけ残して古いものを消す（このコマンドで作った名前の写しだけが対象）。
 ///
-/// `state_id` は、写しを作る前に読んだ状態ファイルの実行 ID。写しの隣の `<写し>.state` に残す
-/// （写しを作る前に読むので、その実行は必ず写しに含まれる。復元のときに状態ファイルを合わせる）。
+/// `state_id` は、写しを作る前に読んだ状態ファイルの実行 ID。写しにデモの実行として含まれる
+/// ときだけ、写しの隣の `<写し>.state` に残す（復元のときに状態ファイルを合わせる）。含まれない
+/// （状態ファイルが DB にない実行を指している）ときは残さず、`state_not_in_backup` で知らせる。
 pub fn backup(
     db: &Db,
     db_path: &Path,
@@ -99,9 +105,20 @@ pub fn backup(
             "作った写しの確認で問題が見つかりました: {e}"
         )));
     }
+    let (state_recorded, state_not_in_backup) = match state_id {
+        Some(id) => match has_paper_run(&partial, id) {
+            Ok(true) => (Some(id), None),
+            Ok(false) => (None, Some(id)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&partial);
+                return Err(e);
+            }
+        },
+        None => (None, None),
+    };
     std::fs::File::open(&partial)?.sync_all()?;
     std::fs::rename(&partial, &path)?;
-    if let Some(id) = state_id {
+    if let Some(id) = state_recorded {
         let companion = state_companion(&path);
         create_private_file(&companion)?;
         std::fs::write(&companion, format!("{id}\n"))?;
@@ -137,6 +154,8 @@ pub fn backup(
         path,
         check,
         removed,
+        state_recorded,
+        state_not_in_backup,
     })
 }
 
@@ -164,6 +183,19 @@ fn check_restorable(check: &Check, path: &Path) -> Result<()> {
 
 /// 写しを読み取り専用で開き、`integrity_check` とスキーマのバージョンを確かめる。
 /// SQLite のデータベースとして開けない場合も、`ok = false` として返す。
+/// 写しに、その ID のデモの実行があるか。
+fn has_paper_run(path: &Path, run_id: i64) -> Result<bool> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    Ok(conn.query_row(
+        "SELECT COUNT(*) > 0 FROM runs WHERE run_id = ?1 AND mode = 'paper'",
+        [run_id],
+        |r| r.get(0),
+    )?)
+}
+
 pub fn verify(path: &Path) -> Result<Check> {
     if !path.is_file() {
         return Err(Error::NotFound(format!("写し {}", path.display())));
@@ -313,6 +345,15 @@ mod tests {
         .unwrap();
     }
 
+    fn insert_run(conn: &Connection, run_id: i64, mode: &str) {
+        conn.execute(
+            "INSERT INTO runs (run_id, mode, exchange, strategy, params_json, exec_model_json, initial_jpy, interval, started_at)
+             VALUES (?1, ?2, 'x', 's', '{}', '{}', '0', '1h', 0)",
+            rusqlite::params![run_id, mode],
+        )
+        .unwrap();
+    }
+
     fn has_exchange(path: &Path, ex: &str) -> bool {
         let c = Connection::open(path).unwrap();
         c.query_row(
@@ -386,7 +427,12 @@ mod tests {
         let path = d.join("m.db");
         let db = Db::open(&path).unwrap();
         let bk = d.join("new/nested/bk");
-        let a = backup(&db, &path, &bk, None, Some(7)).unwrap().path;
+        insert_exchange(db.conn(), "x");
+        insert_run(db.conn(), 7, "paper");
+        insert_run(db.conn(), 8, "backtest");
+        let r = backup(&db, &path, &bk, None, Some(7)).unwrap();
+        assert_eq!((r.state_recorded, r.state_not_in_backup), (Some(7), None));
+        let a = r.path;
         assert_eq!(
             std::fs::read_to_string(state_companion(&a)).unwrap().trim(),
             "7"
@@ -396,6 +442,45 @@ mod tests {
         assert_eq!(b.removed, vec![a.clone()]);
         assert!(!state_companion(&a).exists(), "消した写しの記録も消す");
         assert!(!state_companion(&b.path).exists(), "指定しなければ残さない");
+        // 状態ファイルが写しにない実行（古い写しを復元した後など）やデモでない実行を指すときは残さない
+        for id in [99, 8] {
+            let c = backup(&db, &path, &bk, None, Some(id)).unwrap();
+            assert_eq!((c.state_recorded, c.state_not_in_backup), (None, Some(id)));
+            assert!(c.path.exists(), "写しそのものは作る");
+            assert!(
+                !state_companion(&c.path).exists(),
+                "再開できない ID は残さない"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// リンク先がまだない DB へのシンボリックリンクで共有のロックを取った後にリンク先が
+    /// 作られても、復元は同じロックを見て拒否する。
+    #[cfg(unix)]
+    #[test]
+    fn restore_refuses_through_a_symlink_whose_target_appeared_later() {
+        let d = temp_dir("restore-link");
+        let real = d.join("real/m.db");
+        let link = d.join("link.db");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // 使う側: リンク先がないうちに共有のロックを取る
+        let in_use = crate::daemon::try_lock_shared(&db_lock_path(&canonical_path(&link).unwrap()))
+            .unwrap()
+            .unwrap();
+        // その後でリンク先の DB ができる
+        let bak = {
+            let db = Db::open(&link).unwrap();
+            insert_exchange(db.conn(), "old");
+            backup(&db, &link, &d, None, None).unwrap().path
+        };
+        assert!(real.exists());
+        let e = restore(&link, &bak).err().unwrap();
+        assert!(e.to_string().contains("復元できません"), "{e}");
+        let e = restore(&real, &bak).err().unwrap();
+        assert!(e.to_string().contains("復元できません"), "{e}");
+        drop(in_use);
+        assert!(restore(&link, &bak).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&d);
     }
 

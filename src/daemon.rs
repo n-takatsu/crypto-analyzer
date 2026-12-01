@@ -104,7 +104,8 @@ fn canonical_path_inner(path: &Path, depth: usize) -> Result<PathBuf> {
     }
     let parent = match path.parent().filter(|d| !d.as_os_str().is_empty()) {
         Some(d) => {
-            std::fs::create_dir_all(d)?;
+            // 作ったディレクトリは親ごと同期する（後で書く状態ファイルなどが停電で消えないように）
+            create_dir_all_synced(d)?;
             std::fs::canonicalize(d)?
         }
         None => std::env::current_dir()?,

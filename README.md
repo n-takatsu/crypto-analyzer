@@ -120,7 +120,8 @@ sudo systemctl enable --now crypto-analyzer-backup.timer   # 毎日のバック�
 
 # バックアップ（デモが動いていてもよい。--keep を付けたときだけ古い写しを消す）
 #   --state-file を付けると、写しを作る前に状態ファイルの実行 ID を読んで写しの隣（<写し>.state）に残す
-#   （先に読むので、その実行は必ず写しに含まれる。復元のときに状態ファイルを合わせられる）
+#   （その実行が写しにデモの実行として含まれるときだけ残す。含まれなければ警告を出して残さない。
+#   復元のときに状態ファイルを合わせられる）
 target/release/crypto-analyzer db backup --to backup --keep 14 --state-file data/paper.state
 target/release/crypto-analyzer db check-backup backup/crypto-analyzer.db.backup-<時刻>.bak
 # Docker で動かしている場合（backup をボリュームとして足す）

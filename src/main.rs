@@ -233,7 +233,7 @@ enum DbAction {
         #[arg(long)]
         keep: Option<usize>,
         /// デモの状態ファイル（paper --state-file）。写しを作る前に実行 ID を読み、写しの隣の <写し>.state に残す
-        /// （その実行は必ず写しに含まれる。復元のときに状態ファイルを合わせられる）
+        /// （その実行が写しに含まれるときだけ残し、含まれなければ警告する。復元のときに状態ファイルを合わせられる）
         #[arg(long)]
         state_file: Option<PathBuf>,
     },
@@ -347,15 +347,20 @@ fn run(cli: Cli) -> Result<()> {
                 },
         } => {
             let db = Db::open(&cli.db)?;
-            // 状態ファイルは写しを作る前に読む（読んだ実行が必ず写しに含まれるように）
+            // 状態ファイルは写しを作る前に読む（後から始まった実行の ID を残さないように。写しに含まれるかは backup で確かめる）
             let state_id = match &state_file {
                 Some(p) => daemon::StateFile::new(p).read()?,
                 None => None,
             };
             let r = storage::backup::backup(&db, &cli.db, &to, keep, state_id)?;
             println!("写しを作りました: {}", r.path.display());
-            if let Some(id) = state_id {
+            if let Some(id) = r.state_recorded {
                 println!("状態ファイルの実行 {id} を写しの隣に残しました");
+            }
+            if let Some(id) = r.state_not_in_backup {
+                tracing::warn!(
+                    "状態ファイルの実行 {id} はデータベースにデモの実行として見つからないため、写しの隣に残しませんでした。状態ファイルとデータベースが合っているか確かめてください"
+                );
             }
             print_check(&r.check);
             for p in &r.removed {
