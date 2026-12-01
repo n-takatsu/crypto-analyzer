@@ -46,7 +46,8 @@ SELECT datetime(t.ts / 1000 + 32400, 'unixepoch') AS jst_time,
        (t.ask - t.bid) / 2 / ((t.ask + t.bid) / 2) AS half_spread,
        CASE WHEN buy.used_jpy >= CAST(:notional AS REAL) * 0.999999 AND buy.used_qty > 0
             THEN (buy.used_jpy / buy.used_qty) / t.ask - 1 END AS buy_slippage,
-       CASE WHEN sell.used_qty >= sell.target AND sell.used_qty > 0
+       -- 数量の合計は浮動小数の誤差でわずかに足りなく見えることがあるので、誤差の分だけ許す
+       CASE WHEN sell.used_qty >= sell.target * (1 - 1e-9) AND sell.used_qty > 0
             THEN 1 - (sell.used_jpy / sell.used_qty) / t.bid END AS sell_slippage
 FROM top t
 LEFT JOIN buy ON buy.sid = t.sid

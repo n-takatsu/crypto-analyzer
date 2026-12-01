@@ -169,3 +169,96 @@ fn book_query_matches_book_stats() {
     assert_eq!((st.insufficient_buy, st.insufficient_sell), (1, 1));
     assert!(buy.max > Decimal::ZERO, "2 段にまたがる板で滑りが出る");
 }
+
+fn query_text(name: &str) -> String {
+    body(
+        &queries()
+            .into_iter()
+            .find(|(p, _)| p.ends_with(name))
+            .unwrap()
+            .1,
+    )
+}
+
+fn base_run(db: &Db) {
+    exec(
+        db,
+        "INSERT INTO exchanges (exchange, name) VALUES ('ex', 'テスト');
+         INSERT INTO assets (asset, name) VALUES ('BTC', 'Bitcoin');
+         INSERT INTO instruments (exchange, pair, base) VALUES ('ex', 'btc_jpy', 'BTC');
+         INSERT INTO runs (run_id, mode, exchange, strategy, params_json, exec_model_json, initial_jpy, interval, started_at)
+           VALUES (1, 'backtest', 'ex', 's', '{}', '{}', '100000', '1day', 0);",
+    );
+}
+
+/// 日次損益と一覧の損益は、入金を除く（入金のあった日に入金額を利益として出さない）。
+#[test]
+fn daily_pnl_and_run_list_exclude_deposits() {
+    let db = Db::open_in_memory().unwrap();
+    base_run(&db);
+    // JST の 1 日目: 元手 10 万円で評価額 10.2 万円。2 日目: 5 万円を入金し、評価額 15.1 万円（運用で −1 千円）
+    let day = 86_400_000_i64;
+    for (ts, total, dep) in [(0, "102000", "100000"), (day, "151000", "150000")] {
+        db.conn()
+            .execute(
+                "INSERT INTO equity_snapshots (run_id, ts, jpy_balance, holdings_json, hot_jpy, cold_btc, total_jpy, max_weight, deposited_jpy)
+                 VALUES (1, ?1, '0', '{}', ?2, '0', ?2, '1', ?3)",
+                rusqlite::params![ts, total, dep],
+            )
+            .unwrap();
+    }
+    exec(
+        &db,
+        "INSERT INTO deposits (run_id, ts, amount_jpy, periods, deposited_after) VALUES (1, 86400000, '50000', 1, '150000');",
+    );
+    let mut stmt = db.conn().prepare(&query_text("05_daily_pnl.sql")).unwrap();
+    let pnl: Vec<f64> = stmt
+        .query_map(rusqlite::named_params! {":run_id": 1}, |r| {
+            r.get::<_, f64>("total_pnl_jpy")
+        })
+        .unwrap()
+        .map(|x| x.unwrap())
+        .collect();
+    assert_eq!(pnl, vec![2000.0, -1000.0]);
+
+    let (dep, pnl, ret): (f64, f64, Option<f64>) = db
+        .conn()
+        .query_row(&query_text("01_runs.sql"), [], |r| {
+            Ok((
+                r.get("deposited_jpy")?,
+                r.get("pnl_jpy")?,
+                r.get("total_return")?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((dep, pnl), (150000.0, 1000.0));
+    assert_eq!(ret, None, "入金のある実行の損益率は出さない");
+}
+
+/// 売りの数量がちょうど足りる板は、浮動小数の誤差で「足りない」としない。
+#[test]
+fn book_query_tolerates_rounding_in_sell_quantity() {
+    let db = Db::open_in_memory().unwrap();
+    base_run(&db);
+    exec(
+        &db,
+        r#"INSERT INTO orders (order_id, run_id, ts, exchange, pair, side, order_type, status)
+             VALUES (1, 1, 0, 'ex', 'btc_jpy', 'sell', 'market', 'filled');
+           INSERT INTO book_snapshots (snapshot_id, exchange, pair, ts, bids_json, asks_json)
+             VALUES (1, 'ex', 'btc_jpy', 0, '[["10000","0.1"],["9000","0.7"]]', '[["15000","1"]]');
+           INSERT INTO fills (order_id, run_id, ts, exchange, pair, side, price, qty, fee_jpy, fee_rate, liquidity, book_snapshot_id)
+             VALUES (1, 1, 0, 'ex', 'btc_jpy', 'sell', '1', '1', '0', '0', 'taker', 1);"#,
+    );
+    let st = report::book::book_stats(db.conn(), "ex", "btc_jpy", Decimal::from(10_000)).unwrap();
+    let expected = st.sell_slippage.unwrap().mean.to_f64().unwrap();
+    let got: Option<f64> = db
+        .conn()
+        .query_row(
+            &query_text("14_book.sql"),
+            rusqlite::named_params! {":exchange": "ex", ":pair": "btc_jpy", ":notional": 10000},
+            |r| r.get("sell_slippage"),
+        )
+        .unwrap();
+    let got = got.expect("数量が足りる板の滑りを出す");
+    assert!((got - expected).abs() < 1e-9, "{got} / {expected}");
+}
