@@ -175,7 +175,7 @@ viewer/.venv/bin/python viewer/serve.py --db data/crypto-analyzer.db
 
 | 画面 | 内容 |
 |---|---|
-| 実行の一覧と要約 | 状態・戦略・最終評価額・損益・損益率・最大ドローダウン・手数料（`v_run_summary`）。入金のある実行の損益率は空欄（時間加重の損益率は `report`） |
+| 実行の一覧と要約 | 状態・戦略・最終評価額・損益・損益率・最大ドローダウン・手数料（`v_run_summary`）。入金のある実行の損益率・最大ドローダウンは、入金を除く時間加重の値（`report` と同じ求め方） |
 | 評価額の推移 | 合計・取引所内・移送済み BTC・入金の累計・含み損益 |
 | 比較基準との推移・比較基準との差（最終） | `v_vs_benchmark`・`v_benchmark_final` |
 | 日次損益・手数料・滑りの内訳 | 日次損益は入金を除く。手数料は `v_fee_summary` |
@@ -183,7 +183,7 @@ viewer/.venv/bin/python viewer/serve.py --db data/crypto-analyzer.db
 | 注文と約定 | `orders`・`fills` |
 | 利回りサービスと移送の記録 | `yield_events`・`transfers` |
 | 年別の実現損益と所得（移動平均法） | `v_tax_yearly_moving_avg`（総平均法は `report --total-average`） |
-| 市場イベントの切り分け | `v_event_pnl_split`（入金のある実行では、入金のあった日の損益に入金額が入る。#36 で直す） |
+| 市場イベントの切り分け | `v_event_pnl_split`（日次損益は入金を除く） |
 | デモの状態（再開・中断） | 状態の写しの時刻・再開の回数・中断した区間 |
 | デモの板（半スプレッド・滑り） | `book-stats` 相当。取引所・ペア・金額（円）を指定 |
 

@@ -13,7 +13,7 @@ use crate::{Error, Result};
 /// 新規作成用のスキーマ（`schema.sql`。常に最新のスキーマ全体）。
 pub const SCHEMA_SQL: &str = include_str!("../../schema.sql");
 /// このコードが想定するスキーマのバージョン（`schema.sql` が記録するバージョン。移行の最後のバージョン）。
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// このバージョンのコードが必要とするテーブル。初期化後に存在を確認する。
 const REQUIRED_TABLES: &[&str] = &[
@@ -466,8 +466,8 @@ mod tests {
         };
         // ビューの式だけの違い
         assert!(differs(
-            "CAST(r.initial_jpy AS REAL) - 1 AS total_return",
-            "CAST(r.initial_jpy AS REAL) + 1 AS total_return"
+            "ELSE l.total_jpy / CAST(r.initial_jpy AS REAL) - 1 END AS total_return",
+            "ELSE l.total_jpy / CAST(r.initial_jpy AS REAL) + 1 END AS total_return"
         ));
         // UNIQUE 制約（自動索引）だけの違い
         assert!(differs(
@@ -497,8 +497,8 @@ mod tests {
         assert_ne!(with_index("lower"), with_index("length"));
         // 注釈・空白だけの違いは同じとみなす
         assert!(!differs(
-            "CAST(r.initial_jpy AS REAL) - 1 AS total_return",
-            "CAST(r.initial_jpy AS REAL)   -   1 -- 注釈\n   AS total_return"
+            "ELSE l.total_jpy / CAST(r.initial_jpy AS REAL) - 1 END AS total_return",
+            "ELSE l.total_jpy / CAST(r.initial_jpy AS REAL)   -   1 -- 注釈\n   END AS total_return"
         ));
     }
 
@@ -506,7 +506,7 @@ mod tests {
     #[test]
     fn migration_breaking_required_shape_is_rolled_back() {
         let (dir, path) = temp_db("shape");
-        Db::open(&path).unwrap();
+        open_v1(&path);
         let bad = Migration {
             version: 2,
             name: "test_rename",
@@ -514,7 +514,7 @@ mod tests {
         };
         let e = open_with(&path, &[bad]).err().unwrap();
         assert!(e.to_string().contains("v1 のままです"), "{e}");
-        let db = Db::open(&path).unwrap();
+        let db = open_v1(&path);
         assert_eq!(db.schema_version().unwrap(), Some(1));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -524,7 +524,7 @@ mod tests {
     #[test]
     fn gap_after_first_step_applies_nothing() {
         let conn = Connection::open_in_memory().unwrap();
-        apply_sql(&conn, SCHEMA_SQL).unwrap();
+        apply_sql(&conn, V1_SQL).unwrap();
         let v4 = Migration {
             version: 4,
             name: "test_v4",
@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn migration_that_commits_is_rejected() {
         let conn = Connection::open_in_memory().unwrap();
-        apply_sql(&conn, SCHEMA_SQL).unwrap();
+        apply_sql(&conn, V1_SQL).unwrap();
         let bad = Migration {
             version: 2,
             name: "test_commit",
@@ -574,7 +574,7 @@ mod tests {
     #[test]
     fn migration_rechecks_version_under_lock() {
         let conn = Connection::open_in_memory().unwrap();
-        apply_sql(&conn, SCHEMA_SQL).unwrap();
+        apply_sql(&conn, V1_SQL).unwrap();
         conn.execute(
             "INSERT INTO schema_version (version, applied_at) VALUES (2, 0)",
             [],
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn migration_after_foreign_write_is_rejected() {
         let (dir, path) = temp_db("dv");
-        Db::open(&path).unwrap();
+        open_v1(&path);
         let a = Connection::open(&path).unwrap();
         let dv: i64 = a
             .query_row("PRAGMA data_version", [], |r| r.get(0))
@@ -618,7 +618,7 @@ mod tests {
         drop(a);
         // 移行が 2 つ続いても、自分の書き込みでは止まらない（2 つ目の前でも同じ基準で確かめる）
         let (dir2, path2) = temp_db("dv2");
-        Db::open(&path2).unwrap();
+        open_v1(&path2);
         let c = Connection::open(&path2).unwrap();
         let v3 = Migration {
             version: 3,
@@ -642,7 +642,7 @@ mod tests {
     fn backup_is_private_from_creation() {
         use std::os::unix::fs::PermissionsExt;
         let (dir, path) = temp_db("perm");
-        Db::open(&path).unwrap();
+        open_v1(&path);
         // 作った直後（書き込む前）の権限
         let probe = dir.join("probe.bak");
         create_private_file(&probe).unwrap();
@@ -667,7 +667,7 @@ mod tests {
     #[test]
     fn version_below_baseline_is_rejected() {
         let (dir, path) = temp_db("v0");
-        Db::open(&path).unwrap();
+        open_v1(&path);
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch("UPDATE schema_version SET version = 0")
@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn migrate_inside_transaction_is_rejected() {
         let conn = Connection::open_in_memory().unwrap();
-        apply_sql(&conn, SCHEMA_SQL).unwrap();
+        apply_sql(&conn, V1_SQL).unwrap();
         conn.execute_batch(
             "BEGIN; INSERT INTO exchanges (exchange, name) VALUES ('test_ex', 'x');",
         )
@@ -720,6 +720,16 @@ mod tests {
         (dir.clone(), dir.join("m.db"))
     }
 
+    /// 移行の起点（v1）のデータベースを開く（なければ v1 の形で作る）。本物の移行は当てない
+    /// （偽の移行 v2 などを当てる確認は、今のスキーマのバージョンによらず v1 から行う）。
+    fn open_v1(path: &Path) -> Db {
+        if !path.exists() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            apply_sql(&Connection::open(path).unwrap(), V1_SQL).unwrap();
+        }
+        open_with(path, &[]).unwrap()
+    }
+
     fn open_with(path: &Path, migs: &[Migration]) -> Result<Db> {
         let conn = Connection::open(path)?;
         let mut db = Db { conn };
@@ -742,7 +752,7 @@ mod tests {
     #[test]
     fn migration_keeps_records_and_makes_backup() {
         let (dir, path) = temp_db("ok");
-        let id = insert_row(&Db::open(&path).unwrap());
+        let id = insert_row(&open_v1(&path));
         let db = open_with(&path, &[FAKE_V2]).unwrap();
         assert_eq!(db.schema_version().unwrap(), Some(2));
         let (n, note): (i64, Option<String>) = db
@@ -795,7 +805,7 @@ mod tests {
     #[test]
     fn failed_migration_leaves_database_unchanged() {
         let (dir, path) = temp_db("fail");
-        insert_row(&Db::open(&path).unwrap());
+        insert_row(&open_v1(&path));
         let bad = Migration {
             version: 2,
             name: "test_broken",
@@ -803,7 +813,7 @@ mod tests {
         };
         let e = open_with(&path, &[bad]).err().unwrap();
         assert!(e.to_string().contains("v1 のままです"), "{e}");
-        let db = Db::open(&path).unwrap();
+        let db = open_v1(&path);
         assert_eq!(db.schema_version().unwrap(), Some(1));
         let has: i64 = db
             .conn()
@@ -822,7 +832,7 @@ mod tests {
     #[test]
     fn migration_with_foreign_key_violation_is_rolled_back() {
         let (dir, path) = temp_db("fk");
-        Db::open(&path).unwrap();
+        open_v1(&path);
         let bad = Migration {
             version: 2,
             name: "test_fk",
@@ -831,7 +841,7 @@ mod tests {
         };
         let e = open_with(&path, &[bad]).err().unwrap();
         assert!(e.to_string().contains("外部キーの違反"), "{e}");
-        let db = Db::open(&path).unwrap();
+        let db = open_v1(&path);
         assert_eq!(db.schema_version().unwrap(), Some(1));
         let n: i64 = db
             .conn()
@@ -850,7 +860,7 @@ mod tests {
     #[test]
     fn non_contiguous_migrations_are_rejected() {
         let conn = Connection::open_in_memory().unwrap();
-        apply_sql(&conn, SCHEMA_SQL).unwrap();
+        apply_sql(&conn, V1_SQL).unwrap();
         let v3 = Migration {
             version: 3,
             ..FAKE_V2
@@ -866,7 +876,7 @@ mod tests {
     #[test]
     fn pre_baseline_v1_is_not_migrated() {
         let (dir, path) = temp_db("old");
-        Db::open(&path).unwrap();
+        open_v1(&path);
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch("DROP TABLE run_resumes").unwrap();

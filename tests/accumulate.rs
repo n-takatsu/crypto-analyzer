@@ -346,6 +346,27 @@ fn buys_each_asset_once_per_week_never_sells_and_records_deposits() {
     assert_eq!(rows[0].deposited_jpy, Some(dec("40000")));
     assert_eq!(rows[0].pnl_jpy, Some(fin - dec("40000")));
     assert!(rows[0].total_return.unwrap() < dec("0.5"));
+
+    // ビューも入金を損益に数えない（#36）。損益率は report の時間加重と同じ、日次損益の合計は 評価額 − 入金の累計
+    let (v_ret, v_dep, v_pnl): (f64, f64, f64) = c
+        .query_row(
+            "SELECT total_return, final_deposited_jpy, pnl_jpy FROM v_run_summary WHERE run_id = ?1",
+            [r.run_id],
+            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+        )
+        .unwrap();
+    let f = |d: Decimal| d.to_string().parse::<f64>().unwrap();
+    assert!((v_ret - f(tr)).abs() < 1e-9, "{v_ret} / {tr}");
+    assert_eq!(v_dep, 40000.0);
+    assert!((v_pnl - f(fin - dec("40000"))).abs() < 1e-6, "{v_pnl}");
+    let daily_sum: f64 = c
+        .query_row(
+            "SELECT SUM(total_pnl_jpy) FROM v_daily_pnl WHERE run_id = ?1",
+            [r.run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert!((daily_sum - v_pnl).abs() < 1e-6, "{daily_sum} / {v_pnl}");
 }
 
 #[test]

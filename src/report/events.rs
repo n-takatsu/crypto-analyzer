@@ -2,7 +2,9 @@
 //!
 //! `v_event_pnl_split` と同じ定義で、日次損益を「イベント期間を含む日」と「含まない日」に分けて集計する。
 //! ビューは REAL で集計するため、`report` では保存した 10 進文字列を `Decimal` で読み直してここで計算する。
-//! - 日次損益: JST の日付ごとに、その日最後の評価額（`equity_snapshots.total_jpy`）の前日との差。初日は元手との差。
+//! - 日次損益: JST の日付ごとに、その日最後の評価額（`equity_snapshots.total_jpy`）の前日との差から、
+//!   その間の入金（入金の累計 `deposited_jpy` の増分）を差し引いたもの。初日は元手との差（#36。入金を利益に数えない）。
+//!   入金の累計は元手を含み、元手より小さい行（列の既定値のままの行）は元手だけとして扱う。
 //! - イベント期間を含む日: その日（JST の 0 時から 24 時間）と、いずれかのイベントの
 //!   `[window_from, window_to)` が重なる日。予定・予定外の両方を使う（分析用。売買判断には使わない）。
 //! - イベントは、実行の開始時に保存した写し（`run_market_events`）を使う。後から `market_events` を
@@ -62,29 +64,41 @@ pub fn event_split(conn: &Connection, run_id: i64) -> Result<Option<EventSplit>>
         [run_id],
         |r| r.get(0),
     )?;
-    let mut prev = parse_dec(&initial)?;
+    let initial = parse_dec(&initial)?;
+    let (mut prev, mut prev_deposited) = (initial, initial);
 
-    // JST の日付ごとに、その日最後の評価額
-    let mut stmt =
-        conn.prepare("SELECT ts, total_jpy FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts")?;
+    // JST の日付ごとに、その日最後の評価額と入金の累計（入金の累計は減らない前提で、それまでの最大を使う）
+    let mut stmt = conn.prepare(
+        "SELECT ts, total_jpy, deposited_jpy FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts",
+    )?;
     let rows = stmt.query_map([run_id], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
     })?;
-    let mut daily: Vec<(i64, Decimal)> = Vec::new();
+    let mut daily: Vec<(i64, Decimal, Decimal)> = Vec::new();
+    let mut deposited = initial;
     for row in rows {
-        let (ts, total) = row?;
+        let (ts, total, dep) = row?;
         let day = (ts + JST_OFFSET_MS).div_euclid(DAY_MS);
         let total = parse_dec(&total)?;
+        deposited = deposited.max(parse_dec(&dep)?);
         match daily.last_mut() {
-            Some((d, v)) if *d == day => *v = total,
-            _ => daily.push((day, total)),
+            Some((d, v, dp)) if *d == day => {
+                *v = total;
+                *dp = deposited;
+            }
+            _ => daily.push((day, total, deposited)),
         }
     }
 
     let mut split = EventSplit::default();
-    for (day, total) in daily {
-        let pnl = total - prev;
+    for (day, total, deposited) in daily {
+        let pnl = total - prev - (deposited - prev_deposited);
         prev = total;
+        prev_deposited = deposited;
         let from = day * DAY_MS - JST_OFFSET_MS;
         let to = from + DAY_MS;
         if windows.iter().any(|(wf, wt)| *wf < to && *wt > from) {

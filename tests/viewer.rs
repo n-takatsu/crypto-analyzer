@@ -196,7 +196,7 @@ fn jpy(v: f64) -> Decimal {
     Decimal::from_f64(v).unwrap().round_dp(6).normalize()
 }
 
-/// 日次損益と一覧の損益は、入金を除く（入金のあった日に入金額を利益として出さない）。
+/// 日次損益と一覧の損益・損益率は、入金を除く（入金のあった日に入金額を利益として出さない）。
 #[test]
 fn daily_pnl_and_run_list_exclude_deposits() {
     let db = Db::open_in_memory().unwrap();
@@ -240,7 +240,9 @@ fn daily_pnl_and_run_list_exclude_deposits() {
         (jpy(dep), jpy(pnl)),
         (Decimal::from(150_000), Decimal::from(1000))
     );
-    assert_eq!(ret, None, "入金のある実行の損益率は出さない");
+    // 損益率は入金を除く時間加重（1.02 ×（151000 ÷（102000 ＋ 50000））− 1）
+    let expected = 1.02 * (151000.0 / 152000.0) - 1.0;
+    assert!((ret.unwrap() - expected).abs() < 1e-12, "{ret:?}");
 }
 
 /// 売りの数量がちょうど足りる板は、浮動小数の誤差で「足りない」としない。
