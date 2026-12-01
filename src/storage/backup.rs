@@ -101,11 +101,9 @@ pub fn backup(
         Some(st) => st.read()?,
         None => None,
     };
+    let partial_name = sqlite_path(&partial)?;
     create_private_file(&partial)?;
-    if let Err(e) = db
-        .conn()
-        .execute("VACUUM INTO ?1", [partial.to_string_lossy().to_string()])
-    {
+    if let Err(e) = db.conn().execute("VACUUM INTO ?1", [partial_name]) {
         let _ = std::fs::remove_file(&partial);
         return Err(e.into());
     }
@@ -353,6 +351,17 @@ fn keep_file(src: &Path, dst: &Path) -> Result<()> {
     copied
 }
 
+/// `VACUUM INTO` に渡す名前。SQLite には名前を文字列で渡すので、UTF-8 にできない場所
+/// （名前が UTF-8 でないディレクトリなど）では、別の場所に書かないよう、作る前に止める。
+fn sqlite_path(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| {
+        Error::Invalid(format!(
+            "{} は名前が UTF-8 でないため、写しを作れません（UTF-8 の名前の場所を使ってください）",
+            path.display()
+        ))
+    })
+}
+
 /// SQLite がデータベースの隣に作るファイル。
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
@@ -406,15 +415,16 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
     // 1. 写しを SQLite で読み、同じ場所の一時ファイルに一貫した形で写して確かめる（ここで失敗しても何も変えない）
     // 一時ファイルの名前は ASCII だけにする（VACUUM INTO には名前を文字列で渡すため）
     let tmp = dir.join(format!(".restoring-{stamp}-{}.tmp", std::process::id()));
+    let tmp_name = sqlite_path(&tmp)?;
     create_private_file(&tmp)?;
     let prepared = (|| -> Result<()> {
         let src = Connection::open_with_flags(
             from,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        src.execute("VACUUM INTO ?1", [tmp.to_string_lossy().to_string()])?;
+        src.execute("VACUUM INTO ?1", [tmp_name])?;
         drop(src);
-        // 一時ファイルそのものを確かめる（ディレクトリの名前が UTF-8 でなく別の場所に書かれた場合も、ここで止まる）
+        // 一時ファイルそのものを確かめる
         let c = verify(&tmp)?;
         check_restorable(&c, from)?;
         std::fs::File::open(&tmp)?.sync_all()?;
@@ -817,6 +827,45 @@ mod tests {
             .expect("今のデータベースを残す");
         assert!(has_exchange(&kept, "new"), "置き換える前の中身を残す");
         assert!(has_exchange(&path, "old") && !has_exchange(&path, "new"));
+    }
+
+    /// 名前が UTF-8 でないディレクトリには写しを作らない（置き換え文字の名前の別の場所に
+    /// 書かないように）。復元も、置き換える前に止める。
+    #[cfg(unix)]
+    #[test]
+    fn copies_are_not_written_through_a_non_utf8_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = temp_dir("nonutf8-dir");
+        let raw = d.join(std::ffi::OsStr::from_bytes(b"raw-\xff"));
+        let lossy = d.join("raw-\u{fffd}");
+        std::fs::create_dir_all(&raw).unwrap();
+        std::fs::create_dir_all(&lossy).unwrap();
+        let path = d.join("m.db");
+        let db = Db::open(&path).unwrap();
+        insert_exchange(db.conn(), "old");
+        let e = backup(&db, &path, &raw, None, None).err().unwrap();
+        assert!(e.to_string().contains("UTF-8"), "{e}");
+        let bak = backup(&db, &path, &d, None, None).unwrap().path;
+        drop(db);
+        let target = raw.join("t.db");
+        {
+            let t = Db::open(&target).unwrap();
+            insert_exchange(t.conn(), "current");
+        }
+        let e = restore(&target, &bak).err().unwrap();
+        assert!(e.to_string().contains("UTF-8"), "{e}");
+        assert!(has_exchange(&target, "current"), "置き換えない");
+        assert_eq!(
+            std::fs::read_dir(&lossy).unwrap().count(),
+            0,
+            "別の場所に書かない"
+        );
+        let left: Vec<_> = std::fs::read_dir(&raw)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != "t.db" && n != "t.db.lock")
+            .collect();
+        assert!(left.is_empty(), "一時ファイルも残さない: {left:?}");
     }
 
     /// リンク先がまだない DB へのシンボリックリンクで共有のロックを取った後にリンク先が
