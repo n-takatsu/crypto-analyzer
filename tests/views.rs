@@ -135,22 +135,25 @@ fn views_exclude_deposits_like_report() {
         .conn()
         .prepare("SELECT bucket, pnl_jpy FROM v_event_pnl_split WHERE run_id = 1 ORDER BY bucket")
         .unwrap();
-    let split: Vec<(String, f64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+    let split: Vec<(String, Decimal)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))
         .unwrap()
-        .map(|x| x.unwrap())
+        .map(|x| {
+            let (bucket, pnl) = x.unwrap();
+            (bucket, jpy(pnl))
+        })
         .collect();
     assert_eq!(
         split,
         vec![
-            ("event_days".into(), -11000.0),
-            ("other_days".into(), 21000.0)
+            ("event_days".into(), yen(-11000)),
+            ("other_days".into(), yen(21000))
         ]
     );
     let s = report::events::event_split(db.conn(), 1).unwrap().unwrap();
     assert_eq!(
         (s.event_days.pnl_jpy, s.other_days.pnl_jpy),
-        (Decimal::from(-11000), Decimal::from(21000))
+        (yen(-11000), yen(21000))
     );
 }
 
