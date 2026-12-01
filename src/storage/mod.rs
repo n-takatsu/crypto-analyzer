@@ -212,9 +212,8 @@ pub(crate) fn create_private_file(path: &Path) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path).map_err(|e| {
-        Error::Invalid(format!("移行前の複製 {} を作れません: {e}", path.display()))
-    })?;
+    opts.open(path)
+        .map_err(|e| Error::Invalid(format!("{} を作れません: {e}", path.display())))?;
     Ok(())
 }
 

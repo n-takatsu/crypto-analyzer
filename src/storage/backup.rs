@@ -215,9 +215,15 @@ fn backup_order_key(path: &Path) -> String {
 /// プロセス ID が同じになり、同じミリ秒に作った場合など）。
 ///
 /// 置き換えないように、ハードリンク（同じ名前があれば失敗する）で公開してから `.partial` を消す。
-/// ハードリンクを使えない場所（一部のネットワークドライブなど）では、名前を排他的に作って確保して
-/// から、その確保したファイルを写しで置き換える。
+/// ハードリンクを使えない場所（exFAT の外付けドライブなど）では、`<name>.bak.reserve` を排他的に
+/// 作って名前を確保し、`.bak` がないことを確かめてから付け替える（確保は同じ手順のプロセスどうしで
+/// 排他になる）。途中で止まっても残るのは `.reserve` だけで、未完成の `.bak` は残さない
+/// （`--keep` は `.bak` だけを数える）。
 fn publish(partial: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
+    publish_with(partial, dir, name, true)
+}
+
+fn publish_with(partial: &Path, dir: &Path, name: &str, hard_link: bool) -> Result<PathBuf> {
     for i in 0..1000 {
         let path = if i == 0 {
             dir.join(format!("{name}.bak"))
@@ -227,27 +233,35 @@ fn publish(partial: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
         if state_companion(&path).exists() {
             continue;
         }
-        match std::fs::hard_link(partial, &path) {
-            Ok(()) => {
-                std::fs::remove_file(partial)?;
-                return Ok(path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => {
-                // ハードリンクを使えない場所: 名前を排他的に作って（同じ名前があれば失敗する）
-                // 確保してから、その自分の空のファイルを写しで置き換える
-                match create_private_file(&path) {
-                    Ok(()) => {}
-                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(e),
+        if hard_link {
+            match std::fs::hard_link(partial, &path) {
+                Ok(()) => {
+                    std::fs::remove_file(partial)?;
+                    return Ok(path);
                 }
-                if let Err(e) = std::fs::rename(partial, &path) {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(e.into());
-                }
-                return Ok(path);
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                // ハードリンクを使えない場所: 名前を確保して付け替える
+                Err(_) => return publish_with(partial, dir, name, false),
             }
         }
+        let reserve = suffixed(&path, ".reserve");
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&reserve)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+        if path.exists() {
+            let _ = std::fs::remove_file(&reserve);
+            continue;
+        }
+        let renamed = std::fs::rename(partial, &path);
+        let _ = std::fs::remove_file(&reserve);
+        renamed?;
+        return Ok(path);
     }
     Err(Error::Invalid(format!(
         "{} に写しの名前を決められませんでした（{name}.bak などがすでにあります）",
@@ -742,6 +756,25 @@ mod tests {
             "先の写しはそのまま"
         );
         assert!(!d.join("a.partial").exists());
+        // ハードリンクを使えない場所: 名前の確保（.reserve）でも置き換えず、途中で止まって残った
+        // 確保（.reserve）の名前も避ける。未完成の .bak は残さない
+        std::fs::write(d.join("m.db.backup-x-3.bak.reserve"), "").unwrap();
+        std::fs::write(d.join("b.partial"), "third").unwrap();
+        let p = publish_with(&d.join("b.partial"), &d, "m.db.backup-x", false).unwrap();
+        assert_eq!(p, d.join("m.db.backup-x-4.bak"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "third");
+        assert_eq!(
+            std::fs::read_to_string(d.join("m.db.backup-x.bak")).unwrap(),
+            "first"
+        );
+        assert!(
+            !d.join("m.db.backup-x-3.bak").exists(),
+            "未完成の .bak を作らない"
+        );
+        assert!(
+            !d.join("m.db.backup-x-4.bak.reserve").exists(),
+            "確保は後で消す"
+        );
         // 名前を避けた写しは、元の名前の写しより新しいものとして数える
         let mut names: Vec<PathBuf> = ["x-2", "x", "w", "x-1"]
             .iter()
@@ -773,6 +806,13 @@ mod tests {
         assert!(r.path.exists(), "今作った写しは残す");
         assert_eq!(r.removed, vec![future.clone()]);
         assert!(!future.exists());
+        // 公開の途中で止まって残った確保（.reserve）は世代に数えず、正常な写しを消さない
+        let stale = d.join("m.db.backup-30000101T000000000Z.bak.reserve");
+        std::fs::write(&stale, "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let r2 = backup(&db, &path, &d, Some(2), None).unwrap();
+        assert!(r2.removed.is_empty(), "{:?}", r2.removed);
+        assert!(r.path.exists() && r2.path.exists() && stale.exists());
     }
 
     /// 写しの前後で状態ファイルの実行 ID が変わった（写しの間に実行が替わった）ら残さない。
