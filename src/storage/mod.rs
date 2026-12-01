@@ -111,14 +111,25 @@ impl Db {
                 if v == 1 {
                     verify_v1(&self.conn)?;
                 }
+                let mut snapshot = None;
                 if let Some(p) = path {
                     let backup = backup_before_migration(&self.conn, p, v)?;
+                    snapshot = Some(
+                        self.conn
+                            .query_row("PRAGMA data_version", [], |r| r.get(0))?,
+                    );
                     tracing::info!(
                         "スキーマを v{v} から v{latest} に移行します（移行前の複製: {}）",
                         backup.display()
                     );
                 }
-                migrations::migrate(&self.conn, v, migrations, &verify_tables)?;
+                migrations::migrate_after_snapshot(
+                    &self.conn,
+                    v,
+                    migrations,
+                    &verify_tables,
+                    snapshot,
+                )?;
             }
         }
         verify_tables(&self.conn)
@@ -180,13 +191,23 @@ fn backup_before_migration(
             .unwrap_or_else(|| "db".into())
     );
     let backup = path.with_file_name(name);
-    if backup.exists() {
-        return Err(Error::Invalid(format!(
-            "移行前の複製の置き場所 {} が既にあります",
-            backup.display()
-        )));
+    // 複製は元と同じ権限の空のファイルとして先に作り、そこへ書き込む（元より広く読めないように）
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup)
+        .map_err(|e| {
+            Error::Invalid(format!(
+                "移行前の複製 {} を作れません: {e}",
+                backup.display()
+            ))
+        })?;
+    file.set_permissions(std::fs::metadata(path)?.permissions())?;
+    drop(file);
+    if let Err(e) = conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().to_string()]) {
+        let _ = std::fs::remove_file(&backup);
+        return Err(e.into());
     }
-    conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().to_string()])?;
     Ok(backup)
 }
 
@@ -413,6 +434,17 @@ mod tests {
             "exchange            TEXT NOT NULL REFERENCES exchanges(exchange), -- 価格データと執行の取引所",
             "exchange            TEXT NOT NULL, -- 価格データと執行の取引所"
         ));
+        // 式の索引の、式だけの違い（構成列・一意性・照合順序は同じ）
+        let with_index = |expr: &str| {
+            let c = Connection::open_in_memory().unwrap();
+            apply_sql(&c, SCHEMA_SQL).unwrap();
+            c.execute_batch(&format!(
+                "CREATE UNIQUE INDEX test_name ON exchanges({expr}(name));"
+            ))
+            .unwrap();
+            shape_with_literals(&c)
+        };
+        assert_ne!(with_index("lower"), with_index("length"));
         // 注釈・空白だけの違いは同じとみなす
         assert!(!differs(
             "CAST(r.initial_jpy AS REAL) - 1 AS total_return",
@@ -476,10 +508,15 @@ mod tests {
         let e = migrations::migrate(&conn, 1, &[bad], &verify_tables)
             .err()
             .unwrap();
-        assert!(
-            e.to_string().contains("トランザクションを終えています"),
-            "{e}"
-        );
+        assert!(e.to_string().contains("COMMIT があります"), "{e}");
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'test_c'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "COMMIT の前の文も確定しない");
         assert_eq!(schema_version(&conn).unwrap(), Some(1));
     }
 
@@ -498,6 +535,57 @@ mod tests {
             .err()
             .unwrap();
         assert!(e.to_string().contains("前提"), "{e}");
+    }
+
+    /// 移行前の複製の後に別の処理が書き込んでいれば、移行しない。
+    #[test]
+    fn migration_after_foreign_write_is_rejected() {
+        let (dir, path) = temp_db("dv");
+        Db::open(&path).unwrap();
+        let a = Connection::open(&path).unwrap();
+        let dv: i64 = a
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        {
+            let b = Connection::open(&path).unwrap();
+            b.execute(
+                "INSERT INTO exchanges (exchange, name) VALUES ('test_ex', 'x')",
+                [],
+            )
+            .unwrap();
+        }
+        let e = migrations::migrate_after_snapshot(&a, 1, &[FAKE_V2], &verify_tables, Some(dv))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("別の処理"), "{e}");
+        assert_eq!(schema_version(&a).unwrap(), Some(1));
+        // 書き込みがなければ移行する
+        let dv: i64 = a
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        migrations::migrate_after_snapshot(&a, 1, &[FAKE_V2], &verify_tables, Some(dv)).unwrap();
+        assert_eq!(schema_version(&a).unwrap(), Some(2));
+        drop(a);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 移行前の複製は元のファイルと同じ権限にする。
+    #[cfg(unix)]
+    #[test]
+    fn backup_keeps_original_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, path) = temp_db("perm");
+        Db::open(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        open_with(&path, &[FAKE_V2]).unwrap();
+        let bak = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().ends_with(".bak"))
+            .unwrap();
+        let mode = bak.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// v1 より前（v0 など）は移行せず、複製も作らずに作り直しを求める。

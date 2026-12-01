@@ -38,6 +38,19 @@ pub fn migrate(
     migrations: &[Migration],
     verify: &Verify,
 ) -> Result<usize> {
+    migrate_after_snapshot(conn, from, migrations, verify, None)
+}
+
+/// [`migrate`] と同じ。`snapshot` は移行前の複製を作った時点の `PRAGMA data_version`。
+/// 最初の移行で書き込みの鍵を取ったときにこれと違えば、複製の後に別の処理が書き込んだので移行しない
+/// （複製から戻すとその書き込みが失われるため）。
+pub fn migrate_after_snapshot(
+    conn: &Connection,
+    from: i64,
+    migrations: &[Migration],
+    verify: &Verify,
+    snapshot: Option<i64>,
+) -> Result<usize> {
     if !conn.is_autocommit() {
         // 呼び出し側のトランザクションの中では当てない（失敗時に他人のトランザクションを戻さないように）
         return Err(Error::Invalid(
@@ -59,7 +72,12 @@ pub fn migrate(
     let mut applied = 0;
     for (i, m) in pending.iter().enumerate() {
         let last = i + 1 == pending.len();
-        apply_one(conn, m, last.then_some(verify))?;
+        apply_one(
+            conn,
+            m,
+            last.then_some(verify),
+            if i == 0 { snapshot } else { None },
+        )?;
         tracing::info!("スキーマを v{} に移行しました（{}）", m.version, m.name);
         applied += 1;
     }
@@ -68,7 +86,12 @@ pub fn migrate(
 
 /// 移行 1 つを 1 つのトランザクションで当てる。外部キーの確認は、テーブルの作り直しに備えて
 /// 移行の間だけ止め、確定の前に `foreign_key_check` で違反がないことを確かめる。
-fn apply_one(conn: &Connection, m: &Migration, verify: Option<&Verify>) -> Result<()> {
+fn apply_one(
+    conn: &Connection,
+    m: &Migration,
+    verify: Option<&Verify>,
+    snapshot: Option<i64>,
+) -> Result<()> {
     // PRAGMA foreign_keys はトランザクションの中では変えられないため、外で止める
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     let result = (|| -> Result<()> {
@@ -83,7 +106,15 @@ fn apply_one(conn: &Connection, m: &Migration, verify: Option<&Verify>) -> Resul
                 now.map_or("なし".into(), |v| v.to_string())
             )));
         }
-        conn.execute_batch(m.sql)?;
+        if let Some(dv) = snapshot {
+            let now: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            if now != dv {
+                return Err(Error::Invalid(
+                    "移行前の複製を作った後に、別の処理がデータベースに書き込みました。ほかの処理を止めてから開き直してください".into(),
+                ));
+            }
+        }
+        run_statements(conn, m)?;
         if conn.is_autocommit() {
             // 移行 SQL が COMMIT などでトランザクションを終えた（BEGIN/COMMIT は書かない決まり）
             return Err(Error::Invalid(format!(
@@ -123,6 +154,32 @@ fn apply_one(conn: &Connection, m: &Migration, verify: Option<&Verify>) -> Resul
             m.version - 1
         ))
     })
+}
+
+/// 移行 SQL を文ごとに実行する。トランザクションを操作する文（BEGIN・COMMIT など）は、
+/// 実行する前に見つけて失敗にする（確認の前に変更が確定しないように）。
+fn run_statements(conn: &Connection, m: &Migration) -> Result<()> {
+    let mut batch = rusqlite::Batch::new(conn, m.sql);
+    while let Some(mut stmt) = batch.next()? {
+        let sql = stmt.expanded_sql().unwrap_or_default();
+        let code = scan_sql(&sql).0;
+        let first = code
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .find(|w| !w.is_empty())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(
+            first.as_str(),
+            "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE"
+        ) {
+            return Err(Error::Invalid(format!(
+                "移行 v{}（{}）の SQL に {first} があります。BEGIN・COMMIT などは書かないでください（適用する側が行います）",
+                m.version, m.name
+            )));
+        }
+        stmt.raw_execute()?;
+    }
+    Ok(())
 }
 
 /// テーブル・列・索引・ビューの形（比較用）。列は名前の順、ほかは名前の順に並べる。
@@ -209,8 +266,18 @@ pub fn shape(conn: &Connection) -> Result<Vec<String>> {
                 out.push(format!("table {name} foreign_keys [{}]", fk.join("; ")));
             }
             "index" => {
+                // 明示的な索引は定義も比べる（式の索引の式の違いも見つける）
                 let cols = index_columns(conn, &name)?;
-                out.push(format!("index {name} on {tbl} ({})", cols.join(", ")));
+                let sql: Option<String> = conn.query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [name.as_str()],
+                    |r| r.get(0),
+                )?;
+                out.push(format!(
+                    "index {name} on {tbl} ({}): {}",
+                    cols.join(", "),
+                    normalize_sql(sql.as_deref().unwrap_or(""))
+                ));
             }
             other => {
                 // ビュー・トリガーは定義を比べる（式の違いも見つける）
@@ -284,7 +351,6 @@ pub fn sql_literals(sql: &str) -> Vec<String> {
 /// SQL を読み、注釈を除いて空白をまとめた文と、文字列の定数を返す。
 /// 引用符（`'...'`・`"..."`・`` `...` ``、`''` などの重ねた引用符を含む）と角括弧の識別子（`[...]`）の中は、
 /// 注釈の記号も空白もそのまま扱う。
-#[cfg(test)]
 fn scan_sql(sql: &str) -> (String, Vec<String>) {
     let chars: Vec<char> = sql.chars().collect();
     let mut out = String::new();
@@ -350,28 +416,6 @@ fn scan_sql(sql: &str) -> (String, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 移行 SQL にトランザクションの操作を書かない（適用する側が行う）。
-    #[test]
-    fn migrations_do_not_control_transactions() {
-        for m in MIGRATIONS {
-            // 文の始まりの語だけを見る（CASE ... END や引用符の中の語は対象外。
-            // 引用符の中の ; で文を区切り損ねても、誤って失敗する側に倒れる）
-            let code = normalize_sql(m.sql).to_uppercase();
-            for stmt in code.split(';') {
-                let word = stmt.split_whitespace().next().unwrap_or("");
-                assert!(
-                    !matches!(
-                        word,
-                        "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE"
-                    ),
-                    "移行 v{}（{}）に {word} があります",
-                    m.version,
-                    m.name
-                );
-            }
-        }
-    }
 
     #[test]
     fn scan_sql_keeps_comment_marks_inside_quotes() {
