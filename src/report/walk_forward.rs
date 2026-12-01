@@ -327,13 +327,20 @@ fn opt_pct(v: Option<Decimal>) -> String {
     v.map(pct).unwrap_or_else(|| "-".into())
 }
 
-/// 日本時間の日付。0 時ちょうどでなければ時刻（分まで）も付ける。
+/// 日本時間の日付。0 時ちょうどでなければ時刻も付ける（分まで。秒・ミリ秒があればそれも）。
 fn date(t: Timestamp) -> String {
     let s = t.to_jst_string();
-    match (s.get(..10), s.get(11..16), s.get(11..19)) {
-        (Some(d), _, Some("00:00:00")) => d.to_string(),
-        (Some(d), Some(hm), _) => format!("{d} {hm}"),
-        _ => s,
+    // RFC 3339（例: 2024-01-01T12:30:45.123+09:00）の日付と、時差を除いた時刻
+    let (Some(d), Some(time)) = (s.get(..10), s.get(11..s.len().saturating_sub(6))) else {
+        return s;
+    };
+    let ms = (t.ms() + 9 * 3_600_000).rem_euclid(crate::domain::time::DAY_MS);
+    if ms == 0 {
+        d.to_string()
+    } else if ms % 60_000 == 0 {
+        format!("{d} {}", &time[..5])
+    } else {
+        format!("{d} {time}")
     }
 }
 
@@ -499,4 +506,23 @@ pub fn walk_forward_csv<W: Write>(conn: &Connection, parent: i64, out: W) -> Res
     }
     w.flush()?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_shows_the_time_only_when_not_midnight_in_jst() {
+        let d = |x: &str| date(Timestamp::parse(x).unwrap());
+        assert_eq!(d("2024-01-01"), "2024-01-01");
+        assert_eq!(d("2024-01-01T12:30:00+09:00"), "2024-01-01 12:30");
+        assert_eq!(d("2024-01-01T12:30:45+09:00"), "2024-01-01 12:30:45");
+        assert_eq!(
+            d("2024-01-01T00:00:00.123+09:00"),
+            "2024-01-01 00:00:00.123"
+        );
+        // UTC 0 時は JST 9 時
+        assert_eq!(d("2024-01-01T00:00:00Z"), "2024-01-01 09:00");
+    }
 }
