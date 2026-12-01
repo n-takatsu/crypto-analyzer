@@ -572,6 +572,23 @@ mod tests {
         migrations::migrate_after_snapshot(&a, 1, &[FAKE_V2], &verify_tables, Some(dv)).unwrap();
         assert_eq!(schema_version(&a).unwrap(), Some(2));
         drop(a);
+        // 移行が 2 つ続いても、自分の書き込みでは止まらない（2 つ目の前でも同じ基準で確かめる）
+        let (dir2, path2) = temp_db("dv2");
+        Db::open(&path2).unwrap();
+        let c = Connection::open(&path2).unwrap();
+        let v3 = Migration {
+            version: 3,
+            name: "test_v3",
+            sql: "CREATE TABLE test_v3 (id INTEGER PRIMARY KEY);",
+        };
+        let dv: i64 = c
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        migrations::migrate_after_snapshot(&c, 1, &[FAKE_V2, v3], &verify_tables, Some(dv))
+            .unwrap();
+        assert_eq!(schema_version(&c).unwrap(), Some(3));
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

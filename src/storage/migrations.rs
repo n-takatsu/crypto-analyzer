@@ -42,7 +42,8 @@ pub fn migrate(
 }
 
 /// [`migrate`] と同じ。`snapshot` は移行前の複製を作った時点の `PRAGMA data_version`。
-/// 最初の移行で書き込みの鍵を取ったときにこれと違えば、複製の後に別の処理が書き込んだので移行しない
+/// 各移行で書き込みの鍵を取ったときにこれと違えば、複製の後に別の処理が書き込んだので移行しない
+/// （自分の書き込みでは `data_version` は変わらないため、2 つ目以降の移行でも同じ値で確かめられる）
 /// （複製から戻すとその書き込みが失われるため）。
 pub fn migrate_after_snapshot(
     conn: &Connection,
@@ -72,12 +73,7 @@ pub fn migrate_after_snapshot(
     let mut applied = 0;
     for (i, m) in pending.iter().enumerate() {
         let last = i + 1 == pending.len();
-        apply_one(
-            conn,
-            m,
-            last.then_some(verify),
-            if i == 0 { snapshot } else { None },
-        )?;
+        apply_one(conn, m, last.then_some(verify), snapshot)?;
         tracing::info!("スキーマを v{} に移行しました（{}）", m.version, m.name);
         applied += 1;
     }
