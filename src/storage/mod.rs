@@ -64,9 +64,18 @@ impl Db {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
+        let conn = Connection::open_with_flags(path, open_flags())?;
         let mut db = Db { conn };
         db.init(Some(path), migrations::MIGRATIONS)?;
+        Ok(db)
+    }
+
+    /// 写しの一時ファイルを、起動時と同じ確認・移行にかけて開く（移行前の複製は作らない。
+    /// 一時ファイルそのものが写しなので）。復元で、置き換える前に開けることを確かめるのに使う。
+    pub(crate) fn open_copy(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, open_flags())?;
+        let mut db = Db { conn };
+        db.init(None, migrations::MIGRATIONS)?;
         Ok(db)
     }
 
@@ -200,6 +209,12 @@ fn backup_before_migration(
         return Err(e.into());
     }
     Ok(backup)
+}
+
+/// データベースを開くときのフラグ。名前を URI として読まない（`file:` で始まる名前も、その名前の
+/// ファイルとして開く。ロックの名前と同じファイルを開くように）。
+pub(crate) fn open_flags() -> rusqlite::OpenFlags {
+    rusqlite::OpenFlags::default() & !rusqlite::OpenFlags::SQLITE_OPEN_URI
 }
 
 /// 持ち主だけが読み書きできる空のファイルを新しく作る（Unix では作った時点から 0600）。

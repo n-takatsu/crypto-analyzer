@@ -167,9 +167,29 @@ impl StateFile {
         canonical_path(&self.path)
     }
 
+    /// 読む・消すときの実際の場所。ファイル（またはリンク）がなければ `None`（ディレクトリは作らない）。
+    fn existing_target(&self) -> Result<Option<PathBuf>> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(_) => {
+                if self.path.exists() {
+                    Ok(Some(std::fs::canonicalize(&self.path)?))
+                } else {
+                    // リンク先がまだないシンボリックリンク
+                    Ok(None)
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// 覚えている実行 ID。ファイルがなければ `None`。
     pub fn read(&self) -> Result<Option<i64>> {
-        match std::fs::read_to_string(self.target()?) {
+        let Some(target) = self.existing_target()? else {
+            return Ok(None);
+        };
+        match std::fs::read_to_string(target) {
             Ok(s) => s.trim().parse::<i64>().map(Some).map_err(|_| {
                 Error::Invalid(format!(
                     "状態ファイル {} の内容（実行 ID）を読めません",
@@ -207,20 +227,48 @@ impl StateFile {
         if let Some(d) = &dir {
             create_dir_all_synced(d)?;
         }
-        let tmp = with_suffix(&target, ".tmp");
-        {
-            let mut f = File::create(&tmp)?;
+        // 一時ファイルは排他的に作る（同じ名前のファイル、たとえば別の用途のファイルを切り詰めない）。
+        // 名前が使われていれば次の名前にし、失敗したら自分で作った一時ファイルだけを消す
+        let (tmp, mut f) = {
+            let mut i = 0;
+            loop {
+                let tmp = if i == 0 {
+                    with_suffix(&target, ".tmp")
+                } else {
+                    with_suffix(&target, &format!(".{i}.tmp"))
+                };
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)
+                {
+                    Ok(f) => break (tmp, f),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && i < 1000 => i += 1,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        let written = (|| -> Result<()> {
             f.write_all(format!("{run_id}\n").as_bytes())?;
             f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &target)?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, &target)?;
         sync_dir(dir.as_deref().unwrap_or(Path::new(".")))?;
         Ok(())
     }
 
     /// 消す（なければ何もしない）。
     pub fn remove(&self) -> Result<()> {
-        match std::fs::remove_file(self.target()?) {
+        let Some(target) = self.existing_target()? else {
+            return Ok(());
+        };
+        match std::fs::remove_file(target) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -513,6 +561,33 @@ mod tests {
         s.remove().unwrap();
         assert_eq!(s.read().unwrap(), None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 読む・消すときは、ディレクトリを作らない。書くときの一時ファイルは、同じ名前のファイルを
+    /// 切り詰めない（別の名前にする）。
+    #[test]
+    fn state_file_does_not_create_dirs_or_truncate_files() {
+        let d = temp_dir("state-nocreate");
+        let s = StateFile::new(d.join("missing/sub/paper.state"));
+        assert_eq!(s.read().unwrap(), None);
+        s.remove().unwrap();
+        assert!(
+            !d.join("missing").exists(),
+            "読む・消すだけではディレクトリを作らない"
+        );
+        let s = StateFile::new(d.join("paper.state"));
+        std::fs::write(d.join("paper.state.tmp"), "keep me").unwrap();
+        s.write(5).unwrap();
+        assert_eq!(s.read().unwrap(), Some(5));
+        assert_eq!(
+            std::fs::read_to_string(d.join("paper.state.tmp")).unwrap(),
+            "keep me",
+            "同じ名前のファイルを切り詰めない"
+        );
+        assert!(
+            !d.join("paper.state.1.tmp").exists(),
+            "一時ファイルは残さない"
+        );
     }
 
     /// 状態ファイルを別名のシンボリックリンクで指しても、読み書きはリンク先に対して行い、

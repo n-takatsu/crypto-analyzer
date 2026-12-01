@@ -390,6 +390,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             // 確認だけのときも、実際の復元と同じ基準（このプログラムで開けるスキーマか）で確かめる
             storage::backup::check_restorable(&c, &file)?;
+            // 一時ファイルに写して、起動時と同じ確認（必要なテーブル・古い版の移行）を通ることも確かめる
+            storage::backup::check_openable(&cli.db, &file)?;
             // 写しの隣の状態ファイルの記録（<写し>.state）は、置き換える前に読んで確かめる
             // （読めない記録や、写しにない実行を指す記録のために、データベースだけ置き換わった
             //   状態や、次の起動が止まる状態にしないように）
@@ -402,7 +404,7 @@ fn run(cli: Cli) -> Result<()> {
                         .with_context(|| format!("{} を読めません", companion.display()))?;
                     if !storage::backup::has_paper_run(&file, id)? {
                         bail!(
-                            "{} の実行 {id} が写しにデモの実行として見つからないため、復元しません（--state-file を付けずに復元し、状態ファイルを手で合わせてください）",
+                            "{} の実行 {id} が写しに状態ファイルで続けられるデモの実行（複数候補・総当たりの親や候補でないもの）として見つからないため、復元しません（--state-file を付けずに復元し、状態ファイルを手で合わせてください）",
                             companion.display()
                         );
                     }

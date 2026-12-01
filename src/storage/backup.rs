@@ -89,6 +89,11 @@ pub fn backup(
     create_dir_all_synced(dir)?;
     // 絶対パスにしておく（VACUUM INTO に渡す名前が `file:` で始まって URI として読まれないように）
     let dir = &std::fs::canonicalize(dir)?;
+    // 同じ置き場所の同じ DB のバックアップは、写しの作成から古い写しの削除まで順に行う
+    // （並べて動かしても、互いの写しを消し合わず、遅れて公開した古い写しが新しい写しを消さない
+    //   ように。名前の時刻もロックの中で決めるので、作った順と名前の順がそろう）
+    let lock_path = dir.join(format!("{}lock", backup_prefix(db_path)));
+    let _dir_lock = dir_lock_for(lock_exclusive_wait(&lock_path), keep)?;
     // 名前には時刻とプロセス ID を入れる（同じミリ秒に別のプロセスが作っても、互いの写しを置き換えない）
     let base = format!(
         "{}{}-{}",
@@ -134,14 +139,10 @@ pub fn backup(
         let (state_recorded, state_skipped) =
             judge_state(state_before, state_after, |id| has_paper_run(&partial, id))?;
         std::fs::File::open(&partial)?.sync_all()?;
-        // 公開・状態の記録・古い写しの削除は、同じ置き場所の同じ DB のバックアップどうしで順に行う
-        // （並べて動かしても、互いの写しを世代として消し合わないように）。写しを作るのはその前でよい
-        let lock_path = dir.join(format!("{}lock", backup_prefix(db_path)));
-        let dir_lock = dir_lock_for(lock_exclusive_wait(&lock_path), keep)?;
         let path = publish(&partial, dir, &name)?;
-        Ok((check, state_recorded, state_skipped, dir_lock, path))
+        Ok((check, state_recorded, state_skipped, path))
     })();
-    let (check, state_recorded, state_skipped, _dir_lock, path) = match prepared {
+    let (check, state_recorded, state_skipped, path) = match prepared {
         Ok(v) => v,
         Err(e) => return Err(discard_partial(&partial, e)),
     };
@@ -348,14 +349,17 @@ fn judge_state(
     })
 }
 
-/// 写しに、その ID のデモの実行があるか。
+/// 写しに、その ID の（状態ファイルで続けられる）デモの実行があるか。複数候補・総当たりの親や
+/// 候補の実行は、状態ファイルでは扱わないので含めない（`daemon::plan_start` と同じ条件）。
 pub fn has_paper_run(path: &Path, run_id: i64) -> Result<bool> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     Ok(conn.query_row(
-        "SELECT COUNT(*) > 0 FROM runs WHERE run_id = ?1 AND mode = 'paper'",
+        "SELECT COUNT(*) > 0 FROM runs
+         WHERE run_id = ?1 AND mode = 'paper' AND parent_run_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM runs c WHERE c.parent_run_id = runs.run_id)",
         [run_id],
         |r| r.get(0),
     )?)
@@ -400,6 +404,43 @@ pub fn verify(path: &Path) -> Result<Check> {
         detail,
         schema_version,
     })
+}
+
+/// 写し `from` を SQLite で読んで（隣の `-wal` の内容も含めて）`tmp` に一貫した形で写し、
+/// 壊れていないこと・このプログラムで開ける（起動時と同じ確認・移行を通る）ことを確かめる。
+/// `tmp` は、まだないファイルの名前（ASCII だけ・絶対パス）を渡す。
+fn prepare_copy(from: &Path, tmp: &Path) -> Result<()> {
+    let tmp_name = sqlite_path(tmp)?;
+    create_private_file(tmp)?;
+    let src = Connection::open_with_flags(
+        from,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    src.execute("VACUUM INTO ?1", [tmp_name])?;
+    drop(src);
+    // 一時ファイルそのものを確かめる
+    let c = verify(tmp)?;
+    check_restorable(&c, from)?;
+    // 起動時と同じ確認（必要なテーブル・列、古い版なら移行）を通ること。写しそのもの（from）は変えない
+    drop(Db::open_copy(tmp)?);
+    std::fs::File::open(tmp)?.sync_all()?;
+    Ok(())
+}
+
+/// 復元する前の確認（`--yes` なし）: 写しを、復元するデータベースと同じ場所の一時ファイルに写して、
+/// 実際の復元と同じ確認（壊れていない・開ける・移行できる）を行い、一時ファイルを消す。
+pub fn check_openable(db_path: &Path, from: &Path) -> Result<()> {
+    let db_path = canonical_path(db_path)?;
+    let dir = db_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let tmp = dir.join(format!(".restoring-{}-{}.tmp", stamp(), std::process::id()));
+    let r = prepare_copy(from, &tmp);
+    for ext in std::iter::once("").chain(SIDECARS) {
+        let _ = std::fs::remove_file(suffixed(&tmp, ext));
+    }
+    r
 }
 
 /// 復元の結果。
@@ -502,23 +543,10 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
     // 1. 写しを SQLite で読み、同じ場所の一時ファイルに一貫した形で写して確かめる（ここで失敗しても何も変えない）
     // 一時ファイルの名前は ASCII だけにする（VACUUM INTO には名前を文字列で渡すため）
     let tmp = dir.join(format!(".restoring-{stamp}-{}.tmp", std::process::id()));
-    let tmp_name = sqlite_path(&tmp)?;
-    create_private_file(&tmp)?;
-    let prepared = (|| -> Result<()> {
-        let src = Connection::open_with_flags(
-            from,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        src.execute("VACUUM INTO ?1", [tmp_name])?;
-        drop(src);
-        // 一時ファイルそのものを確かめる
-        let c = verify(&tmp)?;
-        check_restorable(&c, from)?;
-        std::fs::File::open(&tmp)?.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = prepared {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = prepare_copy(from, &tmp) {
+        for ext in std::iter::once("").chain(SIDECARS) {
+            let _ = std::fs::remove_file(suffixed(&tmp, ext));
+        }
         return Err(e);
     }
     // 2. 今のデータベースと -wal・-shm・-journal を、組のまま別名で残す（今の場所には残したまま）
@@ -603,15 +631,44 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
     };
     // 3. 今の -wal・-shm・-journal を消してから（写しに古い WAL・ジャーナルが当たらないように）、
     //    一時ファイルを付け替える
-    let replaced = (|| -> Result<()> {
+    let mut removed: Vec<&str> = Vec::new();
+    let before_replace = (|| -> Result<()> {
         for ext in SIDECARS {
-            remove_if_exists(&live(ext))?;
+            if live(ext).exists() {
+                remove_if_exists(&live(ext))?;
+                removed.push(ext);
+            }
         }
         std::fs::rename(&tmp, &db_path)?;
-        sync_dir(&dir)
+        Ok(())
     })();
-    if let Err(e) = replaced {
+    if let Err(e) = before_replace {
+        // 本体を置き換える前に失敗した: 元の本体はそのまま。消した分の -wal などだけを、残した組から
+        // 戻す（残っている分には触らない。元の本体と、その確定した更新を読めるように）
         let _ = std::fs::remove_file(&tmp);
+        let mut errs = Vec::new();
+        for ext in &removed {
+            if let Err(r) = keep_file(&kept_of(ext), &live(ext)) {
+                errs.push(format!("{}: {r}", live(ext).display()));
+            }
+        }
+        if let Err(r) = sync_dir(&dir) {
+            errs.push(format!("{}: {r}", dir.display()));
+        }
+        let u = if errs.is_empty() {
+            for ext in &exts {
+                let _ = std::fs::remove_file(kept_of(ext));
+            }
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        };
+        return Err(undo_message(
+            format!("写しで置き換えられませんでした: {e}"),
+            u,
+        ));
+    }
+    if let Err(e) = sync_dir(&dir) {
         let u = undo();
         return Err(undo_message(
             format!("写しで置き換えられませんでした: {e}"),
@@ -798,6 +855,18 @@ mod tests {
                 "再開できない ID は残さない"
             );
         }
+        // 複数候補・総当たりの親や候補の実行も、状態ファイルでは扱わないので残さない
+        insert_run(db.conn(), 10, "paper");
+        insert_run(db.conn(), 11, "paper");
+        db.conn()
+            .execute("UPDATE runs SET parent_run_id = 10 WHERE run_id = 11", [])
+            .unwrap();
+        for id in [10, 11] {
+            st.write(id).unwrap();
+            let c = backup(&db, &path, &bk, None, Some(&st)).unwrap();
+            assert_eq!(c.state_recorded, None, "{id}");
+            assert!(!state_companion(&c.path).exists());
+        }
         // 状態ファイルがなければ何も残さず、知らせることもない
         st.remove().unwrap();
         let c = backup(&db, &path, &bk, None, Some(&st)).unwrap();
@@ -868,6 +937,34 @@ mod tests {
         );
     }
 
+    /// 復元前の確認は、壊れていなくても必要なテーブルがない写しを拒否する（置き換える前に止める）。
+    #[test]
+    fn check_openable_rejects_copies_without_the_tables() {
+        let d = temp_dir("openable");
+        let path = d.join("m.db");
+        drop(Db::open(&path).unwrap());
+        let ok = backup(&Db::open(&path).unwrap(), &path, &d, None, None)
+            .unwrap()
+            .path;
+        check_openable(&path, &ok).unwrap();
+        let bad = d.join("bad.db");
+        {
+            let c = Connection::open(&bad).unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE schema_version (version INTEGER NOT NULL); INSERT INTO schema_version VALUES ({SCHEMA_VERSION});"
+            ))
+            .unwrap();
+        }
+        assert!(check_openable(&path, &bad).is_err());
+        assert!(restore(&path, &bad).is_err(), "復元も置き換える前に止める");
+        let left: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains("restoring") || n.contains("before-restore"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
     /// 同じ置き場所の同じ DB のバックアップを並べて `--keep 1` で動かしても、互いの写しを消し合って
     /// 写しが 1 つも残らない、ということがない（公開・削除を順に行う）。
     #[test]
@@ -912,6 +1009,7 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&bk)
             .unwrap()
             .map(|e| e.unwrap().file_name())
+            .filter(|n| n != "m.db.backup-lock")
             .collect();
         assert!(left.is_empty(), "{left:?}");
         let gone = discard_partial(&bk.join("none.partial"), Error::Invalid("x".into()));
@@ -1106,7 +1204,7 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&raw)
             .unwrap()
             .map(|e| e.unwrap().file_name())
-            .filter(|n| n != "t.db" && n != "t.db.lock")
+            .filter(|n| n != "t.db" && n != "t.db.lock" && n != "m.db.backup-lock")
             .collect();
         assert!(left.is_empty(), "一時ファイルも残さない: {left:?}");
     }

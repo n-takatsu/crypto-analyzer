@@ -22,6 +22,7 @@ secrets/
 *.db.run-*.lock
 *.state
 *.state.tmp
+*.state.*.tmp
 *.restoring-*.tmp
 *.partial
 *.bak-wal
