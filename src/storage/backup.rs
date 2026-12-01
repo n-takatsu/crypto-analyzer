@@ -229,16 +229,17 @@ fn backup_order_key(path: &Path) -> String {
 /// すでにあれば置き換えず、`<name>-1.bak`・`<name>-2.bak`… と別の名前にする（別のコンテナで
 /// プロセス ID が同じになり、同じミリ秒に作った場合など）。
 ///
-/// 置き換えないように、ハードリンク（同じ名前があれば失敗する）で公開してから `.partial` を消す。
-/// ハードリンクを使えない場所（exFAT の外付けドライブなど）では、`<name>.bak.reserve` を排他的に
-/// 作って名前を確保し、`.bak` がないことを確かめてから付け替える（確保は同じ手順のプロセスどうしで
-/// 排他になる）。途中で止まっても残るのは `.reserve` だけで、未完成の `.bak` は残さない
+/// どちらの公開の仕方でも、先に `<name>.bak.reserve` を排他的に作って名前を確保する（確保は
+/// プロセスどうしで排他になる）。そのうえで、ハードリンク（同じ名前があれば失敗する）で公開して
+/// から `.partial` を消す。ハードリンクを使えない場所（exFAT の外付けドライブなど）では、`.bak` が
+/// ないことを確かめてから付け替える。途中で止まっても残るのは `.reserve` だけで、未完成の `.bak` は残さない
 /// （`--keep` は `.bak` だけを数える）。
 fn publish(partial: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
     publish_with(partial, dir, name, true)
 }
 
 fn publish_with(partial: &Path, dir: &Path, name: &str, hard_link: bool) -> Result<PathBuf> {
+    let mut hard_link = hard_link;
     for i in 0..1000 {
         let path = if i == 0 {
             dir.join(format!("{name}.bak"))
@@ -248,35 +249,36 @@ fn publish_with(partial: &Path, dir: &Path, name: &str, hard_link: bool) -> Resu
         if state_companion(&path).exists() {
             continue;
         }
-        if hard_link {
-            match std::fs::hard_link(partial, &path) {
-                Ok(()) => {
-                    std::fs::remove_file(partial)?;
-                    return Ok(path);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                // ハードリンクを使えない場所: 名前を確保して付け替える
-                Err(_) => return publish_with(partial, dir, name, false),
-            }
-        }
+        // どちらの公開の仕方でも、先に `<写し>.reserve` を排他的に作って名前を確保する
+        // （ハードリンクで公開するプロセスと、付け替えで公開するプロセスが同じ名前を取り合わないように）
         let reserve = suffixed(&path, ".reserve");
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&reserve)
-        {
-            Ok(_) => {}
+        match try_create_private_file(&reserve) {
+            Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
-        if path.exists() {
-            let _ = std::fs::remove_file(&reserve);
-            continue;
-        }
-        let renamed = std::fs::rename(partial, &path);
+        let published = (|| -> Result<bool> {
+            if hard_link {
+                match std::fs::hard_link(partial, &path) {
+                    Ok(()) => {
+                        std::fs::remove_file(partial)?;
+                        return Ok(true);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+                    // ハードリンクを使えない場所: 付け替えで公開する
+                    Err(_) => hard_link = false,
+                }
+            }
+            if path.exists() {
+                return Ok(false);
+            }
+            std::fs::rename(partial, &path)?;
+            Ok(true)
+        })();
         let _ = std::fs::remove_file(&reserve);
-        renamed?;
-        return Ok(path);
+        if published? {
+            return Ok(path);
+        }
     }
     Err(Error::Invalid(format!(
         "{} に写しの名前を決められませんでした（{name}.bak などがすでにあります）",
@@ -819,6 +821,16 @@ mod tests {
             "先の写しはそのまま"
         );
         assert!(!d.join("a.partial").exists());
+        // ハードリンクで公開するときも、確保（.reserve）されている名前は使わない
+        std::fs::write(d.join("m.db.backup-y.bak.reserve"), "").unwrap();
+        std::fs::write(d.join("c.partial"), "y").unwrap();
+        let p = publish(&d.join("c.partial"), &d, "m.db.backup-y").unwrap();
+        assert_eq!(p, d.join("m.db.backup-y-1.bak"));
+        assert!(!d.join("m.db.backup-y.bak").exists());
+        assert!(
+            !d.join("m.db.backup-y-1.bak.reserve").exists(),
+            "確保は後で消す"
+        );
         // ハードリンクを使えない場所: 名前の確保（.reserve）でも置き換えず、途中で止まって残った
         // 確保（.reserve）の名前も避ける。未完成の .bak は残さない
         std::fs::write(d.join("m.db.backup-x-3.bak.reserve"), "").unwrap();
