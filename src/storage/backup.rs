@@ -120,47 +120,30 @@ pub fn backup(
             }
         }
     };
-    let partial_name = sqlite_path(&partial)?;
-    if let Err(e) = db.conn().execute("VACUUM INTO ?1", [partial_name]) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(e.into());
-    }
-    let check = verify(&partial)?;
-    if let Err(e) = check_restorable(&check, &partial) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(Error::Invalid(format!(
-            "作った写しの確認で問題が見つかりました: {e}"
-        )));
-    }
-    let state_after = match state {
-        Some(st) => st.read().map_err(|e| e.to_string()),
-        None => Ok(None),
-    };
-    let (state_recorded, state_skipped) =
-        match judge_state(state_before, state_after, |id| has_paper_run(&partial, id)) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = std::fs::remove_file(&partial);
-                return Err(e);
-            }
+    // 公開するまでのどこで失敗しても、DB の写しを含む .partial を残さない（消せなければ場所を示す）
+    let prepared = (|| -> Result<_> {
+        let partial_name = sqlite_path(&partial)?;
+        db.conn().execute("VACUUM INTO ?1", [partial_name])?;
+        let check = verify(&partial)?;
+        check_restorable(&check, &partial)
+            .map_err(|e| Error::Invalid(format!("作った写しの確認で問題が見つかりました: {e}")))?;
+        let state_after = match state {
+            Some(st) => st.read().map_err(|e| e.to_string()),
+            None => Ok(None),
         };
-    std::fs::File::open(&partial)?.sync_all()?;
-    // 公開・状態の記録・古い写しの削除は、同じ置き場所の同じ DB のバックアップどうしで順に行う
-    // （並べて動かしても、互いの写しを世代として消し合わないように）。写しを作るのはその前でよい
-    let lock_path = dir.join(format!("{}lock", backup_prefix(db_path)));
-    let _dir_lock = match dir_lock_for(lock_exclusive_wait(&lock_path), keep) {
-        Ok(l) => l,
-        Err(e) => {
-            let _ = std::fs::remove_file(&partial);
-            return Err(e);
-        }
-    };
-    let path = match publish(&partial, dir, &name) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = std::fs::remove_file(&partial);
-            return Err(e);
-        }
+        let (state_recorded, state_skipped) =
+            judge_state(state_before, state_after, |id| has_paper_run(&partial, id))?;
+        std::fs::File::open(&partial)?.sync_all()?;
+        // 公開・状態の記録・古い写しの削除は、同じ置き場所の同じ DB のバックアップどうしで順に行う
+        // （並べて動かしても、互いの写しを世代として消し合わないように）。写しを作るのはその前でよい
+        let lock_path = dir.join(format!("{}lock", backup_prefix(db_path)));
+        let dir_lock = dir_lock_for(lock_exclusive_wait(&lock_path), keep)?;
+        let path = publish(&partial, dir, &name)?;
+        Ok((check, state_recorded, state_skipped, dir_lock, path))
+    })();
+    let (check, state_recorded, state_skipped, _dir_lock, path) = match prepared {
+        Ok(v) => v,
+        Err(e) => return Err(discard_partial(&partial, e)),
     };
     if let Some(id) = state_recorded {
         // 一時ファイルに書いて同期してから最終の名前にする（途中で止まっても空の記録を残さない）
@@ -299,6 +282,18 @@ fn publish_with(partial: &Path, dir: &Path, name: &str, hard_link: bool) -> Resu
         "{} に写しの名前を決められませんでした（{name}.bak などがすでにあります）",
         dir.display()
     )))
+}
+
+/// 公開できなかった写し（`.partial`）を消して、元のエラーを返す。消せなければ、その場所も示す
+/// （DB の写しを、知らないうちに残さないように）。
+fn discard_partial(partial: &Path, e: Error) -> Error {
+    match remove_if_exists(partial) {
+        Ok(()) => e,
+        Err(r) => Error::Invalid(format!(
+            "{e}（作りかけの写し {} を消せませんでした: {r}。手で消してください）",
+            partial.display()
+        )),
+    }
 }
 
 /// 置き場所のロックを取った結果から、続けてよいかを決める。ロックを使えない場所（一部の
@@ -576,7 +571,8 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
                 return Err(format!("{}: {e}", db_path.display()));
             }
         } else if let Err(e) = remove_if_exists(&db_path) {
-            errs.push(format!("{}: {e}", db_path.display()));
+            // 置き換えた DB を消せなければ、元の -wal などは戻さない（組み合わさらないように）
+            return Err(format!("{}: {e}", db_path.display()));
         }
         for ext in exts.iter().filter(|e| !e.is_empty()) {
             if let Err(e) = keep_file(&kept_of(ext), &live(ext)) {
@@ -889,6 +885,25 @@ mod tests {
             assert_eq!(left.len(), 1, "{left:?}");
             assert!(made.contains(&left[0]), "残るのは今作った写しのどちらか");
         }
+    }
+
+    /// 公開する前に失敗したら、作りかけの写し（.partial）を残さない。
+    #[test]
+    fn failed_backup_leaves_no_partial() {
+        let d = temp_dir("partial-left");
+        let path = d.join("m.db");
+        let db = Db::open(&path).unwrap();
+        // スキーマのバージョンの記録を消すと、作った写しの確認で止まる
+        db.conn().execute("DELETE FROM schema_version", []).unwrap();
+        let bk = d.join("bk");
+        assert!(backup(&db, &path, &bk, None, None).is_err());
+        let left: Vec<_> = std::fs::read_dir(&bk)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let gone = discard_partial(&bk.join("none.partial"), Error::Invalid("x".into()));
+        assert_eq!(gone.to_string(), Error::Invalid("x".into()).to_string());
     }
 
     /// 置き場所のロックを使えない場所では、`--keep` がなければロックなしで続け、あれば止める。
