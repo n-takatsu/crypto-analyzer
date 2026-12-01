@@ -19,7 +19,11 @@ pub struct Migration {
 }
 
 /// v1 から順の移行 SQL（`migrations/000N_*.sql`）。スキーマを変えたらここに足す（migrations/README.md）。
-pub const MIGRATIONS: &[Migration] = &[];
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 2,
+    name: "入金を除く損益のビュー（#36）",
+    sql: include_str!("../../migrations/0002_deposit_pnl_views.sql"),
+}];
 
 /// 移行の起点（v1）の凍結した写し。移行のテストだけに使う。
 #[cfg(test)]

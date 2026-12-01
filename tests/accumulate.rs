@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use rust_decimal::Decimal;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 
 use crypto_analyzer::catalog::{Catalog, import};
 use crypto_analyzer::config::RunFile;
@@ -346,6 +347,34 @@ fn buys_each_asset_once_per_week_never_sells_and_records_deposits() {
     assert_eq!(rows[0].deposited_jpy, Some(dec("40000")));
     assert_eq!(rows[0].pnl_jpy, Some(fin - dec("40000")));
     assert!(rows[0].total_return.unwrap() < dec("0.5"));
+
+    // ビューも入金を損益に数えない（#36）。損益率は report の時間加重と同じ、日次損益の合計は 評価額 − 入金の累計
+    // （ビューは REAL で計算するので、金額は受け取ったところで Decimal にし、1 円未満の差を許す）
+    let (v_ret, v_dep, v_pnl): (f64, f64, f64) = c
+        .query_row(
+            "SELECT total_return, final_deposited_jpy, pnl_jpy FROM v_run_summary WHERE run_id = ?1",
+            [r.run_id],
+            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+        )
+        .unwrap();
+    let daily_sum: f64 = c
+        .query_row(
+            "SELECT SUM(total_pnl_jpy) FROM v_daily_pnl WHERE run_id = ?1",
+            [r.run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    let jpy = |v: f64| Decimal::from_f64(v).unwrap();
+    let (v_dep, v_pnl, daily_sum) = (jpy(v_dep), jpy(v_pnl), jpy(daily_sum));
+    let tol = dec("0.000001");
+    assert!((v_dep - dec("40000")).abs() < tol, "{v_dep}");
+    assert!((v_pnl - (fin - dec("40000"))).abs() < tol, "{v_pnl}");
+    assert!((daily_sum - v_pnl).abs() < tol, "{daily_sum} / {v_pnl}");
+    // 損益率（比率）は f64 で近似の比較
+    assert!(
+        (v_ret - tr.to_f64().unwrap()).abs() < 1e-9,
+        "{v_ret} / {tr}"
+    );
 }
 
 #[test]

@@ -18,6 +18,7 @@
 
 import argparse
 import fcntl
+import sqlite3
 import json
 import os
 import sys
@@ -27,6 +28,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 QUERIES = HERE / "queries"
 HOST = "127.0.0.1"
+# 画面のクエリが前提にするスキーマのバージョン（v2 で v_run_summary・v_daily_pnl に入金の列を足した、#36）
+MIN_SCHEMA_VERSION = 2
 
 
 def load_queries() -> dict:
@@ -75,6 +78,18 @@ def hold_db_lock(db: Path):
     return fd
 
 
+def schema_version(db: Path):
+    """データベースに記録されたスキーマのバージョン（読み取り専用で開く。読めなければ None）。"""
+    try:
+        conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+        try:
+            return conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
 def metadata(db: Path) -> dict:
     return {
         "title": "crypto-analyzer の記録",
@@ -103,6 +118,15 @@ def main() -> int:
     if hold_db_lock(db) is None:
         print(f"データベース {db} を復元中のため開けません（復元が終わってから起動してください）", file=sys.stderr)
         return 3
+    version = schema_version(db)
+    if version is None or version < MIN_SCHEMA_VERSION:
+        # 移行前のデータベースでは、画面のクエリが新しい列を見つけられない。書き込む移行は閲覧ツールでは行わない
+        print(
+            f"データベース {db} のスキーマ（v{version}）が古いため開けません。"
+            f"crypto-analyzer で一度開いて v{MIN_SCHEMA_VERSION} 以上に移行してから起動してください",
+            file=sys.stderr,
+        )
+        return 4
 
     meta = tempfile.NamedTemporaryFile("w", suffix=".json", prefix="crypto-analyzer-viewer-", delete=False, encoding="utf-8")
     with meta:

@@ -14,8 +14,9 @@ ExecStart=/opt/crypto-analyzer/viewer/.venv/bin/python /opt/crypto-analyzer/view
 Restart=on-failure
 RestartSec=10
 # 復元の最中で起動できなかったとき（終了コード 3）は、自動で再起動しない。復元が途中で止まった
-# データベースを確かめる前に画面に出さないよう、復元を確かめてから手動で起動する（systemctl start）
-RestartPreventExitStatus=3
+# データベースを確かめる前に画面に出さないよう、復元を確かめてから手動で起動する（systemctl start）。
+# スキーマが古く移行が要るとき（終了コード 4）も、再起動を繰り返さない
+RestartPreventExitStatus=3 4
 NoNewPrivileges=true
 PrivateTmp=true
 # 閲覧ツールは DB を書き換えない（WAL の共有メモリ -shm は読み取りにも要るので、data は書き込み可のまま）
