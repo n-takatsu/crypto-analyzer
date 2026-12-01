@@ -584,3 +584,47 @@ fn reusing_a_strategy_starts_a_fresh_purchase_record() {
     };
     assert_eq!(strip(fills(&db, a.run_id)), strip(fills(&db, b.run_id)));
 }
+
+/// 足の欠けで 1 週間まるごと判断時刻がないとき、デモの再開（#17）と同じく、再開した週の
+/// 1 回分だけ入金・購入し、欠けた週の分は見送る（まとめて入金・購入しない。#27）。
+#[test]
+fn missing_week_is_skipped_like_a_paper_resume() {
+    let (db, catalog) = setup("", None);
+    // 2 週目（1/15〜1/21 に確定する足 = 1/14〜1/20 に始まる足）を両方の銘柄で消す
+    db.conn()
+        .execute(
+            "DELETE FROM candles WHERE open_time >= ?1 AND open_time < ?2",
+            [day("2024-01-14").ms(), day("2024-01-21").ms()],
+        )
+        .unwrap();
+    let cfg = config();
+    let mut s = strategy(&cfg);
+    let r = run_backtest(&db, &catalog, &mut s, &cfg).unwrap();
+    let deposits: Vec<(i64, i64, String)> = db
+        .conn()
+        .prepare("SELECT ts, periods, amount_jpy FROM deposits WHERE run_id = ?1 ORDER BY ts")
+        .unwrap()
+        .query_map([r.run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(|x| x.unwrap())
+        .collect();
+    let weeks: Vec<i64> = deposits.iter().map(|d| week_of(d.0)).collect();
+    let w1 = week_of(day("2024-01-08").ms());
+    // 4 週間のうち、欠けた 2 週目の入金はない。どの入金も 1 期間分
+    assert_eq!(weeks, vec![w1, w1 + 2, w1 + 3], "{deposits:?}");
+    assert!(deposits.iter().all(|d| d.1 == 1), "{deposits:?}");
+    // 購入も、欠けた後の週に 2 期間分をまとめて買わない（各週の支出は予算 1 回分まで）
+    let mut spent: HashMap<i64, Decimal> = HashMap::new();
+    for (ts, _, side, jpy) in fills(&db, r.run_id) {
+        assert_eq!(side, "buy");
+        *spent.entry(week_of(ts)).or_default() += jpy;
+    }
+    assert!(!spent.contains_key(&(w1 + 1)), "欠けた週は買わない");
+    for (w, jpy) in &spent {
+        assert!(
+            *jpy <= dec("10000"),
+            "週 {w} の支出 {jpy} が 1 回分の予算を超えない"
+        );
+    }
+    assert!(spent.contains_key(&(w1 + 2)), "欠けた後の週は 1 回分を買う");
+}

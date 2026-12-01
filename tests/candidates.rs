@@ -18,7 +18,7 @@ use crypto_analyzer::report;
 use crypto_analyzer::report::risk::{RiskMeasure, RiskOptions, RiskSort};
 use crypto_analyzer::storage::{Db, candles::upsert_candles};
 use crypto_analyzer::strategy::hold::HoldStrategy;
-use crypto_analyzer::strategy::mean_reversion::{MeanReversion, MeanReversionParams};
+use crypto_analyzer::strategy::mean_reversion::{HoldBasis, MeanReversion, MeanReversionParams};
 use crypto_analyzer::strategy::momentum::{MomentumParams, MomentumRotation};
 
 const DAY: i64 = 86_400_000;
@@ -157,6 +157,8 @@ fn mr_params() -> MeanReversionParams {
         lookback: 3,
         entry_drop: dec("0.10"),
         max_hold_bars: 0,
+        hold_basis: HoldBasis::Bars,
+        interval: Interval::Day1,
     }
 }
 

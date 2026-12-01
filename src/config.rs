@@ -19,7 +19,7 @@ use crate::strategy::Strategy;
 use crate::strategy::StrategyParams;
 use crate::strategy::accumulate::{Accumulate, AccumulateParams, Period};
 use crate::strategy::hold::HoldStrategy;
-use crate::strategy::mean_reversion::{MeanReversion, MeanReversionParams};
+use crate::strategy::mean_reversion::{HoldBasis, MeanReversion, MeanReversionParams};
 use crate::strategy::momentum::{MomentumParams, MomentumRotation};
 use crate::strategy::phased::{DepositsAfter, Phase, Phased, Postpone, PostponeMode};
 use crate::{Error, Result};
@@ -150,6 +150,8 @@ pub struct StrategySection {
     /// `mean_reversion` のパラメータ（`lookback` も使う）
     pub entry_drop: Option<String>,
     pub max_hold_bars: Option<usize>,
+    /// 保有の上限の数え方: `bars`（時間。既定）か `decisions`（判断の回数）（#27）
+    pub hold_basis: Option<String>,
     /// `accumulate` のパラメータ（`lookback` も使う。銘柄は `asset` か `targets`）
     /// 期間: `weekly`（JST の月曜 0 時で区切る）または `days`（`period_days` 日ごと、期間の開始日から数える）
     pub period: Option<String>,
@@ -253,7 +255,9 @@ impl StrategySection {
                 Ok(Box::new(HoldStrategy::new(asset)))
             }
             "momentum_rotation" => Ok(Box::new(MomentumRotation::new(self.momentum_params()?)?)),
-            "mean_reversion" => Ok(Box::new(MeanReversion::new(self.mean_reversion_params()?)?)),
+            "mean_reversion" => Ok(Box::new(MeanReversion::new(
+                self.mean_reversion_params(interval)?,
+            )?)),
             "accumulate" => Ok(Box::new(Accumulate::new(
                 self.accumulate_params()?,
                 interval,
@@ -339,7 +343,7 @@ impl StrategySection {
         Ok(p)
     }
 
-    pub fn mean_reversion_params(&self) -> Result<MeanReversionParams> {
+    pub fn mean_reversion_params(&self, interval: Interval) -> Result<MeanReversionParams> {
         let s = self;
         let p = MeanReversionParams {
             lookback: s.lookback.ok_or_else(|| {
@@ -351,9 +355,17 @@ impl StrategySection {
                 )
             })?)?,
             max_hold_bars: s.max_hold_bars.unwrap_or(0),
+            hold_basis: s.hold_basis()?,
+            interval,
         };
         p.validate()?;
         Ok(p)
+    }
+
+    fn hold_basis(&self) -> Result<HoldBasis> {
+        self.hold_basis
+            .as_deref()
+            .map_or(Ok(HoldBasis::Bars), HoldBasis::parse)
     }
 }
 
@@ -589,7 +601,8 @@ impl RunFile {
     }
 
     pub fn mean_reversion_params(&self) -> Result<MeanReversionParams> {
-        self.strategy.mean_reversion_params()
+        self.strategy
+            .mean_reversion_params(Interval::parse(&self.run.interval)?)
     }
 
     /// パラメータで決まる戦略（`hold` は対象外）。
@@ -697,6 +710,8 @@ impl RunFile {
                         lookback,
                         entry_drop,
                         max_hold_bars,
+                        hold_basis: s.hold_basis()?,
+                        interval: Interval::parse(&self.run.interval)?,
                     };
                     p.validate()?;
                     combos.push(StrategyParams::MeanReversion(p));

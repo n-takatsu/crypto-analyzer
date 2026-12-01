@@ -533,6 +533,8 @@ struct Runner<'a> {
     resume_force: bool,
     /// 再開して最初に処理する判断時刻で記録する、中断した区間（写しの時刻・処理しなかった判断時刻の数・説明）。
     pending_gap: Option<(Timestamp, usize, Vec<String>)>,
+    /// 直前に処理した判断時刻（足の欠けで判断時刻が抜けたかを見る。#27）。
+    last_tick: Option<Timestamp>,
     /// 実行の条件（手数料・送金手数料・利回りサービス・銘柄と上場廃止の記録・銘柄リスト）の要約値（#17）。
     conditions_digest: Option<String>,
     /// 再開の履歴に残す内容（前の状態・失敗の理由・元の実行との違いの警告）。
@@ -832,6 +834,7 @@ impl<'a> Runner<'a> {
             resumed_from: None,
             resume_force: false,
             pending_gap: None,
+            last_tick: None,
             conditions_digest: Some(conditions_digest(
                 conn,
                 &cfg.exchange,
@@ -1527,7 +1530,21 @@ impl<'a> Runner<'a> {
     }
 
     fn tick(&mut self, t: Timestamp) -> Result<()> {
-        // 積立の入金（#22）。期間に入った最初の判断時刻に、その期間（と判断時刻がなかった期間）の分を入金する
+        // 足の欠け（バックテスト）や足が揃わず見送った判断時刻（デモ）で、積立の期間をまたいで判断時刻が
+        // 抜けていれば、デモの再開（#17）と同じく再開した期間の 1 回分だけ入金・購入し、残りは見送る（#27）。
+        // デモの再開では、ここに来る前に同じ処理を済ませている（2 回目は何もしない）
+        if let Some(prev) = self.last_tick.replace(t)
+            && t.ms() - prev.ms() > self.cfg.interval.duration_ms()
+        {
+            for n in self.skip_gap_periods(prev, t) {
+                tracing::warn!(
+                    run_id = self.run_id,
+                    "{} の判断時刻で: {n}",
+                    t.to_jst_string()
+                );
+            }
+        }
+        // 積立の入金（#22）。期間に入った最初の判断時刻に、その期間の分を入金する
         self.credit_deposits(t)?;
         // 段階の切替（#23）。予定日の後の最初の判断時刻に、延期の条件を見てから切り替える（売買はしない）
         self.update_phase(t)?;
@@ -1710,7 +1727,8 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
-    /// デモを再開したとき、中断中に始まった積立の期間の分をまとめて入金・購入しない（#17）。
+    /// 判断時刻が抜けた区間（デモの中断、#17。足の欠け・見送った判断時刻、#27）の後で、
+    /// その間に始まった積立の期間の分をまとめて入金・購入しない。
     /// 入金と購入は再開した判断時刻の期間の 1 回分だけにし、それより前のまだの期間は見送る
     /// （比較基準にも入金しない）。見送った期間があれば、その説明を返す。
     fn skip_gap_periods(&mut self, from: Timestamp, t: Timestamp) -> Vec<String> {
@@ -1998,6 +2016,7 @@ impl<'a> Runner<'a> {
         self.deposited_through = cp.deposited_through;
         self.deposited_jpy = cp.deposited_jpy;
         self.phase = cp.phase;
+        self.last_tick = Some(cp.ts);
         // 元の実行との違い（プログラムの版・条件）は拒否せず、警告として再開の履歴に残す
         let (stored_code, stored_conditions, failure): (
             Option<String>,
@@ -2029,8 +2048,8 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
-    /// 積立の入金（#22）。判断時刻 `t` の期間までの、まだ入金していない期間の分をまとめて入金する
-    /// （足の欠けで判断時刻がなかった期間の分も含め、予算を飛ばさない）。比較基準にも同じ額を入金する。
+    /// 積立の入金（#22）。判断時刻 `t` の期間までの、まだ入金していない期間の分を入金する。
+    /// 判断時刻が抜けた期間の分は、先に `skip_gap_periods` で見送り済みにしている（#27）。比較基準にも同じ額を入金する。
     fn credit_deposits(&mut self, t: Timestamp) -> Result<()> {
         if self.deposit.is_none() {
             return Ok(());

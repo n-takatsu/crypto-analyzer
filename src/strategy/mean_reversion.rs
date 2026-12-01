@@ -2,15 +2,38 @@
 //!
 //! JPY で待機中は、対象銘柄の過去 N 本の騰落率を調べ、`entry_drop` 以上下げた銘柄のうち
 //! 最も下げた銘柄を買う。保有中は、最新の終値が直近 N 本の終値の平均に戻ったら売って JPY に戻る。
-//! 保有が `max_hold_bars` 本に達しても戻らなければ売る（0 なら上限なし）。
+//! 保有が `max_hold_bars` に達しても戻らなければ売る（0 なら上限なし）。
+//! 上限は既定では時間（保有を始めた判断時刻からの足の本数）で数え、デモの中断中や足の欠けの間も
+//! 保有の期間に含める。`hold_basis = "decisions"` なら、戦略が判断した回数で数える（#27）。
 //! 本ツールは投資助言を行わない。パラメータの良し悪しはバックテストの結果から利用者が判断する。
 
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 
 use super::{CostView, Decision, HoldingView, MarketView, Strategy, Target};
-use crate::domain::{Asset, fmt_dec};
+use crate::domain::{Asset, Interval, Timestamp, fmt_dec};
 use crate::{Error, Result};
+
+/// 保有の上限（`max_hold_bars`）の数え方（#27）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldBasis {
+    /// 時間（保有を始めた判断時刻からの足の本数）。中断・足の欠けの間も数える。
+    Bars,
+    /// 戦略が判断した回数。中断・足の欠けの間は数えない。
+    Decisions,
+}
+
+impl HoldBasis {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "bars" => Ok(HoldBasis::Bars),
+            "decisions" => Ok(HoldBasis::Decisions),
+            other => Err(Error::Invalid(format!(
+                "strategy.hold_basis は \"bars\" か \"decisions\" にしてください（{other}）"
+            ))),
+        }
+    }
+}
 
 /// パラメータ。
 #[derive(Debug, Clone, PartialEq)]
@@ -19,8 +42,12 @@ pub struct MeanReversionParams {
     pub lookback: usize,
     /// 買う条件の下落率（例: 0.10 = 10% 以上下げた銘柄を買う）。正の値で指定する。
     pub entry_drop: Decimal,
-    /// 保有の上限（判断時刻の回数）。平均に戻らなくてもこの回数で売る。0 なら上限なし。
+    /// 保有の上限。平均に戻らなくてもここに達したら売る。0 なら上限なし。数え方は `hold_basis`。
     pub max_hold_bars: usize,
+    /// 保有の上限の数え方（既定は時間）。
+    pub hold_basis: HoldBasis,
+    /// 足の間隔（時間で数えるときに使う。実行の設定の値）。
+    pub interval: Interval,
 }
 
 impl MeanReversionParams {
@@ -40,11 +67,17 @@ impl MeanReversionParams {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "lookback": self.lookback,
             "entry_drop": fmt_dec(self.entry_drop),
             "max_hold_bars": self.max_hold_bars,
-        })
+        });
+        // 判断の回数で数える（#27 より前と同じ）ときは書かない。#27 より前の実行の
+        // パラメータと一致させ、`hold_basis = "decisions"` で再開できるようにする
+        if self.hold_basis == HoldBasis::Bars {
+            v["hold_basis"] = json!("bars");
+        }
+        v
     }
 }
 
@@ -52,12 +85,31 @@ pub struct MeanReversion {
     p: MeanReversionParams,
     /// 保有中の銘柄と、保有を始めた判断時刻から数えた判断の回数。
     held: Option<(Asset, usize)>,
+    /// 保有を始めた判断時刻（時間で数えるときに使う）。
+    since: Option<Timestamp>,
 }
 
 impl MeanReversion {
     pub fn new(p: MeanReversionParams) -> Result<Self> {
         p.validate()?;
-        Ok(MeanReversion { p, held: None })
+        Ok(MeanReversion {
+            p,
+            held: None,
+            since: None,
+        })
+    }
+
+    /// 保有の回数（上限と比べる値）。時間で数えるときは、保有を始めた判断時刻からの足の本数 + 1。
+    fn hold_count(&self, decisions: usize, now: Timestamp) -> usize {
+        match (self.p.hold_basis, self.since) {
+            (HoldBasis::Bars, Some(since)) => {
+                let bars = (now.ms() - since.ms()) / self.p.interval.duration_ms();
+                usize::try_from(bars.max(0))
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1)
+            }
+            _ => decisions,
+        }
     }
 
     /// N 本前の終値に対する最新の終値の騰落率。足が足りない、または基準価格が 0 以下なら None。
@@ -99,12 +151,19 @@ impl Strategy for MeanReversion {
     }
 
     fn state(&self) -> Value {
-        json!({ "held": self.held })
+        json!({ "held": self.held, "since": self.since.map(|t| t.ms()) })
     }
 
     fn restore_state(&mut self, v: &Value) -> Result<()> {
         self.held = serde_json::from_value(v["held"].clone())
             .map_err(|e| Error::Invalid(format!("逆張りの状態を読めません: {e}")))?;
+        // #27 より前の写しには `since` がない（判断の回数から次の判断時刻で補う）
+        self.since = match &v["since"] {
+            Value::Null => None,
+            x => Some(Timestamp(x.as_i64().ok_or_else(|| {
+                Error::Invalid("逆張りの状態（since）を読めません".into())
+            })?)),
+        };
         Ok(())
     }
 
@@ -142,11 +201,22 @@ impl Strategy for MeanReversion {
 
         // 保有中: 平均に戻ったか、保有の上限に達したら売る
         if let Some(h) = holding.asset.clone() {
-            let count = match &self.held {
+            let now = market.now();
+            let decisions = match &self.held {
                 Some((a, n)) if *a == h => n + 1,
-                _ => 1,
+                _ => {
+                    self.since = Some(now);
+                    1
+                }
             };
-            self.held = Some((h.clone(), count));
+            // 保有を始めた時刻がない（#27 より前の写しから再開した）ときは、判断の回数から補う
+            if self.since.is_none() {
+                let back =
+                    i64::try_from(decisions - 1).unwrap_or(0) * self.p.interval.duration_ms();
+                self.since = Some(Timestamp(now.ms() - back));
+            }
+            self.held = Some((h.clone(), decisions));
+            let count = self.hold_count(decisions, now);
             // 売る判断でも保有回数は消さない。売れずに保有が残れば、次の判断でも同じ理由で売る
             // （売れて JPY になれば、待機中の分岐で消す）
             if !market.universe().contains(&h) {
@@ -163,14 +233,19 @@ impl Strategy for MeanReversion {
                 _ => {}
             }
             if self.p.max_hold_bars > 0 && count >= self.p.max_hold_bars {
+                let unit = match self.p.hold_basis {
+                    HoldBasis::Bars => "本（足の本数）",
+                    HoldBasis::Decisions => "回（判断の回数）",
+                };
                 return cash(format!(
-                    "{h} の保有が上限の {} 回に達したため売る",
+                    "{h} の保有が上限の {}{unit}に達したため売る",
                     self.p.max_hold_bars
                 ));
             }
             return hold(&h, format!("{h} が平均に戻るまで保有を続ける"));
         }
         self.held = None;
+        self.since = None;
 
         // JPY で待機中: 最も下げた銘柄（同率なら銘柄名順で先のもの）が下落の条件を満たせば買う
         let worst = scored
@@ -213,12 +288,132 @@ mod tests {
             lookback: 3,
             entry_drop: dec("0.1"),
             max_hold_bars: 5,
+            hold_basis: HoldBasis::Bars,
+            interval: Interval::Day1,
         };
         let mut a = MeanReversion::new(p.clone()).unwrap();
         a.held = Some(("ETH".into(), 3));
+        a.since = Some(Timestamp(12_345));
         let mut b = MeanReversion::new(p).unwrap();
         b.restore_state(&a.state()).unwrap();
         assert_eq!(b.held, Some(("ETH".into(), 3)));
+        assert_eq!(
+            b.since,
+            Some(Timestamp(12_345)),
+            "保有を始めた時刻も戻る（#27）"
+        );
+    }
+
+    /// 保有の上限を時間で数えると、判断のなかった間（中断・足の欠け）も数える。
+    /// 判断の回数で数えると、その間は増えない（#27）。
+    #[test]
+    fn hold_limit_counts_time_or_decisions() {
+        let day = Interval::Day1.duration_ms();
+        let run = |basis: HoldBasis| {
+            let mut s = MeanReversion::new(MeanReversionParams {
+                lookback: 3,
+                entry_drop: dec("0.10"),
+                max_hold_bars: 3,
+                hold_basis: basis,
+                interval: Interval::Day1,
+            })
+            .unwrap();
+            // 平均（100）を下回ったまま保有を続ける
+            let data = bars(&["100", "100", "100", "80"]);
+            let mut out = Vec::new();
+            // 1 日目に保有を始め、2 日目の後に 4 日中断して 7 日目に再開する
+            for d in [1, 2, 7] {
+                let universe = vec!["ETH".to_string()];
+                let candles = [("ETH", data.as_slice())].into_iter().collect();
+                let view = MarketView::new(Timestamp(d * day), &universe, candles);
+                let holding = HoldingView {
+                    asset: Some("ETH".into()),
+                    locked_until: None,
+                };
+                out.push(s.decide(&view, &holding, &costs()).target == Target::Cash);
+            }
+            (out, s)
+        };
+        // 時間: 7 日目は保有を始めてから 7 本目（上限 3 を超える）なので売る
+        let (sold, s) = run(HoldBasis::Bars);
+        assert_eq!(sold, vec![false, false, true]);
+        assert_eq!(s.since, Some(Timestamp(day)));
+        // 判断の回数: 7 日目はまだ 3 回目なので、ちょうど上限で売る（中断の間は数えない）
+        let (sold, _) = run(HoldBasis::Decisions);
+        assert_eq!(sold, vec![false, false, true]);
+        // 判断の回数で 2 回目までなら、時間では上限を超えていても売らない
+        let mut s = MeanReversion::new(MeanReversionParams {
+            lookback: 3,
+            entry_drop: dec("0.10"),
+            max_hold_bars: 3,
+            hold_basis: HoldBasis::Decisions,
+            interval: Interval::Day1,
+        })
+        .unwrap();
+        let data = bars(&["100", "100", "100", "80"]);
+        let mut last = None;
+        for d in [1, 9] {
+            let universe = vec!["ETH".to_string()];
+            let candles = [("ETH", data.as_slice())].into_iter().collect();
+            let view = MarketView::new(Timestamp(d * day), &universe, candles);
+            let holding = HoldingView {
+                asset: Some("ETH".into()),
+                locked_until: None,
+            };
+            last = Some(s.decide(&view, &holding, &costs()).target);
+        }
+        assert_ne!(
+            last,
+            Some(Target::Cash),
+            "判断は 2 回目なので上限に達しない"
+        );
+        // 同じ間隔を時間で数えると 9 本目なので売る
+        let mut s = MeanReversion::new(MeanReversionParams {
+            lookback: 3,
+            entry_drop: dec("0.10"),
+            max_hold_bars: 3,
+            hold_basis: HoldBasis::Bars,
+            interval: Interval::Day1,
+        })
+        .unwrap();
+        for d in [1, 9] {
+            let universe = vec!["ETH".to_string()];
+            let candles = [("ETH", data.as_slice())].into_iter().collect();
+            let view = MarketView::new(Timestamp(d * day), &universe, candles);
+            let holding = HoldingView {
+                asset: Some("ETH".into()),
+                locked_until: None,
+            };
+            last = Some(s.decide(&view, &holding, &costs()).target);
+        }
+        assert_eq!(last, Some(Target::Cash));
+    }
+
+    /// #27 より前の写し（保有を始めた時刻がない）から再開すると、判断の回数から補う。
+    #[test]
+    fn restore_without_since_estimates_from_decisions() {
+        let day = Interval::Day1.duration_ms();
+        let mut s = MeanReversion::new(MeanReversionParams {
+            lookback: 3,
+            entry_drop: dec("0.10"),
+            max_hold_bars: 0,
+            hold_basis: HoldBasis::Bars,
+            interval: Interval::Day1,
+        })
+        .unwrap();
+        s.restore_state(&json!({ "held": ["ETH", 2] })).unwrap();
+        assert_eq!(s.since, None);
+        let data = bars(&["100", "100", "100", "80"]);
+        let universe = vec!["ETH".to_string()];
+        let candles = [("ETH", data.as_slice())].into_iter().collect();
+        let view = MarketView::new(Timestamp(10 * day), &universe, candles);
+        let holding = HoldingView {
+            asset: Some("ETH".into()),
+            locked_until: None,
+        };
+        s.decide(&view, &holding, &costs());
+        // 3 回目の判断なので、2 本前から保有していたとみなす
+        assert_eq!(s.since, Some(Timestamp(8 * day)));
     }
 
     fn bars(closes: &[&str]) -> Vec<Candle> {
@@ -260,6 +455,8 @@ mod tests {
             lookback: 3,
             entry_drop: dec("0.10"),
             max_hold_bars: max_hold,
+            hold_basis: HoldBasis::Decisions,
+            interval: Interval::Day1,
         }
     }
 

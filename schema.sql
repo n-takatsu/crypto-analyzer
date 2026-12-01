@@ -509,7 +509,7 @@ CREATE TABLE IF NOT EXISTS deposits (
     run_id          INTEGER NOT NULL REFERENCES runs(run_id),
     ts              INTEGER NOT NULL,           -- 入金した判断時刻
     amount_jpy      TEXT NOT NULL,
-    periods         INTEGER NOT NULL CHECK (periods >= 1), -- 何期間分か（足の欠けで判断時刻がなかった期間の分も含む）
+    periods         INTEGER NOT NULL CHECK (periods >= 1), -- 何期間分か（#27 以降、判断時刻が抜けた期間の分は見送るため通常 1）
     deposited_after TEXT NOT NULL               -- 入金後の元手と入金の累計
 );
 CREATE INDEX IF NOT EXISTS idx_deposits_run_ts ON deposits (run_id, ts);
