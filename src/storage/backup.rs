@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::{Db, SCHEMA_VERSION, create_private_file, try_create_private_file};
+use super::{Db, SCHEMA_VERSION, create_private_file, file_path, try_create_private_file};
 use crate::daemon::{
     FileLock, StateFile, canonical_path, create_dir_all_synced, db_lock_path, lock_exclusive_wait,
     sync_dir, try_lock_exclusive,
@@ -353,7 +353,7 @@ fn judge_state(
 /// 候補の実行は、状態ファイルでは扱わないので含めない（`daemon::plan_start` と同じ条件）。
 pub fn has_paper_run(path: &Path, run_id: i64) -> Result<bool> {
     let conn = Connection::open_with_flags(
-        path,
+        file_path(path),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     Ok(conn.query_row(
@@ -370,7 +370,7 @@ pub fn verify(path: &Path) -> Result<Check> {
         return Err(Error::NotFound(format!("写し {}", path.display())));
     }
     let conn = match Connection::open_with_flags(
-        path,
+        file_path(path),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
         Ok(c) => c,
@@ -413,7 +413,7 @@ fn prepare_copy(from: &Path, tmp: &Path) -> Result<()> {
     let tmp_name = sqlite_path(tmp)?;
     create_private_file(tmp)?;
     let src = Connection::open_with_flags(
-        from,
+        file_path(from),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     src.execute("VACUUM INTO ?1", [tmp_name])?;
