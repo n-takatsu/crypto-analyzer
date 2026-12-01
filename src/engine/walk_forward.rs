@@ -104,6 +104,14 @@ impl WalkForwardSpec {
                 "評価分析の組み合わせは同じ戦略にしてください".into(),
             ));
         }
+        for (i, c) in self.combos.iter().enumerate() {
+            if self.combos[..i].contains(c) {
+                return Err(Error::Invalid(format!(
+                    "評価分析の組み合わせが重複しています: {}",
+                    c.to_json()?
+                )));
+            }
+        }
         if self.windows()?.iter().all(|w| w.test.is_none()) {
             return Err(Error::Invalid(format!(
                 "評価する期間（{} 〜 {}）が、探索用 {} 日と確認用 {} 日を合わせた長さより短いため、確認用の期間を作れません",
@@ -119,24 +127,31 @@ impl WalkForwardSpec {
     /// 窓の並び。期間の初めから `step_days` ずつずらし、確認用の期間が評価する期間に収まるものだけを作る。
     /// 最後に、期間の終わりまでの直近 `train_days` 日を探索用の期間とする提案の窓（確認用なし）を加える。
     pub fn windows(&self) -> Result<Vec<Window>> {
+        let overflow = || Error::Invalid("walk_forward の日数が大きすぎます".into());
+        let days = |d: i64| d.checked_mul(DAY_MS).ok_or_else(overflow);
         let (train, test, step) = (
-            self.train_days * DAY_MS,
-            self.test_days * DAY_MS,
-            self.step_days * DAY_MS,
+            days(self.train_days)?,
+            days(self.test_days)?,
+            days(self.step_days)?,
         );
+        let (from, to) = (self.range.from.ms(), self.range.to.ms());
         let mut out = Vec::new();
-        let mut s = self.range.from.ms();
-        while s + train + test <= self.range.to.ms() {
-            let mid = Timestamp(s + train);
+        let mut s = from;
+        loop {
+            let mid = s.checked_add(train).ok_or_else(overflow)?;
+            let end = mid.checked_add(test).ok_or_else(overflow)?;
+            if end > to {
+                break;
+            }
             out.push(Window {
-                train: TimeRange::new(Timestamp(s), mid)?,
-                test: Some(TimeRange::new(mid, Timestamp(s + train + test))?),
+                train: TimeRange::new(Timestamp(s), Timestamp(mid))?,
+                test: Some(TimeRange::new(Timestamp(mid), Timestamp(end))?),
             });
-            s += step;
+            s = s.checked_add(step).ok_or_else(overflow)?;
         }
-        let from = Timestamp((self.range.to.ms() - train).max(self.range.from.ms()));
+        let start = to.checked_sub(train).map_or(from, |x| x.max(from));
         out.push(Window {
-            train: TimeRange::new(from, self.range.to)?,
+            train: TimeRange::new(Timestamp(start), self.range.to)?,
             test: None,
         });
         Ok(out)
@@ -396,5 +411,15 @@ mod tests {
             .validate()
             .unwrap_err();
         assert!(e.to_string().contains("確認用の期間を作れません"), "{e}");
+        // 日数が大きすぎるとエラー（桁あふれしない）
+        let e = spec("2024-01-01", "2024-01-31", i64::MAX / 2, 5, 5)
+            .windows()
+            .unwrap_err();
+        assert!(e.to_string().contains("大きすぎます"), "{e}");
+        // 同じ組み合わせの重複
+        let mut d = spec("2024-01-01", "2024-01-31", 10, 5, 5);
+        d.combos.push(d.combos[0].clone());
+        let e = d.validate().unwrap_err();
+        assert!(e.to_string().contains("重複"), "{e}");
     }
 }

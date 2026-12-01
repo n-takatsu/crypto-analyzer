@@ -85,6 +85,21 @@ fn candles(start: &str, n: i64, rate: impl Fn(i64) -> &'static str) -> Vec<Candl
 /// BTC と ETH が交互に上がる（20 日ごとに入れ替わる）日足。`after` 以降の足は `bump` 倍にする
 /// （その時刻より後のデータを変えても、前の判断が変わらないことを確かめる）。
 fn setup(eth_days: i64, after: Option<(Timestamp, &str)>) -> (Db, Catalog) {
+    setup_with(eth_days, |c| {
+        if let Some((t, k)) = after
+            && c.open_time >= t
+        {
+            let k = dec(k);
+            c.open *= k;
+            c.high *= k;
+            c.low *= k;
+            c.close *= k;
+        }
+    })
+}
+
+/// `setup` と同じ日足を作り、各足を `edit` で書き換える。
+fn setup_with(eth_days: i64, edit: impl Fn(&mut Candle)) -> (Db, Catalog) {
     let db = Db::open_in_memory().unwrap();
     import::import_str(db.conn(), CATALOG).unwrap();
     let up = |i: i64| if (i / 20) % 2 == 0 { "0.01" } else { "-0.005" };
@@ -102,15 +117,7 @@ fn setup(eth_days: i64, after: Option<(Timestamp, &str)>) -> (Db, Catalog) {
         let cs: Vec<Candle> = cs
             .into_iter()
             .map(|mut c| {
-                if let Some((t, k)) = after
-                    && c.open_time >= t
-                {
-                    let k = dec(k);
-                    c.open *= k;
-                    c.high *= k;
-                    c.low *= k;
-                    c.close *= k;
-                }
+                edit(&mut c);
                 c
             })
             .collect();
@@ -286,6 +293,72 @@ fn selection_does_not_use_data_after_the_training_period() {
     );
 }
 
+/// 境界の足: 探索用の期間の終わりをまたぐ足（その終わりより後に確定する最初の足）は、始値を変えずに
+/// 高値・安値・終値だけを変えても、探索用の成績と選択を変えない（確定前の足を判断に使わない）。
+#[test]
+fn the_bar_closing_after_the_training_period_does_not_affect_the_selection() {
+    let sp = spec(Criterion::ReturnPerDrawdown);
+    let first = sp.windows().unwrap()[0];
+    let end = first.train.to.ms();
+    let run = |edit: bool| {
+        let (db, catalog) = setup_with(150, |c| {
+            // 始値の時刻が探索用の期間の終わり以前で、確定（始値の時刻 + 1 日）がそれより後の足
+            if edit && c.open_time.ms() <= end && c.open_time.ms() + DAY > end {
+                c.close *= dec("3");
+                c.high = c.open.max(c.close);
+                c.low = c.open.min(c.close) * dec("0.5");
+            }
+        });
+        let parent = run_walk_forward(&db, &catalog, &config(), &sp).unwrap();
+        walk_forward_report(db.conn(), parent).unwrap()
+    };
+    let base = run(false);
+    let changed = run(true);
+    assert_eq!(base.windows[0].selected, changed.windows[0].selected);
+    assert_eq!(base.windows[0].train_score, changed.windows[0].train_score);
+    assert_ne!(
+        base.windows[0].test_score, changed.windows[0].test_score,
+        "確認用の期間の成績は境界の足で変わる（足を変えたことの確かめ）"
+    );
+}
+
+/// 評価分析が途中で終わった（親が finished でない・予定した実行が欠けている）ときは、そのことを示し、
+/// 確認用の期間をつないだ損益率を出さない。
+#[test]
+fn incomplete_evaluation_is_flagged_and_hides_the_chained_return() {
+    let (db, catalog) = setup(150, None);
+    let sp = spec(Criterion::Return);
+    let parent = run_walk_forward(&db, &catalog, &config(), &sp).unwrap();
+    let r = walk_forward_report(db.conn(), parent).unwrap();
+    assert!(r.is_complete());
+    assert_eq!(r.missing, 0);
+    assert!(r.chained_test_return().is_some());
+
+    // 最後の確認用の実行を失敗にし、親を failed にする（途中で止まった評価分析）
+    db.conn()
+        .execute(
+            "UPDATE runs SET status = 'failed' WHERE run_id = (SELECT MAX(run_id) FROM runs
+               WHERE parent_run_id = ?1 AND split_role = 'test')",
+            [parent],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE runs SET status = 'failed' WHERE run_id = ?1",
+            [parent],
+        )
+        .unwrap();
+    let r = walk_forward_report(db.conn(), parent).unwrap();
+    assert!(!r.is_complete());
+    assert_eq!(r.missing, 1);
+    assert_eq!(r.unfinished, 1);
+    assert_eq!(r.parent_status, "failed");
+    assert_eq!(r.chained_test_return(), None);
+    let table = report::walk_forward::walk_forward_table(db.conn(), parent).unwrap();
+    assert!(table.contains("最後まで終わっていません"), "{table}");
+    assert!(!table.contains("確認用の期間をつないだ損益率（"), "{table}");
+}
+
 /// 最大ドローダウンの条件に合う組み合わせがなければ、その窓では選ばない。
 #[test]
 fn drawdown_limit_can_leave_a_window_without_a_selection() {
@@ -363,8 +436,21 @@ fn config_round_trip_from_walk_forward_to_a_backtest_config() {
         data_range(&db, &catalog, "ex", Interval::Day1, "main").unwrap()
     );
 
+    // 同じ値を重ねて書いた組み合わせは 1 つにまとめる
+    let dup = RunFile::parse(&SOURCE.replace("lookback = [3, 10]", "lookback = [3, 10, 3]"))
+        .unwrap()
+        .walk_forward_spec(|| data_range(&db, &catalog, "ex", Interval::Day1, "main"))
+        .unwrap();
+    assert_eq!(dup.combos, sp.combos);
+
+    // 探索用・確認用の役割（[run].split_role）は書き出した設定から除く（paper でも読めるように）
+    let source = SOURCE.replace(
+        "initial_jpy = \"50000\"\n",
+        "initial_jpy = \"50000\"\nsplit_role = \"train\"\n",
+    );
     let params = sp.combos[1].to_json().unwrap();
-    let text = proposed_config(SOURCE, &params, "反映の記録\n根拠: テスト").unwrap();
+    let text = proposed_config(&source, &params, "反映の記録\n根拠: テスト").unwrap();
+    assert!(!text.contains("split_role"), "{text}");
     assert!(text.starts_with("# 反映の記録\n# 根拠: テスト\n"), "{text}");
     assert!(
         !text.contains("[grid]") && !text.contains("[walk_forward]"),

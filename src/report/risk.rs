@@ -215,7 +215,10 @@ fn stats_excluding_gaps(start: DayPoint, points: &[DayPoint], gaps: &[(i64, i64)
         prev = p;
     }
     s.days = returns.len();
-    if !points.is_empty() {
+    if returns.is_empty() {
+        // 数えた日がなければ、損益率・最大ドローダウンは出さない（0% と区別する）
+        s.max_drawdown = None;
+    } else {
         s.total_return = Some(idx - Decimal::ONE);
     }
     dispersion(&mut s, &returns);
@@ -887,6 +890,16 @@ mod tests {
             all.max_drawdown.unwrap().round_dp(12)
         );
         assert_eq!(none.volatility, all.volatility);
+        // すべての日が中断をまたぐなら、損益率・最大ドローダウンは出さない（0% と区別する）
+        let all_gap = stats_excluding_gaps(start(), &pts, &[(0, 4 * DAY_MS)]);
+        assert_eq!(all_gap.days, 0);
+        assert_eq!(all_gap.total_return, None);
+        assert_eq!(all_gap.max_drawdown, None);
+        // 値動きのない日（中断なし）は 0% として数える
+        let flat = stats_excluding_gaps(start(), &plain(&["100", "100"]), &[]);
+        assert_eq!(flat.days, 2);
+        assert_eq!(flat.total_return, Some(Decimal::ZERO));
+        assert_eq!(flat.max_drawdown, Some(Decimal::ZERO));
     }
 
     #[test]

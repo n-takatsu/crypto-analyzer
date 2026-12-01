@@ -757,6 +757,14 @@ impl RunFile {
                 )));
             }
         };
+        // 同じ値を重ねて書いた組み合わせは 1 つにまとめる（先に出た順を保つ）
+        let mut unique: Vec<StrategyParams> = Vec::with_capacity(combos.len());
+        for c in combos {
+            if !unique.contains(&c) {
+                unique.push(c);
+            }
+        }
+        let combos = unique;
         let range = match (&w.from, &w.to) {
             (Some(f), Some(t)) => TimeRange::new(Timestamp::parse(f)?, Timestamp::parse(t)?)?,
             (None, None) => default_range()?,
@@ -926,6 +934,10 @@ pub fn proposed_config(source: &str, params: &serde_json::Value, header: &str) -
     }
     for k in ["grid", "split", "walk_forward"] {
         table.remove(k);
+    }
+    // 探索用・確認用の役割は評価分析のためのもの。書き出した設定は backtest でも paper でも読めるようにする
+    if let Some(toml::Value::Table(run)) = table.get_mut("run") {
+        run.remove("split_role");
     }
     let body = toml::to_string(&table)
         .map_err(|e| Error::Invalid(format!("設定ファイルを書けません: {e}")))?;

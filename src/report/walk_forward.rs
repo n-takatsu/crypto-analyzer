@@ -2,12 +2,15 @@
 //!
 //! - 各窓で、探索用の期間の成績だけから評価の基準で係数を選び、その係数の確認用の期間の成績を並べる。
 //! - 確認用の期間をつないだ損益率（選んだ係数で順に運用した場合。選べなかった窓は 0）を出す。
+//!   ずらす幅が確認用の期間より長いときの確認用の期間の間の日は、JPY で待機した扱い（0%）とする。
+//!   評価分析が途中で終わった（親の実行が finished でない、予定した子の実行がそろっていない）ときは出さない。
 //! - 組み合わせごとに、確認用の期間の成績のばらつき（平均・最小・最大）と選ばれた回数を出す。
 //! - 直近の探索用の期間で選んだ係数を、現時点の提案として示す。根拠（確認用の期間の成績・選ばれる係数の
 //!   安定性）と過剰適合の目安（試した組み合わせの数、探索用と確認用の成績の差）を添える。
 //!
 //! 提案は利用者の検証データから計算した推定値であり、将来の成績を保証せず、投資助言でもない。
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use rusqlite::Connection;
@@ -82,13 +85,24 @@ pub struct WalkForwardReport {
     pub combos: Vec<ComboStats>,
     /// 正常に終わらなかった子の実行の数（成績に含めない）。
     pub unfinished: usize,
+    /// 親の実行の状態（`finished` 以外なら評価分析が途中で終わっている）。
+    pub parent_status: String,
+    /// 予定した（窓 × 役割 × 組み合わせ）のうち、正常に終わった記録がないものの数。
+    pub missing: usize,
 }
 
 impl WalkForwardReport {
+    /// 評価分析が最後まで終わり、予定した実行がすべてそろっているか。
+    pub fn is_complete(&self) -> bool {
+        self.parent_status == "finished" && self.missing == 0
+    }
+
     /// 確認用の期間をつないだ損益率（選んだ係数で順に運用した場合。選べなかった窓は JPY で待機して 0）。
-    /// 窓が重なる（ずらす幅が確認用の期間より短い）と、同じ期間を二重に数えるので `None`。
+    /// ずらす幅が確認用の期間より長いときの、確認用の期間の間の日も JPY で待機した扱い（0%）とする。
+    /// 窓が重なる（ずらす幅が確認用の期間より短い）と同じ期間を二重に数えるので、また評価分析が途中で
+    /// 終わっていると選べなかった窓と区別できないので `None`。
     pub fn chained_test_return(&self) -> Option<Decimal> {
-        if self.step_days < self.test_days {
+        if self.step_days < self.test_days || !self.is_complete() {
             return None;
         }
         let mut idx = Decimal::ONE;
@@ -145,10 +159,10 @@ pub fn walk_forward_report(conn: &Connection, parent: i64) -> Result<WalkForward
 }
 
 fn report_inner(conn: &Connection, parent: i64) -> Result<WalkForwardReport> {
-    let (strategy, params_json): (String, String) = conn.query_row(
-        "SELECT strategy, params_json FROM runs WHERE run_id = ?1",
+    let (strategy, params_json, parent_status): (String, String, String) = conn.query_row(
+        "SELECT strategy, params_json, status FROM runs WHERE run_id = ?1",
         [parent],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     if !strategy.starts_with("wf:") {
         return Err(Error::Invalid(format!(
@@ -205,33 +219,48 @@ fn report_inner(conn: &Connection, parent: i64) -> Result<WalkForwardReport> {
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut scores: Vec<(String, i64, i64, usize, Option<Decimal>, Decimal)> = Vec::new();
+    // 組み合わせの番号を引く表（同じ値が重なっていれば最初のもの）
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (i, p) in params.iter().enumerate() {
+        index.entry(p.to_string()).or_insert(i);
+    }
+    // (役割, 期間の始め, 終わり, 組み合わせの番号) → (損益率, 最大DD)。同じ鍵が重なれば最初の記録
+    type Key = (String, i64, i64, usize);
+    let mut scores: HashMap<Key, (Option<Decimal>, Decimal)> = HashMap::new();
     let mut unfinished = 0;
     for (id, p, from, to, role, status) in children {
         let p: serde_json::Value = serde_json::from_str(&p)?;
-        let Some(i) = params.iter().position(|x| *x == p) else {
+        let Some(&i) = index.get(&p.to_string()) else {
             continue;
         };
         if status != "finished" {
             unfinished += 1;
             continue;
         }
+        let key = (role.unwrap_or_default(), from, to, i);
+        if scores.contains_key(&key) {
+            continue;
+        }
         let m = metrics(conn, id)?;
-        scores.push((
-            role.unwrap_or_default(),
-            from,
-            to,
-            i,
-            m.total_return,
-            m.max_drawdown,
-        ));
+        scores.insert(key, (m.total_return, m.max_drawdown));
     }
     let score_of = |role: &str, r: &TimeRange, i: usize| {
         scores
-            .iter()
-            .find(|s| s.0 == role && s.1 == r.from.ms() && s.2 == r.to.ms() && s.3 == i)
-            .map(|s| (s.4, s.5))
+            .get(&(role.to_string(), r.from.ms(), r.to.ms(), i))
+            .copied()
     };
+    // 予定した実行のうち、正常に終わった記録がないもの
+    let missing = windows
+        .iter()
+        .flat_map(|(train, test)| {
+            std::iter::once(("train", *train)).chain(test.map(|t| ("test", t)))
+        })
+        .map(|(role, r)| {
+            (0..params.len())
+                .filter(|&i| score_of(role, &r, i).is_none())
+                .count()
+        })
+        .sum();
     let mut combos: Vec<ComboStats> = params
         .iter()
         .map(|p| ComboStats {
@@ -289,6 +318,8 @@ fn report_inner(conn: &Connection, parent: i64) -> Result<WalkForwardReport> {
         proposal,
         combos,
         unfinished,
+        parent_status,
+        missing,
     })
 }
 
@@ -296,8 +327,14 @@ fn opt_pct(v: Option<Decimal>) -> String {
     v.map(pct).unwrap_or_else(|| "-".into())
 }
 
+/// 日本時間の日付。0 時ちょうどでなければ時刻（分まで）も付ける。
 fn date(t: Timestamp) -> String {
-    t.to_jst_string().chars().take(10).collect()
+    let s = t.to_jst_string();
+    match (s.get(..10), s.get(11..16), s.get(11..19)) {
+        (Some(d), _, Some("00:00:00")) => d.to_string(),
+        (Some(d), Some(hm), _) => format!("{d} {hm}"),
+        _ => s,
+    }
 }
 
 fn span(r: &TimeRange) -> String {
@@ -338,6 +375,12 @@ pub fn walk_forward_table(conn: &Connection, parent: i64) -> Result<String> {
             r.unfinished
         ));
     }
+    if !r.is_complete() {
+        s.push_str(&format!(
+            "※ 評価分析が最後まで終わっていません（親の実行の状態 {}、予定した実行のうち成績のないもの {} 件）。結果は途中までの参考値で、確認用の期間をつないだ損益率は出しません。\n",
+            r.parent_status, r.missing
+        ));
+    }
     s.push_str("\n窓 | 探索用の期間 | 確認用の期間 | 選んだ係数 | 探索用: 損益率 / 最大DD | 確認用: 損益率 / 最大DD\n");
     for (i, w) in r.windows.iter().enumerate() {
         s.push_str(&format!(
@@ -351,13 +394,22 @@ pub fn walk_forward_table(conn: &Connection, parent: i64) -> Result<String> {
         ));
     }
     match r.chained_test_return() {
-        Some(x) => s.push_str(&format!(
-            "確認用の期間をつないだ損益率（各窓で選んだ係数で順に運用した場合。選べなかった窓は 0）: {}\n",
-            pct(x)
-        )),
-        None => s.push_str(
+        Some(x) => {
+            s.push_str(&format!(
+                "確認用の期間をつないだ損益率（各窓で選んだ係数で順に運用した場合。選べなかった窓は 0）: {}\n",
+                pct(x)
+            ));
+            if r.step_days > r.test_days {
+                s.push_str(&format!(
+                    "※ ずらす幅（{} 日）が確認用の期間（{} 日）より長いため、確認用の期間の間の日は含めていません（JPY で待機した扱い、0%）。\n",
+                    r.step_days, r.test_days
+                ));
+            }
+        }
+        None if r.step_days < r.test_days => s.push_str(
             "※ ずらす幅が確認用の期間より短く窓が重なるため、確認用の期間をつないだ損益率は出しません。\n",
         ),
+        None => {}
     }
     s.push_str("\n組み合わせ | 確認用の損益率: 平均 / 最小 / 最大 | 確認用の最大DD: 平均 / 最悪 | 選ばれた回数\n");
     for c in &r.combos {

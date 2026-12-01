@@ -825,12 +825,20 @@ fn run(cli: Cli) -> Result<()> {
                 walk_forward::data_range(&db, &catalog, &cfg.exchange, cfg.interval, &cfg.watchlist)
             })?;
             // 書き出し先は実行の前に確かめる（長い評価の後で書けないと分からないように）
-            if let Some(path) = &write_config
-                && path.exists()
+            for path in out.iter().chain(write_config.iter()) {
+                if path.exists() {
+                    bail!(
+                        "{} は既にあります。結果は新しいファイルに書き出します（上書きしません）",
+                        path.display()
+                    );
+                }
+            }
+            if let (Some(a), Some(b)) = (&out, &write_config)
+                && same_target(a, b)
             {
                 bail!(
-                    "{} は既にあります。提案は新しいファイルに書き出します（上書きしません）",
-                    path.display()
+                    "--out と --write-config に同じファイル（{}）は指定できません",
+                    a.display()
                 );
             }
             let windows = spec.windows()?;
@@ -850,7 +858,8 @@ fn run(cli: Cli) -> Result<()> {
                 report::walk_forward::walk_forward_table(db.conn(), parent)?
             );
             if let Some(path) = out {
-                let f = File::create(&path)
+                // 実行中に同じ名前のファイルができていても上書きしない
+                let f = File::create_new(&path)
                     .with_context(|| format!("{} を作成できません", path.display()))?;
                 let n = report::walk_forward::walk_forward_csv(db.conn(), parent, f)?;
                 eprintln!("{n} 行を {} に出力しました", path.display());
@@ -863,14 +872,7 @@ fn run(cli: Cli) -> Result<()> {
                 let header = proposal_header(&file, &r, i, &config);
                 let out_text =
                     crypto_analyzer::config::proposed_config(&text, &r.params[i], &header)?;
-                // 書き出しは新しいファイルとして作る（途中で同じ名前のファイルができていても上書きしない）
-                use std::io::Write as _;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                    .with_context(|| format!("{} を作成できません", path.display()))?;
-                f.write_all(out_text.as_bytes())?;
+                publish_new_file(&path, out_text.as_bytes())?;
                 eprintln!(
                     "提案した係数で {} を書き出しました（反映の記録は先頭の注釈）。動いているデモには反映しません",
                     path.display()
@@ -1177,6 +1179,53 @@ fn print_check(c: &storage::backup::Check) {
 }
 
 /// 提案から書き出す設定ファイルの先頭に付ける、反映の記録（元の係数・日時・根拠・注意書き）。
+/// 2 つの書き出し先が同じファイルを指すか（まだないファイルでも、置き場所を解決して比べる）。
+fn same_target(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let resolve = |p: &std::path::Path| -> Option<std::path::PathBuf> {
+        let dir = match p.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.canonicalize().ok()?,
+            _ => std::env::current_dir().ok()?,
+        };
+        Some(dir.join(p.file_name()?))
+    };
+    match (resolve(a), resolve(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// 中身を同じフォルダーの一時ファイルに書き終えてから、`path` として公開する（既にあれば上書きしない）。
+/// 途中で失敗したら一時ファイルだけを消し、`path` に書きかけのファイルを残さない。
+fn publish_new_file(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} はファイル名ではありません", path.display()))?;
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let mut f =
+        File::create_new(&tmp).with_context(|| format!("{} を作成できません", tmp.display()))?;
+    let result = (|| -> anyhow::Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        // ハードリンクは、同じ名前のファイルがあれば失敗する（上書きしない）
+        std::fs::hard_link(&tmp, path)
+            .with_context(|| format!("{} を作成できません", path.display()))?;
+        Ok(())
+    })();
+    drop(f);
+    // 自分で作った一時ファイルだけを消す
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
 fn proposal_header(
     file: &RunFile,
     r: &report::walk_forward::WalkForwardReport,
