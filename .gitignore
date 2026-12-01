@@ -51,3 +51,7 @@ logs/
 *.swp
 .DS_Store
 Thumbs.db
+
+# 閲覧ツール（Datasette、#16）の仮想環境
+viewer/.venv/
+__pycache__/

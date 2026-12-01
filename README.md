@@ -92,7 +92,7 @@ target/release/crypto-analyzer backtest --config examples/run.phases.example.tom
 target/release/crypto-analyzer report --run <実行ID>   # 段階ごとの成績、延期の回数・期間・含み損、含み損の日数
 ```
 
-データベースの既定の場所は `data/crypto-analyzer.db`（`--db` で変更可）。閲覧ツール（Datasette など）では読み取り専用で開くこと。
+データベースの既定の場所は `data/crypto-analyzer.db`（`--db` で変更可）。記録は下の「記録を見る（Datasette）」の手順で見られます。
 
 ### 常駐運用・バックアップと復元（#31）
 
@@ -150,6 +150,69 @@ target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-<時�
   17 4 * * * /opt/crypto-analyzer/crypto-analyzer --db /var/lib/crypto-analyzer/crypto-analyzer.db db backup --to /var/backups/crypto-analyzer --keep 14 --state-file /var/lib/crypto-analyzer/paper.state >> /var/log/crypto-analyzer/backup.log 2>&1
   ```
 
+### 記録を見る（Datasette、#16）
+
+記録は [Datasette](https://datasette.io/) で、ブラウザから表や SQL・グラフで見ます。閲覧は取引プロセスとは別のプロセスで、必要なときだけ起動します。
+
+- `127.0.0.1` だけで待ち受けます。ネットワークには公開しません。
+- データベースは読み取り専用で開きます。SELECT 以外の SQL は受け付けず、DB ファイルのダウンロードもできません。
+- デモの実行中に開いても、デモの書き込みを妨げません（WAL のため）。
+- `db restore` で復元するときは、閲覧ツールも止めてください（復元のロックには参加しないため）。
+
+```bash
+# 1. 入れる（初回だけ。Python 3.9 以上）
+python3 -m venv viewer/.venv
+viewer/.venv/bin/pip install -r viewer/requirements.txt
+```
+
+```bash
+# 2. 起動する（Ctrl+C で止める）。http://127.0.0.1:8001/ を開く
+viewer/.venv/bin/python viewer/serve.py --db data/crypto-analyzer.db
+```
+
+画面（`viewer/queries/*.sql`。データベースの名前のページの「Queries」から開きます）:
+
+| 画面 | 内容 |
+|---|---|
+| 実行の一覧と要約 | 状態・戦略・最終評価額・損益率・最大ドローダウン・手数料（`v_run_summary`） |
+| 評価額の推移 | 合計・取引所内・移送済み BTC・入金の累計・含み損益 |
+| 比較基準との推移・比較基準との差（最終） | `v_vs_benchmark`・`v_benchmark_final` |
+| 日次損益・手数料・滑りの内訳 | `v_daily_pnl`・`v_fee_summary` |
+| 判断の記録・見送り・動けなかった判断の回数 | `decisions`（`action` で `blocked`・`skipped_*` などに絞れる） |
+| 注文と約定 | `orders`・`fills` |
+| 利回りサービスと移送の記録 | `yield_events`・`transfers` |
+| 年別の実現損益と所得（移動平均法） | `v_tax_yearly_moving_avg`（総平均法は `report --total-average`） |
+| 市場イベントの切り分け | `v_event_pnl_split` |
+| デモの状態（再開・中断） | 状態の写しの時刻・再開の回数・中断した区間 |
+| デモの板（半スプレッド・滑り） | `book-stats` 相当。取引所・ペア・金額（円）を指定 |
+
+グラフは、表の上の「Show charting options」で列を選んで描きます。グラフの設定は URL の `#` 以降に残るので、よく見るグラフはブックマークしておけます。たとえば実行 3 の比較基準との推移なら、次の URL です。
+
+```text
+http://127.0.0.1:8001/crypto-analyzer/vs_benchmark?run_id=3#g.mark=line&g.x_column=jst_time&g.x_type=temporal&g.y_column=value_jpy&g.y_type=quantitative&g.color_column=series
+```
+
+**別の PC から見る**（デモを Linux のミニ PC などで動かし、普段使いの Windows の PC のブラウザから見る場合）
+
+閲覧ツールはミニ PC の上で上の手順のとおり起動します（`127.0.0.1` のまま）。Windows からは SSH のポート転送でつなぎます。ポートをネットワークに開けることはしません。
+
+1. ミニ PC で SSH サーバーを動かします（例: `sudo apt install openssh-server`）。
+2. Windows で鍵を作り、公開鍵をミニ PC に登録します（Windows 10 以降は OpenSSH が標準で入っています。PowerShell で実行します）。
+
+   ```powershell
+   ssh-keygen -t ed25519
+   type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh <ユーザー>@<ミニPC> "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
+   ```
+
+3. ポート転送をつないだまま、Windows のブラウザで `http://localhost:8001/` を開きます。
+
+   ```powershell
+   ssh -N -L 8001:127.0.0.1:8001 <ユーザー>@<ミニPC>
+   ```
+
+- 家の外から見るときも、ルーターのポートは開けません。VPN（Tailscale など）でミニ PC につないでから、同じポート転送を使います。
+- 閲覧ツールを常駐させたい場合は、`deploy/systemd/crypto-analyzer-viewer.service` を使います。この場合も待ち受けは `127.0.0.1` だけです。
+
 ## 状態
 
 - 実装済み（#3）: DB 初期化、条件ファイルの取り込みと時点ごとの参照、bitbank 公開 API からのローソク足取得、CSV 取り込み、バックテスト（未来データの遮断、手数料の履歴、廃止の扱い、移動平均法、利確分の BTC 移送、複数の比較基準）、要約・CSV 出力・総平均法の年別集計
@@ -164,5 +227,6 @@ target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-<時�
 - 実装済み（#17）: デモの再開（`paper --resume <実行ID>`。判断時刻ごとに保存した状態の写しから、保有・取得単価・利回りサービスの口・比較基準・積立と入金・段階の切替・戦略の状態を戻し、同じ実行 ID のまま続ける。設定が違う・写しが残高の記録と一致しない場合は拒否）、ログのファイル出力（`--log-file`）
 - 実装済み（#28）: スキーマの移行（既存のデータベースを `migrations/` の移行 SQL で最新にする。移行の前に複製を作る）
 - 実装済み（#31）: 常駐運用（`paper --state-file` での自動再開、実行のロックによる二重起動の防止、Docker・systemd の例）、データベースのバックアップ・写しの確認・復元（`db backup`・`db check-backup`・`db restore`）
+- 実装済み（#16）: Datasette での閲覧（`viewer/serve.py`、`127.0.0.1` だけ・読み取り専用。画面のクエリ `viewer/queries/`）、別の PC から SSH のポート転送で見る手順
 - 実装済み（#27）: 判断時刻が抜けたとき（デモの中断・足の欠け）の積立は、再開した期間の 1 回分だけ入金・購入し残りは見送る扱いに揃えた。逆張りの保有の上限は既定で時間（足の本数）で数える（`hold_basis = "decisions"` で判断の回数）
 - 予定: ストレスシナリオ（#15）、閲覧ツールの選定と接続（#16）、評価分析の統計と係数の提案（#20）
