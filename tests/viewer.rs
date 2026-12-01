@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use crypto_analyzer::report;
 use crypto_analyzer::storage::Db;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 
 fn queries() -> Vec<(PathBuf, String)> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("viewer/queries");
@@ -191,6 +191,11 @@ fn base_run(db: &Db) {
     );
 }
 
+/// クエリが REAL で返す円の金額を、比べるために Decimal にする（円未満 6 桁で丸める）。
+fn jpy(v: f64) -> Decimal {
+    Decimal::from_f64(v).unwrap().round_dp(6).normalize()
+}
+
 /// 日次損益と一覧の損益は、入金を除く（入金のあった日に入金額を利益として出さない）。
 #[test]
 fn daily_pnl_and_run_list_exclude_deposits() {
@@ -212,14 +217,14 @@ fn daily_pnl_and_run_list_exclude_deposits() {
         "INSERT INTO deposits (run_id, ts, amount_jpy, periods, deposited_after) VALUES (1, 86400000, '50000', 1, '150000');",
     );
     let mut stmt = db.conn().prepare(&query_text("05_daily_pnl.sql")).unwrap();
-    let pnl: Vec<f64> = stmt
+    let pnl: Vec<Decimal> = stmt
         .query_map(rusqlite::named_params! {":run_id": 1}, |r| {
             r.get::<_, f64>("total_pnl_jpy")
         })
         .unwrap()
-        .map(|x| x.unwrap())
+        .map(|x| jpy(x.unwrap()))
         .collect();
-    assert_eq!(pnl, vec![2000.0, -1000.0]);
+    assert_eq!(pnl, vec![Decimal::from(2000), Decimal::from(-1000)]);
 
     let (dep, pnl, ret): (f64, f64, Option<f64>) = db
         .conn()
@@ -231,7 +236,10 @@ fn daily_pnl_and_run_list_exclude_deposits() {
             ))
         })
         .unwrap();
-    assert_eq!((dep, pnl), (150000.0, 1000.0));
+    assert_eq!(
+        (jpy(dep), jpy(pnl)),
+        (Decimal::from(150_000), Decimal::from(1000))
+    );
     assert_eq!(ret, None, "入金のある実行の損益率は出さない");
 }
 

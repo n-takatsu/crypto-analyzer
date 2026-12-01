@@ -160,7 +160,7 @@ target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-<時�
 - `db restore` で復元するときは、閲覧ツールも止めてください（復元のロックには参加しないため）。
 
 ```bash
-# 1. 入れる（初回だけ。Python 3.10 以上。古い場合は python3.10 などで venv を作る）
+# 1. 入れる（初回だけ。Python 3.11 以上。古い場合は python3.11 などで venv を作る）
 python3 -m venv viewer/.venv
 viewer/.venv/bin/pip install -r viewer/requirements.txt
 ```
