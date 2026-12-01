@@ -200,7 +200,8 @@ pub fn sql_literals(sql: &str) -> Vec<String> {
 }
 
 /// SQL を読み、注釈を除いて空白をまとめた文と、文字列の定数を返す。
-/// 引用符（`'...'`・`"..."`、`''` などの重ねた引用符を含む）の中は、注釈の記号も空白もそのまま扱う。
+/// 引用符（`'...'`・`"..."`・`` `...` ``、`''` などの重ねた引用符を含む）と角括弧の識別子（`[...]`）の中は、
+/// 注釈の記号も空白もそのまま扱う。
 #[cfg(test)]
 fn scan_sql(sql: &str) -> (String, Vec<String>) {
     let chars: Vec<char> = sql.chars().collect();
@@ -229,14 +230,16 @@ fn scan_sql(sql: &str) -> (String, Vec<String>) {
             }
             i += 2;
             space = true;
-        } else if c == '\'' || c == '"' {
+        } else if matches!(c, '\'' | '"' | '`' | '[') {
             push_space(&mut out, &mut space);
+            // 角括弧の識別子は `]` で閉じ、重ねた記号の扱いはない
+            let close = if c == '[' { ']' } else { c };
             let mut j = i + 1;
             let mut body = String::new();
             while j < chars.len() {
-                if chars[j] == c {
-                    if chars.get(j + 1) == Some(&c) {
-                        body.push(c);
+                if chars[j] == close {
+                    if c != '[' && chars.get(j + 1) == Some(&close) {
+                        body.push(close);
                         j += 2;
                         continue;
                     }
@@ -268,10 +271,22 @@ mod tests {
 
     #[test]
     fn scan_sql_keeps_comment_marks_inside_quotes() {
-        let a = normalize_sql("SELECT '--' AS t, 1 AS r -- 注釈\n FROM x /* c */");
-        let b = normalize_sql("SELECT '--' AS t, 2 AS r");
-        assert_eq!(a, "SELECT '--' AS t, 1 AS r FROM x");
-        assert_ne!(a, b);
+        assert_eq!(
+            normalize_sql("SELECT '--' AS t, 1 AS r -- 注釈\n FROM x /* c */"),
+            "SELECT '--' AS t, 1 AS r FROM x"
+        );
+        // 引用符・角括弧の中の `--` の後ろにある、値だけの違いを見逃さない
+        for q in ["'--'", "\"x--y\"", "`x--y`", "[x--y]"] {
+            let a = normalize_sql(&format!("SELECT 1 AS {q}, 1 AS r FROM x"));
+            let b = normalize_sql(&format!("SELECT 1 AS {q}, 2 AS r FROM x"));
+            assert_ne!(a, b, "{q}");
+            assert!(a.ends_with("1 AS r FROM x"), "{a}");
+        }
+        assert_eq!(
+            normalize_sql("SELECT [a]]b] -- c\n, 1"),
+            "SELECT [a]]b] , 1",
+            "角括弧は最初の ] で閉じる"
+        );
         assert_eq!(
             sql_literals("SELECT 'it''s', '--', \"a--b\" -- 'x'"),
             vec!["it's".to_string(), "--".to_string()]
