@@ -1,0 +1,30 @@
+# デモ運用（paper）の常駐（#31）。使い方は README の「常駐運用（Docker）」。
+# - データベース・状態ファイルは ./data、実行設定は ./config（読み取り専用）、ログは ./logs に置く。
+# - データベースは、このコンテナを動かす機械のローカルのディスクに置く（SMB・NFS などのネットワークドライブには置かない）。
+# - 待ち受けポートは持たない（ports を書かない）。
+services:
+  paper:
+    build:
+      context: .
+      args:
+        # 実行の記録に残すコミット（例: GIT_HASH=$(git rev-parse --short=12 HEAD) docker compose build）
+        GIT_HASH: ${GIT_HASH:-}
+    image: crypto-analyzer:local
+    restart: unless-stopped
+    # 中断の合図（SIGTERM）を受けてから、実行の状態を aborted にして終えるまでの猶予
+    stop_grace_period: 60s
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
+      - ./logs:/app/logs
+    command:
+      - --db
+      - /app/data/crypto-analyzer.db
+      - --log-file
+      - /app/logs/paper.log
+      - paper
+      - --config
+      - /app/config/run.toml
+      # 続ける実行の ID を覚える。再起動すると同じ実行を続ける
+      - --state-file
+      - /app/data/paper.state

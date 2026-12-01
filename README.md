@@ -94,6 +94,40 @@ target/release/crypto-analyzer report --run <実行ID>   # 段階ごとの成績
 
 データベースの既定の場所は `data/crypto-analyzer.db`（`--db` で変更可）。閲覧ツール（Datasette など）では読み取り専用で開くこと。
 
+### 常駐運用・バックアップと復元（#31）
+
+デモを常時動く機械（小型 PC・NAS・VPS など）で動かし続けるための機能と手順です。
+
+- **続ける実行の自動再開**: `paper --state-file <ファイル>` を付けると、始めた実行の ID をそのファイルに書きます。次の起動時にファイルがあれば、その実行を続けます（停電・強制終了で `running` のまま残った実行も、ほかのプロセスで動いていなければ続けます）。期間の終わりまで終えた（`finished`）実行のファイルは消し、次は新しく始めます。設定が元の実行と違うなど再開できない場合は、新しく始めずに止まります。
+- **二重起動の防止**: 動いている実行は、データベースの隣の `<DB>.run-<実行ID>.lock` をロックします（OS のロックなので、プロセスが終われば外れます）。同じ実行は 2 つのプロセスで動かせません。
+- **データベースの置き場所**: 動かす機械のローカルのディスク（直接つないだ外付けドライブを含む）に置きます。SMB・NFS などのネットワークドライブには置かないでください（SQLite のロックと WAL がネットワーク越しでは正しく動かず、壊れることがあります）。ネットワークドライブはバックアップの置き場所に使えます。
+
+```sh
+# 常駐（Docker）: ./config/run.toml に実行設定を置き、条件ファイルの取り込み・足の取得を済ませてから
+mkdir -p data config logs backup
+GIT_HASH=$(git rev-parse --short=12 HEAD) docker compose build
+docker compose run --rm paper --db /app/data/crypto-analyzer.db db init
+docker compose up -d            # 再起動（restart: unless-stopped）しても同じ実行を続ける
+docker compose logs -f paper    # 止めるときは docker compose stop（中断の合図で aborted にして終える）
+
+# 常駐（systemd）: deploy/systemd/ の例のパス・ユーザーを書き換えて /etc/systemd/system/ に置く
+sudo systemctl enable --now crypto-analyzer-paper.service
+sudo systemctl enable --now crypto-analyzer-backup.timer   # 毎日のバックアップ（14 世代を残す例）
+
+# バックアップ（デモが動いていてもよい。--keep を付けたときだけ古い写しを消す）
+target/release/crypto-analyzer db backup --to backup --keep 14
+target/release/crypto-analyzer db check-backup backup/crypto-analyzer.db.backup-<時刻>.bak
+# Docker で動かしている場合（backup をボリュームとして足す）
+docker compose run --rm -v ./backup:/app/backup paper --db /app/data/crypto-analyzer.db db backup --to /app/backup --keep 14
+
+# 復元（デモなどデータベースを使うプロセスを止めてから。--yes なしでは確認だけ）
+target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-<時刻>.bak --yes
+```
+
+- 写しは持ち主だけが読める権限で作ります。写しにも秘密情報は入りません（データベースに秘密情報を置かない方針）。
+- 復元は、置き換える前のデータベースを `<DB>.before-restore-<時刻>.bak` に残します。写しが古いスキーマなら、次に開いたときに移行します（#28）。
+- 定期的なバックアップは OS の機能（systemd のタイマー・cron）で動かします。
+
 ## 状態
 
 - 実装済み（#3）: DB 初期化、条件ファイルの取り込みと時点ごとの参照、bitbank 公開 API からのローソク足取得、CSV 取り込み、バックテスト（未来データの遮断、手数料の履歴、廃止の扱い、移動平均法、利確分の BTC 移送、複数の比較基準）、要約・CSV 出力・総平均法の年別集計
@@ -107,5 +141,6 @@ target/release/crypto-analyzer report --run <実行ID>   # 段階ごとの成績
 - 実装済み（#23）: 段階の切替（`[[phases]]`。例: 積立から予定日に売買へ。保有は売らずに引き継ぐ）、含み損による切替の延期（日時指定・無期限。無期限は明示したときだけ）、延期と含み損の期間の見える化（`report`・`risk`）、税率の期間（`[[tax.periods]]`）
 - 実装済み（#17）: デモの再開（`paper --resume <実行ID>`。判断時刻ごとに保存した状態の写しから、保有・取得単価・利回りサービスの口・比較基準・積立と入金・段階の切替・戦略の状態を戻し、同じ実行 ID のまま続ける。設定が違う・写しが残高の記録と一致しない場合は拒否）、ログのファイル出力（`--log-file`）
 - 実装済み（#28）: スキーマの移行（既存のデータベースを `migrations/` の移行 SQL で最新にする。移行の前に複製を作る）
+- 実装済み（#31）: 常駐運用（`paper --state-file` での自動再開、実行のロックによる二重起動の防止、Docker・systemd の例）、データベースのバックアップ・写しの確認・復元（`db backup`・`db check-backup`・`db restore`）
 - 実装済み（#27）: 判断時刻が抜けたとき（デモの中断・足の欠け）の積立は、再開した期間の 1 回分だけ入金・購入し残りは見送る扱いに揃えた。逆張りの保有の上限は既定で時間（足の本数）で数える（`hold_basis = "decisions"` で判断の回数）
 - 予定: ストレスシナリオ（#15）、閲覧ツールの選定と接続（#16）、評価分析の統計と係数の提案（#20）

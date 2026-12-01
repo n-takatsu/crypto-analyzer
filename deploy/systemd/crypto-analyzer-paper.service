@@ -1,0 +1,26 @@
+# デモ運用（paper）を systemd で常駐させる例（#31）。使い方は README の「常駐運用（systemd）」。
+# パス（/opt/crypto-analyzer など）と User は環境に合わせて書き換える。
+[Unit]
+Description=crypto-analyzer paper trading (demo, public API only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crypto
+WorkingDirectory=/opt/crypto-analyzer
+ExecStart=/opt/crypto-analyzer/crypto-analyzer \
+  --db /opt/crypto-analyzer/data/crypto-analyzer.db \
+  --log-file /opt/crypto-analyzer/logs/paper.log \
+  paper --config /opt/crypto-analyzer/config/run.toml \
+  --state-file /opt/crypto-analyzer/data/paper.state
+# 異常終了・機械の再起動の後も、同じ実行を続ける（状態ファイルとロックで決める）
+Restart=always
+RestartSec=30
+# 中断の合図（SIGTERM）から、aborted にして終えるまでの猶予
+TimeoutStopSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

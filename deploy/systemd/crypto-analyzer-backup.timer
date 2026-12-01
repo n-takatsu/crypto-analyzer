@@ -1,0 +1,10 @@
+# 毎日 1 回バックアップを取る（#31）。時刻は環境に合わせて変える。
+[Unit]
+Description=Daily crypto-analyzer database backup
+
+[Timer]
+OnCalendar=*-*-* 04:17:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

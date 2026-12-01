@@ -1,0 +1,252 @@
+//! デモの常駐運用（#31）: 実行・データベースのロックと、続ける実行を覚える状態ファイル。
+//!
+//! - ロックは OS のファイルロック（`File::try_lock`）で取る。プロセスが終われば（強制終了・停電でも）
+//!   OS が外すので、ロックが取れれば「ほかのプロセスでは動いていない」と確かめられる。
+//! - 実行のロック（`<DB>.run-<実行ID>.lock`）: 同じ実行を 2 つのプロセスで動かさない。
+//! - データベースのロック（`<DB>.lock`）: 使うプロセスは共有で持ち、復元（`restore`）だけが占有で取る。
+//! - 状態ファイル: `paper --state-file` で、始めた実行の ID を書き、次の起動時に続ける実行を決める。
+//!
+//! ロックファイルと状態ファイルには実行 ID 以外を書かない（秘密情報を置かない）。
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::{Error, Result};
+
+/// 取ったロック。手放すと（drop）外れる。
+#[derive(Debug)]
+pub struct FileLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl FileLock {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn open_lock_file(path: &Path) -> Result<File> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    Ok(opts.open(path)?)
+}
+
+/// 占有のロックを取る。ほかが持っていれば `None`。
+pub fn try_lock_exclusive(path: &Path) -> Result<Option<FileLock>> {
+    let file = open_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLock {
+            _file: file,
+            path: path.to_path_buf(),
+        })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// 共有のロックを取る。ほかが占有で持っていれば `None`。
+pub fn try_lock_shared(path: &Path) -> Result<Option<FileLock>> {
+    let file = open_lock_file(path)?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(FileLock {
+            _file: file,
+            path: path.to_path_buf(),
+        })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn with_suffix(db: &Path, suffix: &str) -> PathBuf {
+    let name = db
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "db".into());
+    db.with_file_name(format!("{name}{suffix}"))
+}
+
+/// データベースのロックファイル（`<DB>.lock`）。
+pub fn db_lock_path(db: &Path) -> PathBuf {
+    with_suffix(db, ".lock")
+}
+
+/// 実行のロックファイル（`<DB>.run-<実行ID>.lock`）。
+pub fn run_lock_path(db: &Path, run_id: i64) -> PathBuf {
+    with_suffix(db, &format!(".run-{run_id}.lock"))
+}
+
+/// 実行のロックを取る。取れなければ（ほかのプロセスで動いている）エラー。
+pub fn lock_run(db: &Path, run_id: i64) -> Result<FileLock> {
+    let path = run_lock_path(db, run_id);
+    try_lock_exclusive(&path)?.ok_or_else(|| {
+        Error::Invalid(format!(
+            "実行 {run_id} は別のプロセスで動いています（{} がロックされています）",
+            path.display()
+        ))
+    })
+}
+
+/// 続ける実行の ID を覚えるファイル（`paper --state-file`）。
+#[derive(Debug, Clone)]
+pub struct StateFile {
+    path: PathBuf,
+}
+
+impl StateFile {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        StateFile { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 覚えている実行 ID。ファイルがなければ `None`。
+    pub fn read(&self) -> Result<Option<i64>> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(s) => s.trim().parse::<i64>().map(Some).map_err(|_| {
+                Error::Invalid(format!(
+                    "状態ファイル {} の内容（実行 ID）を読めません",
+                    self.path.display()
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// 実行 ID を書く（一時ファイルに書いてから置き換え、途中の内容を残さない）。
+    pub fn write(&self, run_id: i64) -> Result<()> {
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = with_suffix(&self.path, ".tmp");
+        std::fs::write(&tmp, format!("{run_id}\n"))?;
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+
+    /// 消す（なければ何もしない）。
+    pub fn remove(&self) -> Result<()> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// 起動時にどうするか。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartPlan {
+    /// 新しい実行を始める。
+    New,
+    /// 覚えている実行を続ける。`running` のまま残っていた（強制終了・停電など）なら `stale_running`。
+    Resume { run_id: i64, stale_running: bool },
+}
+
+/// 状態ファイルから、起動時にどうするかを決める。
+///
+/// - ファイルがない: 新しく始める。
+/// - 実行が `finished`（期間の終わりまで終えた）: ファイルを消して新しく始める。
+/// - `aborted`・`failed`: 続ける。
+/// - `running`: 続ける（`stale_running`）。呼び出し側が実行のロックを取ってから再開する
+///   （取れれば、ほかのプロセスでは動いていない）。
+/// - 実行が見つからない・デモでない: エラー（別のデータベースのファイルを指している可能性がある）。
+pub fn plan_start(conn: &Connection, state: &StateFile) -> Result<StartPlan> {
+    let Some(run_id) = state.read()? else {
+        return Ok(StartPlan::New);
+    };
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT mode, status FROM runs WHERE run_id = ?1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((mode, status)) = row else {
+        return Err(Error::Invalid(format!(
+            "状態ファイル {} の実行 {run_id} がデータベースにありません（別のデータベースを指していないか確かめ、不要なら状態ファイルを消してください）",
+            state.path().display()
+        )));
+    };
+    if mode != "paper" {
+        return Err(Error::Invalid(format!(
+            "状態ファイル {} の実行 {run_id} はデモの実行ではありません",
+            state.path().display()
+        )));
+    }
+    match status.as_str() {
+        "finished" => {
+            state.remove()?;
+            Ok(StartPlan::New)
+        }
+        "running" => Ok(StartPlan::Resume {
+            run_id,
+            stale_running: true,
+        }),
+        _ => Ok(StartPlan::Resume {
+            run_id,
+            stale_running: false,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ca-daemon-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn locks_exclude_each_other_and_release_on_drop() {
+        let d = temp_dir("lock");
+        let db = d.join("x.db");
+        let a = lock_run(&db, 7).unwrap();
+        assert!(lock_run(&db, 7).is_err(), "同じ実行は 2 つ目を取れない");
+        assert!(lock_run(&db, 8).is_ok(), "別の実行は取れる");
+        drop(a);
+        assert!(lock_run(&db, 7).is_ok(), "手放せば取れる");
+        // 共有どうしは両立し、占有とは両立しない
+        let p = db_lock_path(&db);
+        let s1 = try_lock_shared(&p).unwrap().unwrap();
+        let s2 = try_lock_shared(&p).unwrap().unwrap();
+        assert!(try_lock_exclusive(&p).unwrap().is_none());
+        drop((s1, s2));
+        let x = try_lock_exclusive(&p).unwrap().unwrap();
+        assert!(try_lock_shared(&p).unwrap().is_none());
+        drop(x);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn state_file_round_trips() {
+        let d = temp_dir("state");
+        let s = StateFile::new(d.join("sub/paper.state"));
+        assert_eq!(s.read().unwrap(), None);
+        s.write(42).unwrap();
+        assert_eq!(s.read().unwrap(), Some(42));
+        std::fs::write(s.path(), "abc").unwrap();
+        assert!(s.read().is_err());
+        s.remove().unwrap();
+        s.remove().unwrap();
+        assert_eq!(s.read().unwrap(), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

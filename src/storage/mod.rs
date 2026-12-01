@@ -1,5 +1,6 @@
 //! SQLite の接続、PRAGMA、スキーマの適用。
 
+pub mod backup;
 pub mod candles;
 pub mod migrations;
 
@@ -203,7 +204,7 @@ fn backup_before_migration(
 
 /// 持ち主だけが読み書きできる空のファイルを新しく作る（Unix では作った時点から 0600）。
 /// 元のファイルの権限は写さない（持ち主・グループが違うと、同じ権限でも読める人が変わるため）。
-fn create_private_file(path: &Path) -> Result<()> {
+pub(crate) fn create_private_file(path: &Path) -> Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]

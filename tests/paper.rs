@@ -308,6 +308,8 @@ struct Opts {
     /// 比較基準と期間の終わりを置き換える（再開のテスト用）。
     benchmarks: Option<Vec<String>>,
     range_to: Option<Timestamp>,
+    /// 実行の登録の直後に呼ぶ（#31。ロックと状態ファイル）。
+    on_started: Option<Box<dyn FnMut(i64) -> Result<()>>>,
 }
 
 impl Opts {
@@ -329,6 +331,7 @@ impl Opts {
             gaps_from: None,
             benchmarks: None,
             range_to: None,
+            on_started: None,
         }
     }
 }
@@ -427,6 +430,7 @@ fn try_run_inner(
         retry_wait: Duration::ZERO,
         max_ticks: o.max_ticks,
         snapshot_levels: o.snapshot_levels,
+        on_started: o.on_started,
     };
     match resume {
         None => run_paper(&f.db, &f.catalog, strategy, &cfg, opts),
@@ -1176,6 +1180,7 @@ fn run_set(
             retry_wait: Duration::ZERO,
             max_ticks: None,
             snapshot_levels: 5,
+            on_started: None,
         },
     )
     .unwrap()
@@ -2343,4 +2348,120 @@ fn resume_settles_the_gap_at_the_first_processed_tick() {
     );
     let g = report::gaps::gap_summary(f.db.conn(), r.run_id, None).unwrap();
     assert_eq!((g.gaps[0].to, g.gaps[0].missed), (tick(97), 95));
+}
+
+/// 常駐運用（#31）: 状態ファイルに始めた実行を書き、次の起動では続ける実行を決める。
+/// running のまま残った実行は、実行のロックが取れれば（ほかのプロセスで動いていなければ）再開する。
+#[test]
+fn state_file_resumes_the_run_and_locks_prevent_double_runs() {
+    use crypto_analyzer::daemon::{self, StartPlan, StateFile};
+    let dir = std::env::temp_dir().join(format!("ca-paper-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("p.db");
+    let f = fixture_with(Db::open(&db_path).unwrap());
+    let state = StateFile::new(dir.join("paper.state"));
+    assert_eq!(
+        daemon::plan_start(f.db.conn(), &state).unwrap(),
+        StartPlan::New
+    );
+
+    // 新しく始めた実行: 登録の直後にロックを取り、状態ファイルに ID を書く
+    let held: std::rc::Rc<std::cell::RefCell<Option<daemon::FileLock>>> = Default::default();
+    let hook = {
+        let (st, held, db_path) = (state.clone(), held.clone(), db_path.clone());
+        Box::new(move |id: i64| -> Result<()> {
+            *held.borrow_mut() = Some(daemon::lock_run(&db_path, id)?);
+            st.write(id)
+        }) as Box<dyn FnMut(i64) -> Result<()>>
+    };
+    let mut s = resume_acc("20000");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            stop_after: Some(1),
+            on_started: Some(hook),
+            ..Opts::new(vec![tick(1), tick(2)])
+        },
+    )
+    .unwrap();
+    assert_eq!(r.status, "aborted");
+    assert_eq!(state.read().unwrap(), Some(r.run_id));
+    // 動いている間（ロックを持っている間）は、同じ実行のロックを取れない
+    assert!(daemon::lock_run(&db_path, r.run_id).is_err());
+    held.borrow_mut().take();
+
+    // 中断した実行は続ける
+    assert_eq!(
+        daemon::plan_start(f.db.conn(), &state).unwrap(),
+        StartPlan::Resume {
+            run_id: r.run_id,
+            stale_running: false
+        }
+    );
+    // 強制終了で running のまま残った実行も、ロックが取れれば続ける（running の再開を許す）
+    f.db.conn()
+        .execute(
+            "UPDATE runs SET status = 'running' WHERE run_id = ?1",
+            [r.run_id],
+        )
+        .unwrap();
+    let plan = daemon::plan_start(f.db.conn(), &state).unwrap();
+    assert_eq!(
+        plan,
+        StartPlan::Resume {
+            run_id: r.run_id,
+            stale_running: true
+        }
+    );
+    let _lock = daemon::lock_run(&db_path, r.run_id).unwrap();
+    f.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut s = resume_acc("20000");
+    let r2 = try_resume_with(
+        &f,
+        &mut s,
+        Opts::new(vec![tick(2), tick(3)]),
+        r.run_id,
+        true,
+    )
+    .unwrap();
+    assert_eq!((r2.run_id, r2.status), (r.run_id, "finished"));
+
+    // 期間の終わりまで終えた実行は続けず、状態ファイルを消して新しく始める
+    assert_eq!(
+        daemon::plan_start(f.db.conn(), &state).unwrap(),
+        StartPlan::New
+    );
+    assert_eq!(state.read().unwrap(), None);
+    // 別のデータベースの実行を指している（見つからない）ときは、新しく始めずに止める
+    state.write(9999).unwrap();
+    assert!(daemon::plan_start(f.db.conn(), &state).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 登録の直後の処理（ロック・状態ファイル）が失敗したら、判断を始めずに実行を failed にして止める。
+#[test]
+fn failure_right_after_start_fails_the_run_before_any_tick() {
+    let f = fixture();
+    let mut s = resume_acc("20000");
+    let e = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            on_started: Some(Box::new(|_| {
+                Err(Error::Invalid("ロックを取れません（テスト）".into()))
+            })),
+            ..Opts::new(vec![tick(1), tick(2)])
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(e.to_string().contains("ロックを取れません"), "{e}");
+    let status: String =
+        f.db.conn()
+            .query_row("SELECT status FROM runs", [], |x| x.get(0))
+            .unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM decisions"), 0);
 }

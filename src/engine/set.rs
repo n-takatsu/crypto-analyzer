@@ -407,6 +407,7 @@ pub fn run_paper_set(
         retry_wait: opts.retry_wait,
         max_ticks: opts.max_ticks,
         snapshot_levels: opts.snapshot_levels,
+        on_started: None,
     };
     let mut clock = match runners[0].1.make_clock(&mut lead_opts) {
         Ok(c) => c,

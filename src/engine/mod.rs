@@ -137,6 +137,9 @@ pub struct PaperOptions<'a> {
     pub max_ticks: Option<usize>,
     /// `book_snapshots` に保存する板の段数。
     pub snapshot_levels: usize,
+    /// 実行を登録した（再開では running に戻した）直後、最初の判断時刻の前に呼ぶ（#31）。
+    /// 実行のロックを取り、状態ファイルに実行 ID を書くのに使う。エラーなら実行を failed にして止める。
+    pub on_started: Option<Box<dyn FnMut(i64) -> Result<()> + 'a>>,
 }
 
 struct Series {
@@ -893,6 +896,12 @@ impl<'a> Runner<'a> {
             }
         }
 
+        if let Some(f) = paper.as_mut().and_then(|o| o.on_started.as_mut())
+            && let Err(e) = f(self.run_id)
+        {
+            let _ = recorder::fail_run(self.conn, self.run_id, &e.to_string());
+            return Err(e);
+        }
         let conn = self.conn;
         let (mut ticks, mut skipped, mut missed) = (0usize, 0usize, 0usize);
         let mut first = true;

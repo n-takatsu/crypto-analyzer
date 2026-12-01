@@ -1,4 +1,5 @@
 //! ビルド時の git コミットハッシュを `runs.code_version` 用に埋め込む。git がなければ何もしない。
+//! 環境変数 `CRYPTO_ANALYZER_GIT_HASH` があればそれを使う（`.git` を含めない Docker のビルド用、#31）。
 
 use std::process::Command;
 
@@ -8,6 +9,15 @@ fn main() {
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/index");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CRYPTO_ANALYZER_GIT_HASH");
+    if let Some(h) = std::env::var("CRYPTO_ANALYZER_GIT_HASH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        println!("cargo:rustc-env=CRYPTO_ANALYZER_GIT_HASH={h}");
+        return;
+    }
     if let Some(files) = Command::new("git")
         .args(["ls-files", "-z"])
         .output()
