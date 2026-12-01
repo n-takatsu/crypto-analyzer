@@ -11,8 +11,10 @@
 -- バージョンと移行
 --   * v0 はどの環境にも適用していないため、v1 を最初に適用するバージョンとする（v0 からの移行手順はない）。
 --     v0 で作ったデータベースがあれば削除して作り直す。
---   * このファイルは新規作成用。CREATE TABLE IF NOT EXISTS は既存テーブルの定義を変えないので、
---     v1 以降の変更は schema_version を見て migrations/ の移行 SQL で適用する（docs/architecture.md §10.1）。
+--   * このファイルは新規作成用で、常に最新のスキーマ全体を書く。CREATE TABLE IF NOT EXISTS は既存テーブルの
+--     定義を変えないので、既存のデータベースは schema_version を見て migrations/ の移行 SQL を順に当てる（#28）。
+--     このファイルを変えたら、同じ変更の移行 SQL を migrations/ に足し、末尾の記録するバージョンを上げること
+--     （手順は migrations/README.md。v1 ＋ 移行 SQL と一致しなければ cargo test が失敗する）。
 --   * 全体を 1 つのトランザクションで適用し、schema_version への記録は最後に行う。
 --   * 適用する側は、文が 1 つでも失敗したらその時点で実行を止め、COMMIT を実行せずにロールバックすること。
 --     エラー後も後続の文を実行し続けると、末尾の COMMIT が不完全なスキーマを確定させ、schema_version に
