@@ -149,7 +149,7 @@ impl WalkForwardSpec {
             });
             s = s.checked_add(step).ok_or_else(overflow)?;
         }
-        let start = to.checked_sub(train).map_or(from, |x| x.max(from));
+        let start = to.checked_sub(train).ok_or_else(overflow)?.max(from);
         out.push(Window {
             train: TimeRange::new(Timestamp(start), self.range.to)?,
             test: None,
@@ -415,6 +415,12 @@ mod tests {
         let e = spec("2024-01-01", "2024-01-31", i64::MAX / 2, 5, 5)
             .windows()
             .unwrap_err();
+        assert!(e.to_string().contains("大きすぎます"), "{e}");
+        // 提案の窓の始め（期間の終わり − 探索用の日数）の桁あふれもエラー
+        let mut low = spec("2024-01-01", "2024-01-31", 50, 5, 5);
+        let from = Timestamp(i64::MIN + 5 * DAY_MS);
+        low.range = TimeRange::new(from, Timestamp(from.ms() + 40 * DAY_MS)).unwrap();
+        let e = low.windows().unwrap_err();
         assert!(e.to_string().contains("大きすぎます"), "{e}");
         // 同じ組み合わせの重複
         let mut d = spec("2024-01-01", "2024-01-31", 10, 5, 5);
