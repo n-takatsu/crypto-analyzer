@@ -33,6 +33,8 @@ pub struct RunRecord<'a> {
     pub market_events_digest: Option<String>,
     /// 税額の見込みに使う税率（`runs.tax_json`、#22）。
     pub tax_json: Option<String>,
+    /// ストレスシナリオ（`runs.scenario_json`、#15）。
+    pub scenario_json: Option<String>,
     /// 実行の開始時の条件の要約値（`runs.conditions_digest`、#17）。
     pub conditions_digest: Option<String>,
     pub initial_jpy: Decimal,
@@ -52,9 +54,9 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
                            fee_override_json, exec_model_json, sweep_json, initial_jpy, code_version,
                            data_from, data_to, split_role, parent_run_id, started_at, status, note, yield_json,
                            event_rule_json, anomaly_rule_json, interval, market_events_digest, tax_json,
-                           conditions_digest)
+                           conditions_digest, scenario_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18, ?19,
-                 ?20, ?21, ?22, ?23, ?24, ?25)",
+                 ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         params![
             r.mode,
             r.exchange,
@@ -81,6 +83,42 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
             r.market_events_digest,
             r.tax_json,
             r.conditions_digest,
+            r.scenario_json,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// シナリオで発生させた損失（`scenario_events`、#15）。
+pub struct ScenarioEventRecord<'a> {
+    pub ts: Timestamp,
+    /// `delist_haircut` または `exchange_haircut`。
+    pub kind: &'a str,
+    /// 銘柄。`None` は取引所内の全資産（取引所内資産の毀損）。
+    pub asset: Option<&'a str>,
+    pub qty_lost: Option<Decimal>,
+    pub jpy_value_lost: Decimal,
+    pub note: Option<&'a str>,
+}
+
+pub fn insert_scenario_event(
+    conn: &Connection,
+    run_id: i64,
+    exchange: &str,
+    e: &ScenarioEventRecord,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO scenario_events (run_id, ts, kind, exchange, asset, qty_lost, jpy_value_lost, note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            run_id,
+            e.ts.ms(),
+            e.kind,
+            exchange,
+            e.asset,
+            e.qty_lost.map(d),
+            d(e.jpy_value_lost),
+            e.note,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -365,6 +403,8 @@ pub struct CostRefs {
     pub transfer_id: Option<i64>,
     pub income_event_id: Option<i64>,
     pub yield_event_id: Option<i64>,
+    /// シナリオ上の毀損（`loss_writeoff`、#15）。
+    pub scenario_event_id: Option<i64>,
 }
 
 pub fn insert_cost_basis(
@@ -378,8 +418,8 @@ pub fn insert_cost_basis(
     conn.execute(
         "INSERT INTO cost_basis_events (run_id, ts, exchange, asset, kind, fill_id, transfer_id, income_event_id,
                                         yield_event_id, qty_change, jpy_amount, qty_after, avg_cost_after,
-                                        realized_pnl_jpy)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                        realized_pnl_jpy, scenario_event_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             run_id,
             ts.ms(),
@@ -395,6 +435,7 @@ pub fn insert_cost_basis(
             d(c.qty_after),
             d(c.avg_cost_after),
             d(c.realized_pnl_jpy),
+            refs.scenario_event_id,
         ],
     )?;
     Ok(())

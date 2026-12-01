@@ -55,6 +55,21 @@ pub fn run_grid(
         "test": spec.test.map(|t| [t.from.ms(), t.to.ms()]),
         "params": params,
     });
+    // ストレスシナリオの毀損の時刻は、分けた各期間の中になければならない（#15）。子の実行を作る前に
+    // 確かめ、探索用の実行だけが記録されて親が失敗する形にしない
+    if let Some(sc) = &base.scenario {
+        for (role, range) in std::iter::once(("探索用（train）", spec.train))
+            .chain(spec.test.map(|t| ("確認用（test）", t)))
+        {
+            sc.validate(&base.exec_model, &range).map_err(|e| {
+                Error::Invalid(format!(
+                    "パラメータ総当たりの{role}の期間でストレスシナリオを使えません（期間を分けるとき、\
+                     exchange_haircut.at はそれぞれの期間の中にある必要があります。探索用と確認用で分けるなら、\
+                     毀損のシナリオは期間を分けずに backtest で実行してください）: {e}"
+                ))
+            })?;
+        }
+    }
     let parent_strategy = format!("grid:{name}");
     let parent = recorder::insert_run(
         conn,
@@ -80,6 +95,7 @@ pub fn run_grid(
             anomaly_rule_json: base.anomaly_rule.as_ref().map(|r| r.to_json().to_string()),
             market_events_digest: crate::catalog::market_events_digest(catalog.market_events()),
             tax_json: None,
+            scenario_json: base.scenario.as_ref().map(|x| x.to_json().to_string()),
             conditions_digest: None,
             initial_jpy: base.initial_jpy,
             code_version: base.code_version.as_deref(),

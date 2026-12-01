@@ -49,3 +49,12 @@ delist_slippage_rate = "0.02"
 # holding_program = "名前"          # 同じ銘柄・種類で条件が複数あるときに指定
 # on_exit = "request"               # ロック期間中に売却を判断したとき: request（解除申請を待つ）/ early_exit（途中解約）
 # sweep_program = "名前"            # [sweep] destination = "lending" のときに使う条件
+
+# ストレスシナリオ（#15。バックテストのみ、デモでは指定できない）。最悪の場合を仮定した実行に使う。
+# 損失率は仮定の値で、推奨値ではない。同じ設定でシナリオだけを変えた実行は compare --scenario-peers-of で並べる。
+# [scenario]
+# delist_haircut = "0.3"            # 廃止時の換金割引: 廃止発表後の売却・強制換金の価格をこの比率だけ下げる
+# [scenario.exchange_haircut]       # 取引所内資産の毀損（移送済みの BTC は減らない）
+# at = "2024-06-01"                 # この時刻以後の最初の判断時刻に 1 回だけ当てる（実行の期間の中）
+# rate = "0.5"                      # JPY・売却可能な保有・保全される利回りサービス中の保有の損失率
+# unprotected_rate = "1"            # 保全されない利回りサービス中の保有（貸出中など）の損失率。省略時は rate と同じ

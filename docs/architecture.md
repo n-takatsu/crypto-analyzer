@@ -125,7 +125,7 @@ src/
 │   ├── mod.rs           実行ループ（Runner）
 │   ├── clock.rs         Clock trait（過去データ用／実時間用）
 │   ├── benchmark.rs     比較基準（指定銘柄の保有、均等保有など）
-│   ├── scenario.rs      ストレスシナリオ（廃止時の換金割引、取引所内資産の毀損）
+│   ├── config.rs        実行の設定（ストレスシナリオ `ScenarioConfig` を含む。シナリオの適用は mod.rs）
 │   ├── rules.rs         予定イベント前後の見送り・指標からの除外、異常な値動きの検出（§13、#14）
 │   └── set.rs           複数パターンの並行実行（§6.2、#19）
 ├── recorder.rs          実行中の記録（storage への橋渡し）
@@ -838,16 +838,21 @@ pub struct Position {
 
 ### 9.6 ストレスシナリオ
 
-通常の実行とは別に、最悪の場合を仮定した実行を行い、結果を並べて比べる。設定は `runs.scenario_json` に記録する。
+通常の実行とは別に、最悪の場合を仮定した実行を行い、結果を並べて比べる（#15）。設定は実行設定の `[scenario]` に書き、`runs.scenario_json` に記録する。バックテストでだけ使え、デモ（paper）では指定するとエラーにする（実時間の運用に仮定の損失を混ぜない）。損失率は利用者が決める仮定の値で、コードに決め打ちの値は持たない。
 
-| シナリオ | 内容 |
-|---|---|
-| 廃止時の換金割引 | 強制換金・廃止発表後の売却価格を、直前の価格から X% 引きにする |
-| 取引所内資産の毀損 | 指定時刻に、取引所内の資産（hot）を Y% 失ったものとする。保全されない資産（貸出中など）には別の損失率 Z% を指定できる。移送済み BTC（cold）は影響を受けない |
+| シナリオ | 設定 | 内容 |
+|---|---|---|
+| 廃止時の換金割引 | `delist_haircut = X` | 廃止発表後の売却は、通常の廃止時の売却コスト（半スプレッド ＋ `delist_slippage_rate`）に加えて基準価格（次の足の始値）の X だけ安く売る。強制換金は換金価格（なければ最後の価格）の X を引いた価格で換える |
+| 取引所内資産の毀損 | `[scenario.exchange_haircut]` の `at`・`rate = Y`・`unprotected_rate = Z` | `at` 以後の最初の判断時刻に 1 回だけ、取引所内の JPY・売却可能な保有・保全される利回りサービス中の保有を Y、保全されない利回りサービス中の保有（貸出中など、`protected_on_default = false`）を Z（省略時は Y）の割合で失ったものとする。移送済み BTC（cold）は影響を受けない。その判断時刻の売買はこの後に行う |
 
-- 発生させた損失は `scenario_events` と `cost_basis_events`（`kind = 'loss_writeoff'`）に記録する。
+- 換金割引で安くなった分（基準価格 × X × 数量）は `scenario_events`（`kind = 'delist_haircut'`、銘柄と数量つき）に記録する。売却・強制換金そのものは通常どおり `fills` と `cost_basis_events`（`sell`・`forced_conversion`）に割引後の価格で記録するので、`loss_writeoff` は記録しない（損失を二重に数えない）。
+- 毀損は `scenario_events`（`kind = 'exchange_haircut'`、銘柄は全資産を表す NULL、失った評価額の合計、内訳は `note`）に 1 行と、銘柄ごとの `cost_basis_events`（`kind = 'loss_writeoff'`、`scenario_event_id` で結び付ける）に記録する。減少は途中解約手数料・送金手数料と同じく平均単価を変えず、処分額・実現損益は 0 とする（税務上の扱いは要確認、§15）。失った JPY は銘柄でないので `scenario_events` の合計と内訳にだけ現れる。
+- 比較基準にも同じシナリオを当てて条件をそろえる（廃止発表後の売却・強制換金の割引、毀損の時刻に同じ割合で JPY・保有と買う予定の金額を減らす）。比較基準はすべて取引所内に持つものとして扱う（`cash` も JPY を取引所に置いたまま持つ想定）。
+- 比較: `compare` の表・CSV にシナリオの内容と損失の合計を出す。`compare --scenario-peers-of <id>` で、シナリオだけが異なる実行（取引所・手数料・約定モデル・銘柄リスト・戦略・パラメータ・期間・元手・移送と利回り・ルールが同じ）を並べる。`report` の要約にもシナリオと損失の内訳を出す。`v_run_summary.scenario_loss_jpy` は損失の合計。
+- 実行の終了時点の評価額に損失率を当てるだけの比較（`compare --haircut`・`--unprotected-haircut`）は、実行後の仮定として引き続き使える（途中で損失を発生させないので、その後の判断は変わらない）。
+- 毀損の時刻は実行の期間の中に限る。期間の中でも、その後に判断時刻がなければ当てられない（警告を出す）。当てた場合は損失が 0 でも `scenario_events` に 1 行を記録するので、行がないことで見分け、`compare` のシナリオの表示に「（毀損は未適用）」（CSV は `exchange_haircut_skipped` 列に `true`）、`report` の要約に当てていない旨を出す。親の実行（パラメータ総当たり・複数パターンの比較）は自分では売買せず子の実行が当てるので、親には出さない。`compare` は成績・状態・シナリオの損失を 1 つの読み取りスナップショットで読む。
+- パラメータ総当たり（`grid`）では、毀損の時刻が分けた各期間（探索用・確認用）の中にあるかを子の実行を作る前に確かめ、なければ親も子も作らずに拒否する（探索用と確認用は重ならないので、期間を分けると毀損のシナリオは使えない。換金割引だけなら使える）。親の実行にもシナリオを記録する。
 - 全額を 1 銘柄に入れる戦略の集中度は、毎 tick `equity_snapshots.max_weight` に記録する。
-- 毀損の税務上の扱いは要確認（§15）。
 
 ---
 
@@ -867,7 +872,7 @@ pub struct Position {
 | `book_snapshots` | `recorder`（`PaperExecutor` から） | デモの約定ごと |
 | `yield_events` / `income_events` | `recorder`（`portfolio::yields` の結果） | 利回りサービスの操作・報酬・満期ごと |
 | `transfers` | `recorder`（`sweep` の結果） | 移送時 |
-| `scenario_events` | `recorder`（`engine::scenario` の結果） | シナリオ損失の発生時 |
+| `scenario_events` | `recorder`（`engine` のストレスシナリオ、§9.6） | シナリオ損失の発生時 |
 | `cost_basis_events` | `recorder`（`portfolio` の結果） | 取得・処分の事象ごと |
 | `deposits` | `recorder`（engine の `credit_deposits`） | 積立の期間に入った最初の判断時刻（#22） |
 | `phase_events` | `recorder`（engine の `update_phase`） | 段階の開始・切替・延期（#23） |
@@ -998,10 +1003,10 @@ source_url = "https://..."
 | `catalog import <file>` | 手入力の条件ファイルを取り込み | #3 |
 | `fetch --exchange --pair --interval --from --to` | 公開 API からローソク足を取得・保存 | #3 |
 | `import-csv --exchange --pair --interval <file>` | CSV からローソク足を取り込み | #3 |
-| `backtest --strategy --params --watchlist --exchange [--fee-exchange] [--scenario]` | 1 回のバックテスト | #3 / #4 |
+| `backtest --strategy --params --watchlist --exchange [--fee-exchange]` | 1 回のバックテスト（ストレスシナリオは設定ファイルの `[scenario]`、#15） | #3 / #4 / #15 |
 | `grid --config <file> [--out <csv>]` | パラメータ総当たり（`[grid]` の候補値の全組み合わせを、`[split]` の探索用・確認用の期間で実行。親の実行に紐づける） | #4 |
 | `report --run <id>` | 実行要約と比較基準との差、イベント期間の切り分けを表示。総当たりの親の実行なら組み合わせの一覧 | #3 / #4 |
-| `compare --run <id> --run <id> [--peers-of <id>] [--rule-peers-of <id>] [--out <csv>] [--haircut] [--unprotected-haircut]` | 複数の実行を並べて比較（取引所・手数料体系の比較、利確分の移し先の比較、予定イベント・異常な値動きのルールの有無の比較、取引所破綻を仮定した評価額） | #5 / #6 / #14 |
+| `compare --run <id> --run <id> [--peers-of <id>] [--rule-peers-of <id>] [--scenario-peers-of <id>] [--out <csv>] [--haircut] [--unprotected-haircut]` | 複数の実行を並べて比較（取引所・手数料体系の比較、利確分の移し先の比較、予定イベント・異常な値動きのルールの有無の比較、ストレスシナリオの有無の比較、取引所破綻を仮定した評価額） | #5 / #6 / #14 / #15 |
 | `export --run <id> --table <名前>` | CSV 出力 | #3 |
 | `paper --config <file> [--until] [--max-ticks] [--settle-secs] [--retries] [--retry-secs] [--snapshot-levels]` | デモ運用（§6.1） | #12 |
 | `book-stats --exchange --pair [--notional]` | 記録した板の集計（半スプレッド率・滑り率） | #12 |

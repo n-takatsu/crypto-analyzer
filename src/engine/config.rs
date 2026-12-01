@@ -320,6 +320,89 @@ impl TaxConfig {
     }
 }
 
+/// ストレスシナリオ（#15、docs/architecture.md §9.6）。最悪の場合を仮定した実行に使う（バックテストのみ）。
+/// 損失率は利用者が決める仮定の値で、コードに決め打ちの値は持たない。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScenarioConfig {
+    /// 廃止時の換金割引（比率）。廃止発表後の売却は、通常の廃止時の売却コスト（半スプレッド ＋
+    /// `delist_slippage_rate`）に加えてこの比率だけ安く売り、強制換金は換金価格からこの比率だけ引く。
+    pub delist_haircut: Option<Decimal>,
+    /// 取引所内資産の毀損。
+    pub exchange_haircut: Option<ExchangeHaircut>,
+}
+
+/// 取引所内資産の毀損（#15）。`at` 以後の最初の判断時刻に、取引所内の資産を失ったものとする。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExchangeHaircut {
+    pub at: Timestamp,
+    /// 取引所内の資産（JPY・売却可能な保有・保全される利回りサービス中の保有）の損失率。
+    pub rate: Decimal,
+    /// 保全されない利回りサービス中の保有（貸出中など）の損失率。
+    pub unprotected_rate: Decimal,
+}
+
+impl ScenarioConfig {
+    pub fn validate(&self, exec_model: &ExecModel, range: &TimeRange) -> crate::Result<()> {
+        if self.delist_haircut.is_none() && self.exchange_haircut.is_none() {
+            return Err(crate::Error::Invalid(
+                "scenario には delist_haircut か exchange_haircut を指定してください".into(),
+            ));
+        }
+        if let Some(x) = self.delist_haircut {
+            if x < Decimal::ZERO || x >= Decimal::ONE {
+                return Err(crate::Error::Invalid(
+                    "scenario.delist_haircut は 0 以上 1 未満の比率で指定してください".into(),
+                ));
+            }
+            // 廃止発表後の売却価格（基準価格 ×（1 − 半スプレッド − 廃止時の滑り − 換金割引））が正になること
+            let worst = std::iter::once(&exec_model.default)
+                .chain(exec_model.per_pair.values())
+                .map(|m| m.half_spread_rate)
+                .fold(Decimal::ZERO, Decimal::max);
+            if worst + exec_model.delist_slippage_rate + x >= Decimal::ONE {
+                return Err(crate::Error::Invalid(
+                    "scenario.delist_haircut と、約定モデルの半スプレッド率・delist_slippage_rate の合計は 1 未満にしてください"
+                        .into(),
+                ));
+            }
+        }
+        if let Some(h) = &self.exchange_haircut {
+            let bad = |r: Decimal| r < Decimal::ZERO || r > Decimal::ONE;
+            if bad(h.rate) || bad(h.unprotected_rate) {
+                return Err(crate::Error::Invalid(
+                    "scenario.exchange_haircut の rate・unprotected_rate は 0 以上 1 以下の比率で指定してください"
+                        .into(),
+                ));
+            }
+            if h.at < range.from || h.at > range.to {
+                return Err(crate::Error::Invalid(format!(
+                    "scenario.exchange_haircut.at（{}）は実行の期間（{} 〜 {}）の中にしてください",
+                    h.at.to_jst_string(),
+                    range.from.to_jst_string(),
+                    range.to.to_jst_string()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut v = json!({});
+        if let Some(x) = self.delist_haircut {
+            v["delist_haircut"] = json!(fmt_dec(x));
+        }
+        if let Some(h) = &self.exchange_haircut {
+            v["exchange_haircut"] = json!({
+                "at": h.at.to_jst_string(),
+                "at_ms": h.at.ms(),
+                "rate": fmt_dec(h.rate),
+                "unprotected_rate": fmt_dec(h.unprotected_rate),
+            });
+        }
+        v
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunConfig {
     pub exchange: String,
@@ -348,4 +431,6 @@ pub struct RunConfig {
     pub anomaly_rule: Option<AnomalyRule>,
     /// 税額の見込みに使う税率。`None` なら見込みを出さない。
     pub tax: Option<TaxConfig>,
+    /// ストレスシナリオ（#15）。`None` なら通常の実行。デモでは使えない。
+    pub scenario: Option<ScenarioConfig>,
 }

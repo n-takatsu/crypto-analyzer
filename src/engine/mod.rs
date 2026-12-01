@@ -45,8 +45,8 @@ use crate::{Error, Result};
 
 pub use clock::{Clock, HistoricalClock, RealtimeClock};
 pub use config::{
-    AnomalyRule, EventRule, EventRuleMode, ExecModel, FeeMode, OnExit, RunConfig, SweepConfig,
-    TaxConfig, YieldConfig,
+    AnomalyRule, EventRule, EventRuleMode, ExchangeHaircut, ExecModel, FeeMode, OnExit, RunConfig,
+    ScenarioConfig, SweepConfig, TaxConfig, YieldConfig,
 };
 
 const BTC: &str = "BTC";
@@ -259,6 +259,7 @@ fn paper_inner(
     resume: Option<ResumeOptions>,
 ) -> Result<RunResult> {
     validate(cfg)?;
+    reject_scenario_in_paper(cfg)?;
     if cfg.split_role.is_some() || cfg.parent_run_id.is_some() {
         return Err(Error::Invalid(
             "デモ執行では探索用・確認用の区別やパラメータ総当たりは使えません".into(),
@@ -439,6 +440,9 @@ fn validate(cfg: &RunConfig) -> Result<()> {
     if let Some(t) = &cfg.tax {
         t.validate()?;
     }
+    if let Some(sc) = &cfg.scenario {
+        sc.validate(&cfg.exec_model, &cfg.range)?;
+    }
     if !cfg.unsupported.is_empty() {
         return Err(Error::Unsupported(format!(
             "次の設定はまだ実装されていません: {}",
@@ -456,6 +460,16 @@ fn validate(cfg: &RunConfig) -> Result<()> {
     // 元手 0 は積立（入金で始める）だけで認める（戦略を見て Runner::prepare で確かめる）
     if cfg.initial_jpy < Decimal::ZERO {
         return Err(Error::Invalid("元手は 0 以上にしてください".into()));
+    }
+    Ok(())
+}
+
+/// デモではストレスシナリオを受け付けない（実時間の運用に仮定の損失を混ぜない、#15）。
+pub(crate) fn reject_scenario_in_paper(cfg: &RunConfig) -> Result<()> {
+    if cfg.scenario.is_some() {
+        return Err(Error::Invalid(
+            "ストレスシナリオ（scenario）はバックテストでだけ使えます。デモでは指定しないでください".into(),
+        ));
     }
     Ok(())
 }
@@ -542,6 +556,8 @@ struct Runner<'a> {
     conditions_digest: Option<String>,
     /// 再開の履歴に残す内容（前の状態・失敗の理由・元の実行との違いの警告）。
     resume_note: Option<(String, Option<String>, Vec<String>)>,
+    /// ストレスシナリオの取引所内資産の毀損（#15）を当てたか（1 回だけ当てる）。
+    exchange_haircut_done: bool,
 }
 
 /// 実行の条件（手数料・送金手数料・利回りサービス・銘柄と上場廃止の記録・銘柄リスト）の要約値（#17）。
@@ -848,6 +864,7 @@ impl<'a> Runner<'a> {
                 watchlist_id,
             )?),
             resume_note: None,
+            exchange_haircut_done: false,
         })
     }
 
@@ -988,6 +1005,20 @@ impl<'a> Runner<'a> {
         } else {
             "finished"
         };
+        // 毀損の時刻より後に判断時刻がなく当てられなかったら知らせる（黙ってシナリオのない結果にしない）
+        if let Some(h) = self
+            .cfg
+            .scenario
+            .as_ref()
+            .and_then(|s| s.exchange_haircut.as_ref())
+            && !self.exchange_haircut_done
+        {
+            tracing::warn!(
+                run_id = self.run_id,
+                "取引所内資産の毀損の時刻 {} 以後に判断時刻がなかったため、毀損を当てていません",
+                h.at.to_jst_string()
+            );
+        }
         recorder::finish_run(conn, self.run_id, status)?;
         Ok(RunResult {
             run_id: self.run_id,
@@ -1085,6 +1116,7 @@ impl<'a> Runner<'a> {
                 self.catalog.market_events(),
             ),
             tax_json: self.cfg.tax.as_ref().map(|x| x.to_json().to_string()),
+            scenario_json: self.cfg.scenario.as_ref().map(|x| x.to_json().to_string()),
             conditions_digest: self.conditions_digest.clone(),
             initial_jpy: self.cfg.initial_jpy,
             code_version: self.cfg.code_version.as_deref(),
@@ -1462,6 +1494,21 @@ impl<'a> Runner<'a> {
         size: OrderSize,
         model: PriceModel,
     ) -> Result<Option<Decimal>> {
+        Ok(self
+            .execute_fill(t, decision_id, asset, side, size, model)?
+            .map(|f| f.qty))
+    }
+
+    /// [`Runner::execute`] と同じ。約定を返す。
+    fn execute_fill(
+        &mut self,
+        t: Timestamp,
+        decision_id: i64,
+        asset: &str,
+        side: Side,
+        size: OrderSize,
+        model: PriceModel,
+    ) -> Result<Option<Fill>> {
         let ctx = self.exec_ctx(asset, t, model)?;
         let order = OrderRequest {
             asset: asset.to_string(),
@@ -1509,7 +1556,7 @@ impl<'a> Runner<'a> {
                 ..Default::default()
             },
         )?;
-        Ok(Some(f.qty))
+        Ok(Some(f))
     }
 
     #[allow(clippy::too_many_arguments)] // decisions の列にそのまま対応させる
@@ -1557,6 +1604,8 @@ impl<'a> Runner<'a> {
         self.credit_deposits(t)?;
         // 段階の切替（#23）。予定日の後の最初の判断時刻に、延期の条件を見てから切り替える（売買はしない）
         self.update_phase(t)?;
+        // ストレスシナリオの取引所内資産の毀損（#15）。指定時刻以後の最初の判断時刻に 1 回だけ当てる
+        self.apply_exchange_haircut(t)?;
         let prices = self.prices(t);
 
         // 0. 利回りサービス: 報酬・貸借料の付与、満期返還、解除完了。
@@ -1644,9 +1693,21 @@ impl<'a> Runner<'a> {
                 }
                 let sellable = self.portfolio.sellable(&prices, |x| self.sell_threshold(x));
                 if sellable.contains(a) {
-                    let model = self.cfg.exec_model.for_delist(self.pair(a)?);
+                    let model = self.delist_model(a)?;
                     let qty = self.portfolio.qty(a);
-                    self.execute(t, did, a, Side::Sell, OrderSize::BaseQty(qty), model)?;
+                    let fill =
+                        self.execute_fill(t, did, a, Side::Sell, OrderSize::BaseQty(qty), model)?;
+                    if let (Some(f), Some(x)) = (fill, self.delist_haircut()) {
+                        // 換金割引で安くなった分（基準価格 × 割引率 × 数量）を記録する
+                        let base = f.ref_price.unwrap_or(f.price);
+                        self.record_delist_haircut(
+                            t,
+                            a,
+                            f.qty,
+                            base * x * f.qty,
+                            "廃止発表後の売却に換金割引を当てた",
+                        )?;
+                    }
                 }
             }
         } else if let Some(p) = primary
@@ -2678,6 +2739,12 @@ impl<'a> Runner<'a> {
         price: Decimal,
     ) -> Result<()> {
         let qty = self.portfolio.qty(asset);
+        // ストレスシナリオの換金割引（#15）。換金価格からその比率だけ引く
+        let base = price;
+        let price = match self.delist_haircut() {
+            Some(x) => base * (Decimal::ONE - x),
+            None => base,
+        };
         let order = OrderRequest {
             asset: asset.to_string(),
             pair: self.pair(asset)?.to_string(),
@@ -2717,7 +2784,144 @@ impl<'a> Runner<'a> {
                 fill_id,
                 ..Default::default()
             },
-        )
+        )?;
+        if let Some(x) = self.delist_haircut()
+            && qty > Decimal::ZERO
+        {
+            self.record_delist_haircut(
+                t,
+                asset,
+                qty,
+                base * x * qty,
+                "強制換金に換金割引を当てた",
+            )?;
+        }
+        Ok(())
+    }
+
+    // ---- ストレスシナリオ（#15、§9.6） ----
+
+    /// 廃止時の換金割引の比率（シナリオがなければ `None`）。
+    fn delist_haircut(&self) -> Option<Decimal> {
+        self.cfg.scenario.as_ref().and_then(|s| s.delist_haircut)
+    }
+
+    /// 廃止発表後の売却に使う約定モデル。換金割引があれば、廃止時の滑り率に加える。
+    fn delist_model(&self, asset: &str) -> Result<PriceModel> {
+        let mut m = self.cfg.exec_model.for_delist(self.pair(asset)?);
+        if let Some(x) = self.delist_haircut() {
+            m.slippage_rate += x;
+        }
+        Ok(m)
+    }
+
+    fn record_delist_haircut(
+        &self,
+        t: Timestamp,
+        asset: &str,
+        qty: Decimal,
+        jpy_lost: Decimal,
+        note: &str,
+    ) -> Result<()> {
+        recorder::insert_scenario_event(
+            self.conn,
+            self.run_id,
+            &self.cfg.exchange,
+            &recorder::ScenarioEventRecord {
+                ts: t,
+                kind: "delist_haircut",
+                asset: Some(asset),
+                qty_lost: Some(qty),
+                jpy_value_lost: jpy_lost,
+                note: Some(note),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// 取引所内資産の毀損。指定時刻以後の最初の判断時刻に、本体と比較基準の取引所内の資産を
+    /// 失ったものとする（移送済みは減らさない）。損失は `scenario_events` に 1 行（銘柄は全資産を表す NULL、
+    /// 内訳は note）と、銘柄ごとの `cost_basis_events`（`loss_writeoff`）に記録する。
+    fn apply_exchange_haircut(&mut self, t: Timestamp) -> Result<()> {
+        let Some(h) = self
+            .cfg
+            .scenario
+            .as_ref()
+            .and_then(|s| s.exchange_haircut.as_ref())
+        else {
+            return Ok(());
+        };
+        if self.exchange_haircut_done || t < h.at {
+            return Ok(());
+        }
+        self.exchange_haircut_done = true;
+        let prices = self.prices(t);
+        let (jpy_lost, changes) = self
+            .portfolio
+            .apply_exchange_loss(h.rate, h.unprotected_rate)?;
+        let mut total = jpy_lost;
+        let mut parts = vec![format!("JPY {} 円", jpy_lost.round_dp(0))];
+        for c in &changes {
+            let q = -c.qty_change;
+            let v = q * prices.get(&c.asset).copied().unwrap_or_default();
+            total += v;
+            parts.push(format!(
+                "{} {}（{} 円）",
+                c.asset,
+                fmt_dec(q),
+                v.round_dp(0)
+            ));
+        }
+        let note = format!(
+            "取引所内資産の毀損（損失率 {}、保全されない資産 {}）: {}",
+            fmt_dec(h.rate),
+            fmt_dec(h.unprotected_rate),
+            parts.join("、")
+        );
+        let sid = recorder::insert_scenario_event(
+            self.conn,
+            self.run_id,
+            &self.cfg.exchange,
+            &recorder::ScenarioEventRecord {
+                ts: t,
+                kind: "exchange_haircut",
+                asset: None,
+                qty_lost: None,
+                jpy_value_lost: total,
+                note: Some(&note),
+            },
+        )?;
+        for c in &changes {
+            recorder::insert_cost_basis(
+                self.conn,
+                self.run_id,
+                &self.cfg.exchange,
+                t,
+                c,
+                CostRefs {
+                    scenario_event_id: Some(sid),
+                    ..Default::default()
+                },
+            )?;
+        }
+        tracing::info!(
+            run_id = self.run_id,
+            "{} の判断時刻で {note}",
+            t.to_jst_string()
+        );
+        // 比較基準にも同じ毀損を当てる（条件をそろえる）。買う予定の金額も同じ割合で減らす
+        let keep = Decimal::ONE - h.rate;
+        for b in self.benches.iter_mut() {
+            b.portfolio
+                .apply_exchange_loss(h.rate, h.unprotected_rate)?;
+            for (_, v) in b.pending.iter_mut() {
+                *v *= keep;
+            }
+            if let Some((_, amount)) = b.resolve.as_mut() {
+                *amount *= keep;
+            }
+        }
+        Ok(())
     }
 
     /// 予定イベント（`no_trade`）・異常な値動きのルールで、この判断時刻の売買を見送るか（§13.2、§13.3）。
@@ -3313,6 +3517,11 @@ impl<'a> Runner<'a> {
                                 conversion_price.or_else(|| prices.get(&a).copied())
                             {
                                 let q = b.portfolio.qty(&a);
+                                // 換金割引（#15）も本体と同じく当てる
+                                let price = match self.delist_haircut() {
+                                    Some(x) => price * (Decimal::ONE - x),
+                                    None => price,
+                                };
                                 b.portfolio.apply_sell(
                                     &a,
                                     q,
@@ -3324,7 +3533,7 @@ impl<'a> Runner<'a> {
                         }
                         ListingStatus::DelistAnnounced { .. } => {
                             let q = b.portfolio.qty(&a);
-                            let model = self.cfg.exec_model.for_delist(self.pair(&a)?);
+                            let model = self.delist_model(&a)?;
                             let ctx = self.exec_ctx(&a, t, model)?;
                             let order = OrderRequest {
                                 asset: a.clone(),
@@ -3415,6 +3624,46 @@ mod tests {
     use crate::portfolio::Position;
     use crate::storage::candles::upsert_candles;
     use crate::strategy::hold::HoldStrategy;
+
+    /// デモではストレスシナリオを受け付けない（#15）。
+    #[test]
+    fn scenario_is_rejected_in_paper() {
+        let mut cfg = RunConfig {
+            exchange: "ex".into(),
+            interval: Interval::Day1,
+            range: TimeRange::new(Timestamp(0), Timestamp(Interval::Day1.duration_ms())).unwrap(),
+            watchlist: "main".into(),
+            initial_jpy: dec("20000"),
+            fee: FeeMode::Historical { fee_exchange: None },
+            exec_model: ExecModel {
+                default: PriceModel {
+                    half_spread_rate: dec("0"),
+                    slippage_rate: dec("0"),
+                },
+                per_pair: HashMap::new(),
+                delist_slippage_rate: dec("0"),
+            },
+            sweep: None,
+            yield_cfg: None,
+            benchmarks: vec![],
+            split_role: None,
+            note: None,
+            code_version: None,
+            unsupported: vec![],
+            parent_run_id: None,
+            event_rule: None,
+            anomaly_rule: None,
+            tax: None,
+            scenario: None,
+        };
+        assert!(reject_scenario_in_paper(&cfg).is_ok());
+        cfg.scenario = Some(ScenarioConfig {
+            delist_haircut: Some(dec("0.1")),
+            exchange_haircut: None,
+        });
+        let e = reject_scenario_in_paper(&cfg).unwrap_err();
+        assert!(e.to_string().contains("バックテストでだけ"), "{e}");
+    }
 
     const CATALOG: &str = r#"
 [[exchanges]]
@@ -3511,6 +3760,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
             event_rule: None,
             anomaly_rule: None,
             tax: None,
+            scenario: None,
         };
         let mut strategy = HoldStrategy::new("NONE");
         let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
@@ -3532,6 +3782,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
                 anomaly_rule_json: None,
                 market_events_digest: None,
                 tax_json: None,
+                scenario_json: None,
                 conditions_digest: None,
                 initial_jpy: dec("20000"),
                 code_version: None,
@@ -3675,6 +3926,7 @@ members = [
             event_rule: None,
             anomaly_rule: None,
             tax: None,
+            scenario: None,
         };
         let mut strategy = HoldStrategy::new("BTC");
         let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
@@ -3696,6 +3948,7 @@ members = [
                 anomaly_rule_json: None,
                 market_events_digest: None,
                 tax_json: None,
+                scenario_json: None,
                 conditions_digest: None,
                 initial_jpy: dec("10000"),
                 code_version: None,
