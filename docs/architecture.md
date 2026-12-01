@@ -851,9 +851,14 @@ pub struct Position {
 
 - `schema.sql` v0 は、どの環境のデータベースにも適用していない（実装前に v1 へ置き換えた）。**v1 を最初に適用するバージョン**とし、v0 からの移行手順は用意しない。万一 v0 で作ったデータベースがあれば、削除して v1 で作り直す。
 - v1 には、#14 で `runs.interval`（ローソク足の間隔）・`runs.market_events_digest` の列と `run_market_events` テーブルを加え、`v_daily_pnl_events` を写しを使う形に変えた。デモ・本番の記録がまだない段階のため、移行は用意せず v1 のまま変更した。#22 で `runs.tax_json`・`equity_snapshots.deposited_jpy`・`pre_deposit_jpy` の列と `deposits` テーブル、`decisions.action` の `accumulate` を加えた（同じく移行は用意しない）。#23 で `phase_events` テーブルと `equity_snapshots.unrealized_pnl_jpy` の列を、#17 で `run_checkpoints`・`run_gaps`・`run_resumes` テーブルと `runs.conditions_digest`・`failure_reason` の列を加えた（同じく移行は用意しない。リポジトリは非公開で、データベースは開発者の手元にしかないため）。これらがない v1 のデータベースは、開くときに作り直しを求めるエラーにする。
-- v1 以降の変更は、`schema_version` で現在のバージョンを確認し、`migrations/` 以下の移行 SQL（例: `0002_xxx.sql`）を順に適用する方式とする。`CREATE TABLE IF NOT EXISTS` は既存テーブルの定義を変えないため、列やキーの変更は必ず移行 SQL で行う。
+- **#28 以降は、スキーマの変更に必ず移行 SQL を用意する**（デモの長期運用の記録を残すため）。#17 の時点の v1 を移行の起点として凍結し（`migrations/0001_v1.sql`。変更しない）、以降の変更は `schema_version` で現在のバージョンを確認して `migrations/` 以下の移行 SQL（例: `0002_xxx.sql`）を順に適用する。`CREATE TABLE IF NOT EXISTS` は既存テーブルの定義を変えないため、列やキーの変更は必ず移行 SQL で行う。手順は `migrations/README.md`。
+  - `schema.sql` は常に最新のスキーマ全体で、新規作成に使う。移行 SQL は `src/storage/migrations.rs` の `MIGRATIONS` に並べ、`SCHEMA_VERSION` を最後の移行のバージョンにする。
+  - テスト（`schema_sql_matches_v1_plus_migrations`）で、`schema.sql` で作った形と「v1 ＋ 移行 SQL」の形（テーブルの列・型・NOT NULL・既定値・主キー、索引、ビュー、定義中の文字列の定数）が一致することを確かめる。`schema.sql` だけを変えて移行 SQL を書き忘れると失敗する。
+  - 移行の前に、データベースのファイルを `VACUUM INTO` で `<ファイル名>.v<旧バージョン>-<時刻>.bak` に複製する（書き込み中の WAL も含む一貫した写し）。移行が失敗した場合や、移行後に問題が見つかった場合の戻し先とする。複製は自動では消さない。
+  - 起点より古い v1（#17 より前の形）は移行せず、作り直しを求めるエラーにする（複製も作らない）。
 - 移行 SQL には、テーブルの再構築・既存行の値の補完・影響するビューの作り直しを含める。
-- 新規作成（`schema.sql`）も移行 SQL も、**全体を 1 つのトランザクションで適用し、`schema_version` への記録は最後に行う**。
+- 新規作成（`schema.sql`）も移行 SQL も、**全体を 1 つのトランザクションで適用し、`schema_version` への記録は最後に行う**。移行 SQL は 1 つずつ別のトランザクションで当て、`BEGIN`・`COMMIT`・`schema_version` への記録は移行 SQL に書かない（適用する側が行う）。
+  - テーブルの作り直しに備えて、移行の間は外部キーの確認（`PRAGMA foreign_keys`）を止め、確定の前に `foreign_key_check` で違反がないことを確かめる。違反があれば確定しない。
 - **適用する側は、文が 1 つでも失敗したらその時点で実行を止め、`COMMIT` を実行せずにロールバックする**（`schema_version` も更新しない）。エラー後も後続の文を実行し続けると、末尾の `COMMIT` が不完全なスキーマを確定させ、v1 と記録されてしまうため。
   - Rust の初期化処理は、文を 1 つずつ実行して最初のエラーで中断し、トランザクションをロールバックする（`rusqlite` の `execute_batch` は最初のエラーで中断するが、開いたトランザクションは明示的にロールバックする）。
   - `sqlite3` コマンドで手動適用する場合は `-bail` を付ける。
