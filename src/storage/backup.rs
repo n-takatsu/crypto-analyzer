@@ -147,11 +147,9 @@ pub fn backup(
     std::fs::File::open(&partial)?.sync_all()?;
     // 公開・状態の記録・古い写しの削除は、同じ置き場所の同じ DB のバックアップどうしで順に行う
     // （並べて動かしても、互いの写しを世代として消し合わないように）。写しを作るのはその前でよい
-    let _dir_lock = match lock_exclusive_wait(&dir.join(format!("{}lock", backup_prefix(db_path))))
-    {
-        Ok(l) => Some(l),
-        // ロックを使えない場所（一部のネットワークドライブ）では、ロックなしで続ける
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported => None,
+    let lock_path = dir.join(format!("{}lock", backup_prefix(db_path)));
+    let _dir_lock = match dir_lock_for(lock_exclusive_wait(&lock_path), keep) {
+        Ok(l) => l,
         Err(e) => {
             let _ = std::fs::remove_file(&partial);
             return Err(e);
@@ -301,6 +299,23 @@ fn publish_with(partial: &Path, dir: &Path, name: &str, hard_link: bool) -> Resu
         "{} に写しの名前を決められませんでした（{name}.bak などがすでにあります）",
         dir.display()
     )))
+}
+
+/// 置き場所のロックを取った結果から、続けてよいかを決める。ロックを使えない場所（一部の
+/// ネットワークドライブ）では、`--keep` がなければロックなしで続ける（公開は名前の確保で
+/// 置き換えを防ぐので安全）。`--keep` があれば、並べて動かしたバックアップが互いの写しを
+/// 消し合わないよう、公開の前に止める。
+fn dir_lock_for(lock: Result<FileLock>, keep: Option<usize>) -> Result<Option<FileLock>> {
+    match lock {
+        Ok(l) => Ok(Some(l)),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported => match keep {
+            None => Ok(None),
+            Some(_) => Err(Error::Invalid(format!(
+                "写しの置き場所でファイルのロックを使えないため、--keep で古い写しを消せません（{e}）。--keep を付けずに作るか、ロックを使える場所を指定してください"
+            ))),
+        },
+        Err(e) => Err(e),
+    }
 }
 
 /// 状態ファイルの実行 ID を写しの隣に残すか決める。`before`・`after` は写しの前後で読んだ ID、
@@ -874,6 +889,23 @@ mod tests {
             assert_eq!(left.len(), 1, "{left:?}");
             assert!(made.contains(&left[0]), "残るのは今作った写しのどちらか");
         }
+    }
+
+    /// 置き場所のロックを使えない場所では、`--keep` がなければロックなしで続け、あれば止める。
+    #[test]
+    fn keep_needs_the_directory_lock() {
+        let unsupported = || {
+            Err(Error::Io(std::io::Error::from(
+                std::io::ErrorKind::Unsupported,
+            )))
+        };
+        assert!(dir_lock_for(unsupported(), None).unwrap().is_none());
+        let e = dir_lock_for(unsupported(), Some(3)).err().unwrap();
+        assert!(e.to_string().contains("--keep"), "{e}");
+        let other = Err(Error::Io(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )));
+        assert!(dir_lock_for(other, None).is_err(), "ほかのエラーは止める");
     }
 
     /// VACUUM INTO に渡す名前は、絶対パスで `file:` で始まらないものに限る（URI として読まれないように）。
