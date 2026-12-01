@@ -2598,5 +2598,47 @@ fn run_with_decisions_but_no_checkpoint_is_not_replaced() {
         Some(r.run_id),
         "状態ファイルは消さない"
     );
+    // 複数候補・総当たりの親や候補の実行は、状態ファイルでは扱わない（止まった実行と見なして
+    // aborted にしない）
+    let (status, n): (String, i64) = (
+        f.db.conn()
+            .query_row(
+                "SELECT status FROM runs WHERE run_id = ?1",
+                [r.run_id],
+                |x| x.get(0),
+            )
+            .unwrap(),
+        f.db.conn()
+            .query_row("SELECT COUNT(*) FROM runs", [], |x| x.get(0))
+            .unwrap(),
+    );
+    f.db.conn()
+        .execute(
+            "INSERT INTO runs (mode, exchange, strategy, params_json, exec_model_json, initial_jpy, interval, started_at, parent_run_id)
+             SELECT mode, exchange, strategy, params_json, exec_model_json, initial_jpy, interval, started_at, ?1 FROM runs WHERE run_id = ?1",
+            [r.run_id],
+        )
+        .unwrap();
+    let child: i64 = f.db.conn().last_insert_rowid();
+    assert_eq!(
+        n + 1,
+        f.db.conn()
+            .query_row("SELECT COUNT(*) FROM runs", [], |x| x.get::<_, i64>(0))
+            .unwrap()
+    );
+    for id in [r.run_id, child] {
+        state.write(id).unwrap();
+        let e = daemon::plan_start(f.db.conn(), &state).err().unwrap();
+        assert!(e.to_string().contains("候補の実行"), "{e}");
+    }
+    let after: String =
+        f.db.conn()
+            .query_row(
+                "SELECT status FROM runs WHERE run_id = ?1",
+                [r.run_id],
+                |x| x.get(0),
+            )
+            .unwrap();
+    assert_eq!(after, status, "状態を変えない");
     let _ = std::fs::remove_dir_all(&dir);
 }

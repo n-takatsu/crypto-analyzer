@@ -292,14 +292,17 @@ pub fn plan_start(conn: &Connection, state: &StateFile) -> Result<StartPlan> {
     let Some(run_id) = state.read()? else {
         return Ok(StartPlan::New);
     };
-    let row: Option<(String, String)> = conn
+    let row: Option<(String, String, bool)> = conn
         .query_row(
-            "SELECT mode, status FROM runs WHERE run_id = ?1",
+            "SELECT mode, status,
+                    parent_run_id IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM runs c WHERE c.parent_run_id = runs.run_id)
+             FROM runs WHERE run_id = ?1",
             [run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((mode, status)) = row else {
+    let Some((mode, status, in_set)) = row else {
         return Err(Error::Invalid(format!(
             "状態ファイル {} の実行 {run_id} がデータベースにありません（別のデータベースを指していないか確かめ、不要なら状態ファイルを消してください）",
             state.path().display()
@@ -308,6 +311,14 @@ pub fn plan_start(conn: &Connection, state: &StateFile) -> Result<StartPlan> {
     if mode != "paper" {
         return Err(Error::Invalid(format!(
             "状態ファイル {} の実行 {run_id} はデモの実行ではありません",
+            state.path().display()
+        )));
+    }
+    // 複数候補・総当たりの親や候補の実行は、その束ねる処理が動かすもので、状態ファイルでは扱わない
+    // （まだ判断を記録していない候補を、止まった実行と見なして aborted にしないように）
+    if in_set {
+        return Err(Error::Invalid(format!(
+            "状態ファイル {} の実行 {run_id} は複数候補（または総当たり）の親か候補の実行のため、状態ファイルでは扱えません（状態ファイルを消してから起動してください）",
             state.path().display()
         )));
     }
