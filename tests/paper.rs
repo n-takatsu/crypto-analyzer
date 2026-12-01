@@ -2465,3 +2465,66 @@ fn failure_right_after_start_fails_the_run_before_any_tick() {
     assert_eq!(status, "failed");
     assert_eq!(count(&f.db, "SELECT COUNT(*) FROM decisions"), 0);
 }
+
+/// 最初の判断時刻の前に止まった実行（状態の写しがない）は続けられないので、再開せずに新しく始める（#31）。
+#[test]
+fn run_stopped_before_the_first_tick_is_abandoned() {
+    use crypto_analyzer::daemon::{self, StartPlan, StateFile};
+    let dir = std::env::temp_dir().join(format!("ca-paper-abandon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = fixture_with(Db::open(dir.join("p.db")).unwrap());
+    let state = StateFile::new(dir.join("paper.state"));
+    // 登録の直後に中断の合図が来た（最初の判断時刻の前に止まる）
+    let hook = {
+        let (st, stop) = (state.clone(), f.stop.clone());
+        Box::new(move |id: i64| -> Result<()> {
+            st.write(id)?;
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }) as Box<dyn FnMut(i64) -> Result<()>>
+    };
+    let mut s = resume_acc("20000");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            on_started: Some(hook),
+            ..Opts::new(vec![tick(1), tick(2)])
+        },
+    )
+    .unwrap();
+    assert_eq!((r.status, r.ticks), ("aborted", 0));
+    assert_eq!(
+        daemon::plan_start(f.db.conn(), &state).unwrap(),
+        StartPlan::Abandon {
+            run_id: r.run_id,
+            stale_running: false
+        }
+    );
+    // running のまま残っていた場合は、aborted にしてから新しく始める
+    f.db.conn()
+        .execute(
+            "UPDATE runs SET status = 'running' WHERE run_id = ?1",
+            [r.run_id],
+        )
+        .unwrap();
+    assert_eq!(
+        daemon::plan_start(f.db.conn(), &state).unwrap(),
+        StartPlan::Abandon {
+            run_id: r.run_id,
+            stale_running: true
+        }
+    );
+    daemon::abandon(f.db.conn(), r.run_id).unwrap();
+    let status: String =
+        f.db.conn()
+            .query_row(
+                "SELECT status FROM runs WHERE run_id = ?1",
+                [r.run_id],
+                |x| x.get(0),
+            )
+            .unwrap();
+    assert_eq!(status, "aborted");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::{Db, create_private_file};
-use crate::daemon::{db_lock_path, try_lock_exclusive};
+use super::{Db, SCHEMA_VERSION, create_private_file};
+use crate::daemon::{canonical_path, db_lock_path, sync_dir, try_lock_exclusive};
 use crate::{Error, Result};
 
 /// 写しの確認の結果。
@@ -61,16 +61,29 @@ pub fn backup(db: &Db, db_path: &Path, dir: &Path, keep: Option<usize>) -> Resul
         ));
     }
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!("{}{}.bak", backup_prefix(db_path), stamp()));
-    create_private_file(&path)?;
+    let name = format!("{}{}", backup_prefix(db_path), stamp());
+    // 作っている間は保持の対象にならない名前（.partial）にし、確かめてから .bak に付け替える
+    // （途中で止まった不完全な写しを世代に数えて、正常な写しを消さないように）
+    let partial = dir.join(format!("{name}.partial"));
+    let path = dir.join(format!("{name}.bak"));
+    create_private_file(&partial)?;
     if let Err(e) = db
         .conn()
-        .execute("VACUUM INTO ?1", [path.to_string_lossy().to_string()])
+        .execute("VACUUM INTO ?1", [partial.to_string_lossy().to_string()])
     {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&partial);
         return Err(e.into());
     }
-    let check = verify(&path)?;
+    let check = verify(&partial)?;
+    if let Err(e) = check_restorable(&check, &partial) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(Error::Invalid(format!(
+            "作った写しの確認で問題が見つかりました: {e}"
+        )));
+    }
+    std::fs::File::open(&partial)?.sync_all()?;
+    std::fs::rename(&partial, &path)?;
+    sync_dir(dir)?;
     let mut removed = Vec::new();
     if let Some(keep) = keep {
         let prefix = backup_prefix(db_path);
@@ -96,6 +109,28 @@ pub fn backup(db: &Db, db_path: &Path, dir: &Path, keep: Option<usize>) -> Resul
         check,
         removed,
     })
+}
+
+/// 写しで復元できるか（壊れていない・このプログラムが開けるスキーマのバージョン）。
+fn check_restorable(check: &Check, path: &Path) -> Result<()> {
+    if !check.ok {
+        return Err(Error::Invalid(format!(
+            "写し {} が壊れています（{}）",
+            path.display(),
+            check.detail
+        )));
+    }
+    match check.schema_version {
+        Some(v) if (1..=SCHEMA_VERSION).contains(&v) => Ok(()),
+        Some(v) => Err(Error::Invalid(format!(
+            "写し {} のスキーマ（v{v}）はこのプログラム（v{SCHEMA_VERSION}）で開けません",
+            path.display()
+        ))),
+        None => Err(Error::Invalid(format!(
+            "写し {} にスキーマのバージョンの記録がありません（このツールのデータベースではありません）",
+            path.display()
+        ))),
+    }
 }
 
 /// 写しを読み取り専用で開き、`integrity_check` とスキーマのバージョンを確かめる。
@@ -143,43 +178,29 @@ pub fn verify(path: &Path) -> Result<Check> {
 
 /// 写し `from` でデータベース `db_path` を置き換える。置き換える前のデータベースを残した場所を返す。
 ///
+/// - 写しが壊れている・このプログラムで開けないスキーマなら拒否する（置き換える前に確かめる）。
 /// - データベースを使うプロセス（デモ・バックテストなど）があれば拒否する（データベースのロック）。
-/// - 写しが壊れていれば拒否する。
-/// - 今のデータベースは、WAL を書き戻してから `<DB>.before-restore-<時刻>.bak` に写して残し、
-///   `-wal`・`-shm` を消してから、写しを一時ファイル経由で置き換える。
+/// - 写しを同じ場所の一時ファイルに写してから、今のデータベースとその `-wal`・`-shm` をそのまま
+///   `<DB>.before-restore-<時刻>.bak`（`-wal`・`-shm` は `.bak-wal`・`.bak-shm`）に名前を付け替えて残し、
+///   一時ファイルを置き換える。中身を読まずに付け替えるので、今のデータベースが壊れていても残せる。
+/// - 置き換えた後に開けなければ、置き換えを取り消して元に戻す。
 pub fn restore(db_path: &Path, from: &Path) -> Result<Option<PathBuf>> {
     let check = verify(from)?;
-    if !check.ok {
-        return Err(Error::Invalid(format!(
-            "写し {} が壊れているため復元しません（{}）",
-            from.display(),
-            check.detail
-        )));
-    }
-    let _lock = try_lock_exclusive(&db_lock_path(db_path))?.ok_or_else(|| {
+    check_restorable(&check, from)?;
+    let db_path = canonical_path(db_path)?;
+    let _lock = try_lock_exclusive(&db_lock_path(&db_path))?.ok_or_else(|| {
         Error::Invalid(
             "データベースを使っているプロセス（デモ・バックテストなど）があるため復元できません。止めてから行ってください"
                 .into(),
         )
     })?;
     let stamp = stamp();
-    let name = file_name(db_path);
-    let mut kept = None;
-    if db_path.exists() {
-        let conn = Connection::open(db_path)?;
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        let keep_path = db_path.with_file_name(format!("{name}.before-restore-{stamp}.bak"));
-        create_private_file(&keep_path)?;
-        if let Err(e) = conn.execute("VACUUM INTO ?1", [keep_path.to_string_lossy().to_string()]) {
-            let _ = std::fs::remove_file(&keep_path);
-            return Err(e.into());
-        }
-        drop(conn);
-        kept = Some(keep_path);
-    } else if let Some(dir) = db_path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    // 写しを同じ場所の一時ファイルに写してから置き換える（途中で止まっても元のデータベースが残る）
+    let name = file_name(&db_path);
+    let dir = db_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    // 1. 写しを同じ場所の一時ファイルに写す（ここで失敗しても何も変えない）
     let tmp = db_path.with_file_name(format!("{name}.restoring-{stamp}.tmp"));
     create_private_file(&tmp)?;
     let copied = (|| -> Result<()> {
@@ -191,18 +212,57 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Option<PathBuf>> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    for ext in ["-wal", "-shm"] {
-        let p = db_path.with_file_name(format!("{name}{ext}"));
-        match std::fs::remove_file(&p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+    // 2. 今のデータベースと -wal・-shm を、組のまま別名に付け替えて残す
+    let kept = db_path.with_file_name(format!("{name}.before-restore-{stamp}.bak"));
+    let pairs: Vec<(PathBuf, PathBuf)> = ["", "-wal", "-shm"]
+        .iter()
+        .map(|ext| {
+            (
+                db_path.with_file_name(format!("{name}{ext}")),
+                kept.with_file_name(format!("{name}.before-restore-{stamp}.bak{ext}")),
+            )
+        })
+        .filter(|(from, _)| from.exists())
+        .collect();
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (src, dst) in &pairs {
+        if let Err(e) = std::fs::rename(src, dst) {
+            // 付け替えの途中で失敗したら、付け替えた分を戻して何も変えない
+            for (s, d) in moved.iter().rev() {
+                let _ = std::fs::rename(d, s);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::Invalid(format!(
+                "今のデータベースを残せないため復元しません（{}: {e}）",
+                src.display()
+            )));
         }
+        moved.push((src.clone(), dst.clone()));
     }
-    std::fs::rename(&tmp, db_path)?;
-    // 開けること（古いスキーマなら移行すること）を確かめる
-    Db::open(db_path)?;
-    Ok(kept)
+    // 3. 写しを置き換える
+    let undo = |moved: &[(PathBuf, PathBuf)]| {
+        let _ = std::fs::remove_file(&db_path);
+        for (s, d) in moved.iter().rev() {
+            let _ = std::fs::rename(d, s);
+        }
+    };
+    if let Err(e) = std::fs::rename(&tmp, &db_path) {
+        undo(&moved);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    sync_dir(&dir)?;
+    // 4. 開けること（古いスキーマなら移行すること）を確かめる。開けなければ元に戻す
+    if let Err(e) = Db::open(&db_path) {
+        for ext in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(db_path.with_file_name(format!("{name}{ext}")));
+        }
+        undo(&moved);
+        return Err(Error::Invalid(format!(
+            "写しで置き換えたデータベースを開けないため、元に戻しました: {e}"
+        )));
+    }
+    Ok((!moved.is_empty()).then_some(kept))
 }
 
 #[cfg(test)]
@@ -281,6 +341,68 @@ mod tests {
         assert!(bk.join("other.db.backup-20000101T000000000Z.bak").exists());
         assert!(bk.join("note.txt").exists());
         assert!(backup(&db, &path, &bk, Some(0)).is_err());
+        // 途中で止まった写し（.partial）は世代に数えず、正常な写しを消さない
+        std::fs::write(bk.join("m.db.backup-29990101T000000000Z.partial"), "x").unwrap();
+        let r2 = backup(&db, &path, &bk, Some(2)).unwrap();
+        assert_eq!(r2.removed, vec![made[2].clone()]);
+        assert!(r.path.exists() && r2.path.exists());
+        assert!(bk.join("m.db.backup-29990101T000000000Z.partial").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// スキーマのバージョンの記録がない・新しすぎる写しでは復元しない（置き換える前に止める）。
+    #[test]
+    fn restore_rejects_files_this_program_cannot_open() {
+        let d = temp_dir("schema");
+        let path = d.join("m.db");
+        {
+            let db = Db::open(&path).unwrap();
+            insert_exchange(db.conn(), "keep");
+        }
+        // 別の用途の SQLite ファイル
+        let other = d.join("other.bak");
+        Connection::open(&other)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (x INTEGER)")
+            .unwrap();
+        assert!(verify(&other).unwrap().ok, "物理的には壊れていない");
+        let e = restore(&path, &other).err().unwrap();
+        assert!(
+            e.to_string()
+                .contains("スキーマのバージョンの記録がありません"),
+            "{e}"
+        );
+        // このプログラムより新しいスキーマ
+        let newer = d.join("newer.bak");
+        {
+            let db = Db::open(&newer).unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO schema_version (version, applied_at) VALUES (99, 0)",
+                    [],
+                )
+                .unwrap();
+        }
+        let e = restore(&path, &newer).err().unwrap();
+        assert!(e.to_string().contains("v99"), "{e}");
+        assert!(has_exchange(&path, "keep"), "拒否したら何も変えない");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 今のデータベースが壊れていても、中身を読まずに残してから復元する。
+    #[test]
+    fn restore_keeps_a_broken_current_db() {
+        let d = temp_dir("broken-current");
+        let path = d.join("m.db");
+        let bak = {
+            let db = Db::open(&path).unwrap();
+            insert_exchange(db.conn(), "good");
+            backup(&db, &path, &d, None).unwrap().path
+        };
+        std::fs::write(&path, "broken database").unwrap();
+        let kept = restore(&path, &bak).unwrap().unwrap();
+        assert!(has_exchange(&path, "good"));
+        assert_eq!(std::fs::read(&kept).unwrap(), b"broken database");
         let _ = std::fs::remove_dir_all(&d);
     }
 

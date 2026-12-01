@@ -324,9 +324,10 @@ fn run(cli: Cli) -> Result<()> {
             action: DbAction::Restore { .. } | DbAction::CheckBackup { .. },
         } => None,
         _ => Some(
-            daemon::try_lock_shared(&daemon::db_lock_path(&cli.db))?.with_context(|| {
-                format!("データベース {} を復元中のため使えません", cli.db.display())
-            })?,
+            daemon::try_lock_shared(&daemon::db_lock_path(&daemon::canonical_path(&cli.db)?))?
+                .with_context(|| {
+                    format!("データベース {} を復元中のため使えません", cli.db.display())
+                })?,
         ),
     };
     match cli.command {
@@ -487,9 +488,27 @@ fn run(cli: Cli) -> Result<()> {
             }
             // 続ける実行を決め、実行のロックを取る（同じ実行を 2 つのプロセスで動かさない。#31）
             let state = state_file.map(daemon::StateFile::new);
+            // 同じ状態ファイルで 2 つのプロセスが起動しないよう、判断の前に状態ファイルのロックを取って終わるまで持つ
+            let _state_lock = state.as_ref().map(|s| s.lock()).transpose()?;
             let run_lock: Rc<RefCell<Option<daemon::FileLock>>> = Rc::new(RefCell::new(None));
             let (resume, force_running) = match &state {
                 Some(s) => match daemon::plan_start(db.conn(), s)? {
+                    daemon::StartPlan::Abandon {
+                        run_id,
+                        stale_running,
+                    } => {
+                        // 最初の判断時刻の前に止まった実行は続けられない（状態の写しがない）。
+                        // ほかで動いていないこと（ロック）を確かめてから aborted にし、新しく始める
+                        let _lock = daemon::lock_run(&cli.db, run_id)?;
+                        if stale_running {
+                            daemon::abandon(db.conn(), run_id)?;
+                        }
+                        s.remove()?;
+                        tracing::warn!(
+                            "実行 {run_id} は最初の判断時刻の前に止まっていた（状態の写しがない）ため、再開せずに新しく始めます"
+                        );
+                        (None, false)
+                    }
                     daemon::StartPlan::New => {
                         tracing::info!(
                             "状態ファイル {} に続ける実行がないため、新しく始めます",
@@ -624,6 +643,7 @@ fn run(cli: Cli) -> Result<()> {
                 // 期間の終わりまで終えたら、続ける実行はないので状態ファイルを消す
                 if r.status == "finished"
                     && let Some(s) = &state
+                    && s.read()? == Some(r.run_id)
                 {
                     s.remove()?;
                 }

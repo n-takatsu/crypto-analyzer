@@ -105,6 +105,10 @@ target/release/crypto-analyzer report --run <実行ID>   # 段階ごとの成績
 ```sh
 # 常駐（Docker）: ./config/run.toml に実行設定を置き、条件ファイルの取り込み・足の取得を済ませてから
 mkdir -p data config logs backup
+# コンテナはホストの自分のユーザー（APP_UID・APP_GID）で動かし、./data・./logs・./backup に書けるようにする
+# （bind mount ではホスト側の権限がそのまま使われる。指定しなければ UID 10001 で動くので、その場合は
+#   sudo chown -R 10001:10001 data logs backup でそのユーザーに書かせる）
+export APP_UID=$(id -u) APP_GID=$(id -g)
 GIT_HASH=$(git rev-parse --short=12 HEAD) docker compose build
 docker compose run --rm paper --db /app/data/crypto-analyzer.db db init
 docker compose up -d            # 再起動（restart: unless-stopped）しても同じ実行を続ける
@@ -124,8 +128,12 @@ docker compose run --rm -v ./backup:/app/backup paper --db /app/data/crypto-anal
 target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-<時刻>.bak --yes
 ```
 
-- 写しは持ち主だけが読める権限で作ります。写しにも秘密情報は入りません（データベースに秘密情報を置かない方針）。
-- 復元は、置き換える前のデータベースを `<DB>.before-restore-<時刻>.bak` に残します。写しが古いスキーマなら、次に開いたときに移行します（#28）。
+- 写しは持ち主だけが読める権限で作ります。写しにも秘密情報は入りません（データベースに秘密情報を置かない方針）。作っている途中の写しは `.partial` の名前で、確かめてから `.bak` に付け替えます（`--keep` の世代には `.bak` だけを数えます）。
+- `--keep` は、同じ名前のデータベースの写しを同じ場所で数えます。データベースごとに別の置き場所を使ってください。
+- 復元は、写しが壊れていないことと、このプログラムで開けるスキーマのバージョンであることを確かめてから行います。置き換える前のデータベースは、`-wal`・`-shm` も含めて名前を付け替えて `<DB>.before-restore-<時刻>.bak`（`.bak-wal`・`.bak-shm`）に残します（今のデータベースが壊れていても残せます）。置き換えた後に開けなければ元に戻します。写しが古いスキーマなら、次に開いたときに移行します（#28）。
+- **復元と状態ファイル**: 状態ファイル（`--state-file`）はデータベースとは別のファイルです。復元した写しより後に始めた実行の ID が残っていると、その実行が写しにないため、次の起動は止まります（新しく始めません）。
+  - 同じ時点の状態ファイルの写しがあれば、それに戻してください（バックアップの際に状態ファイルも一緒に写しておくと確実です）。
+  - なければ、`report` などで写しにある実行と状態を確かめてから、続けたい実行の ID を状態ファイルに書くか（`echo <実行ID> > data/paper.state`）、新しく始めるなら状態ファイルを消してから起動してください。
 - 定期的なバックアップは OS の機能（systemd のタイマー・cron）で動かします。
 
 ## 状態

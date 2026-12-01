@@ -76,19 +76,38 @@ fn with_suffix(db: &Path, suffix: &str) -> PathBuf {
     db.with_file_name(format!("{name}{suffix}"))
 }
 
-/// データベースのロックファイル（`<DB>.lock`）。
+/// ロックの名前を決めるための、ファイルの正規の場所（シンボリックリンクや `..` の違いをそろえる）。
+/// ファイルがあればそのものを、なければ親ディレクトリ（なければ作る）を正規化してファイル名を付ける。
+pub fn canonical_path(path: &Path) -> Result<PathBuf> {
+    if path.exists() {
+        return Ok(std::fs::canonicalize(path)?);
+    }
+    let parent = match path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(d) => {
+            std::fs::create_dir_all(d)?;
+            std::fs::canonicalize(d)?
+        }
+        None => std::env::current_dir()?,
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::Invalid(format!("ファイル名がありません: {}", path.display())))?;
+    Ok(parent.join(name))
+}
+
+/// データベースのロックファイル（`<DB>.lock`）。`db` は `canonical_path` で正規化した場所を渡す。
 pub fn db_lock_path(db: &Path) -> PathBuf {
     with_suffix(db, ".lock")
 }
 
-/// 実行のロックファイル（`<DB>.run-<実行ID>.lock`）。
+/// 実行のロックファイル（`<DB>.run-<実行ID>.lock`）。`db` は正規化した場所を渡す。
 pub fn run_lock_path(db: &Path, run_id: i64) -> PathBuf {
     with_suffix(db, &format!(".run-{run_id}.lock"))
 }
 
 /// 実行のロックを取る。取れなければ（ほかのプロセスで動いている）エラー。
 pub fn lock_run(db: &Path, run_id: i64) -> Result<FileLock> {
-    let path = run_lock_path(db, run_id);
+    let path = run_lock_path(&canonical_path(db)?, run_id);
     try_lock_exclusive(&path)?.ok_or_else(|| {
         Error::Invalid(format!(
             "実行 {run_id} は別のプロセスで動いています（{} がロックされています）",
@@ -126,14 +145,39 @@ impl StateFile {
         }
     }
 
-    /// 実行 ID を書く（一時ファイルに書いてから置き換え、途中の内容を残さない）。
+    /// 状態ファイルのロック（`<状態ファイル>.lock`）を取る。同じ状態ファイルで 2 つのプロセスが
+    /// 起動しないように、起動時の判断の前に取り、終わるまで持つ。取れなければエラー。
+    pub fn lock(&self) -> Result<FileLock> {
+        let path = with_suffix(&canonical_path(&self.path)?, ".lock");
+        try_lock_exclusive(&path)?.ok_or_else(|| {
+            Error::Invalid(format!(
+                "状態ファイル {} は別のプロセスが使っています（{} がロックされています）",
+                self.path.display(),
+                path.display()
+            ))
+        })
+    }
+
+    /// 実行 ID を書く（一時ファイルに書いてディスクに同期してから置き換え、置き換えも同期する。
+    /// 停電でも、書いたと返した ID が失われないように）。
     pub fn write(&self, run_id: i64) -> Result<()> {
-        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
+        use std::io::Write;
+        let dir = self
+            .path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        if let Some(d) = &dir {
+            std::fs::create_dir_all(d)?;
         }
         let tmp = with_suffix(&self.path, ".tmp");
-        std::fs::write(&tmp, format!("{run_id}\n"))?;
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(format!("{run_id}\n").as_bytes())?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, &self.path)?;
+        sync_dir(dir.as_deref().unwrap_or(Path::new(".")))?;
         Ok(())
     }
 
@@ -147,6 +191,15 @@ impl StateFile {
     }
 }
 
+/// ディレクトリの内容（名前の付け替え）をディスクに同期する（Unix。ほかでは何もしない）。
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 /// 起動時にどうするか。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartPlan {
@@ -154,6 +207,19 @@ pub enum StartPlan {
     New,
     /// 覚えている実行を続ける。`running` のまま残っていた（強制終了・停電など）なら `stale_running`。
     Resume { run_id: i64, stale_running: bool },
+    /// 覚えている実行は、最初の判断時刻の前に止まった（状態の写しがない）ので続けられない。
+    /// 呼び出し側は実行のロックを取ってから `abandon` で aborted にし、新しく始める。
+    Abandon { run_id: i64, stale_running: bool },
+}
+
+/// 最初の判断時刻の前に止まった実行が running のまま残っていれば aborted にする。
+/// 実行のロックを取ってから呼ぶ。
+pub fn abandon(conn: &Connection, run_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE runs SET status = 'aborted' WHERE run_id = ?1 AND status = 'running'",
+        [run_id],
+    )?;
+    Ok(())
 }
 
 /// 状態ファイルから、起動時にどうするかを決める。
@@ -187,20 +253,28 @@ pub fn plan_start(conn: &Connection, state: &StateFile) -> Result<StartPlan> {
             state.path().display()
         )));
     }
-    match status.as_str() {
-        "finished" => {
-            state.remove()?;
-            Ok(StartPlan::New)
-        }
-        "running" => Ok(StartPlan::Resume {
-            run_id,
-            stale_running: true,
-        }),
-        _ => Ok(StartPlan::Resume {
-            run_id,
-            stale_running: false,
-        }),
+    if status == "finished" {
+        state.remove()?;
+        return Ok(StartPlan::New);
     }
+    let stale_running = status == "running";
+    // 状態の写しは最初の判断時刻の処理で初めて保存する。写しがなければ判断を 1 回もしていない
+    let has_checkpoint: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM run_checkpoints WHERE run_id = ?1",
+        [run_id],
+        |r| r.get(0),
+    )?;
+    Ok(if has_checkpoint {
+        StartPlan::Resume {
+            run_id,
+            stale_running,
+        }
+    } else {
+        StartPlan::Abandon {
+            run_id,
+            stale_running,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -232,6 +306,47 @@ mod tests {
         let x = try_lock_exclusive(&p).unwrap().unwrap();
         assert!(try_lock_shared(&p).unwrap().is_none());
         drop(x);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 同じデータベース・状態ファイルを別の表記（シンボリックリンク・`..`）で指しても、同じロックになる。
+    #[cfg(unix)]
+    #[test]
+    fn locks_follow_the_canonical_path() {
+        let d = temp_dir("canon");
+        let db = d.join("main.db");
+        std::fs::write(&db, "").unwrap();
+        let alias = d.join("alias.db");
+        std::os::unix::fs::symlink(&db, &alias).unwrap();
+        let _a = lock_run(&db, 1).unwrap();
+        assert!(
+            lock_run(&alias, 1).is_err(),
+            "シンボリックリンクでも同じ実行のロック"
+        );
+        let dotted = d.join("sub/../main.db");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        assert!(lock_run(&dotted, 1).is_err(), "`..` を含む表記でも同じ");
+        assert_eq!(
+            db_lock_path(&canonical_path(&alias).unwrap()),
+            db_lock_path(&canonical_path(&db).unwrap())
+        );
+        // まだないファイルも、親ディレクトリを正規化して決める
+        assert_eq!(
+            canonical_path(&d.join("sub/../new.db")).unwrap(),
+            canonical_path(&d).unwrap().join("new.db")
+        );
+        // 状態ファイルのロックも同じ
+        let s1 = StateFile::new(d.join("p.state"));
+        let s2 = StateFile::new(d.join("sub/../p.state"));
+        let _l = s1.lock().unwrap();
+        assert!(
+            s2.lock().is_err(),
+            "同じ状態ファイルで 2 つ目の起動はできない"
+        );
+        assert!(
+            StateFile::new(d.join("q.state")).lock().is_ok(),
+            "別の状態ファイルは並べて動かせる"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

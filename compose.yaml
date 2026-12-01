@@ -11,6 +11,9 @@ services:
         GIT_HASH: ${GIT_HASH:-}
     image: crypto-analyzer:local
     restart: unless-stopped
+    # ./data・./logs に書き込めるユーザーで動かす（bind mount ではホスト側の権限がそのまま使われる）。
+    # ホストの自分のユーザーで動かす例: APP_UID=$(id -u) APP_GID=$(id -g) docker compose up -d
+    user: "${APP_UID:-10001}:${APP_GID:-10001}"
     # 中断の合図（SIGTERM）を受けてから、実行の状態を aborted にして終えるまでの猶予
     stop_grace_period: 60s
     volumes:

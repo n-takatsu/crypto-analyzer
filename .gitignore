@@ -23,6 +23,9 @@ secrets/
 *.state
 *.state.tmp
 *.restoring-*.tmp
+*.partial
+*.bak-wal
+*.bak-shm
 # バックアップの写しの置き場所（例）
 backup/
 *.sqlite
