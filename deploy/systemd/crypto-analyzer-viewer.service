@@ -13,6 +13,9 @@ ExecStart=/opt/crypto-analyzer/viewer/.venv/bin/python /opt/crypto-analyzer/view
   --db /opt/crypto-analyzer/data/crypto-analyzer.db --port 8001
 Restart=on-failure
 RestartSec=10
+# 復元の最中で起動できなかったとき（終了コード 3）は、自動で再起動しない。復元が途中で止まった
+# データベースを確かめる前に画面に出さないよう、復元を確かめてから手動で起動する（systemctl start）
+RestartPreventExitStatus=3
 NoNewPrivileges=true
 PrivateTmp=true
 # 閲覧ツールは DB を書き換えない（WAL の共有メモリ -shm は読み取りにも要るので、data は書き込み可のまま）

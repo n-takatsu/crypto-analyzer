@@ -212,7 +212,7 @@ http://127.0.0.1:8001/crypto-analyzer/vs_benchmark?run_id=3#g.mark=line&g.x_colu
    ```
 
 - 家の外から見るときも、ルーターのポートは開けません。VPN（Tailscale など）でミニ PC につないでから、同じポート転送を使います。
-- 閲覧ツールを常駐させたい場合は、`deploy/systemd/crypto-analyzer-viewer.service` を使います。この場合も待ち受けは `127.0.0.1` だけです。
+- 閲覧ツールを常駐させたい場合は、`deploy/systemd/crypto-analyzer-viewer.service` を使います。この場合も待ち受けは `127.0.0.1` だけです。復元の最中に起動しようとして止まった場合（終了コード 3）は自動では再起動しないので、復元を確かめてから `sudo systemctl start crypto-analyzer-viewer` で起動します。
 
 ## 状態
 
