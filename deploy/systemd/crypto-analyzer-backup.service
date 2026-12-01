@@ -1,0 +1,13 @@
+# データベースのバックアップ（#31）。crypto-analyzer-backup.timer から呼ぶ。
+# デモが動いていても一貫した写しを作る。--keep で残す世代の数を指定する（省略すると消さない）。
+[Unit]
+Description=crypto-analyzer database backup
+
+[Service]
+Type=oneshot
+User=crypto
+WorkingDirectory=/opt/crypto-analyzer
+ExecStart=/opt/crypto-analyzer/crypto-analyzer \
+  --db /opt/crypto-analyzer/data/crypto-analyzer.db \
+  db backup --to /opt/crypto-analyzer/backup --keep 14 \
+  --state-file /opt/crypto-analyzer/data/paper.state

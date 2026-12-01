@@ -1,5 +1,6 @@
 //! SQLite の接続、PRAGMA、スキーマの適用。
 
+pub mod backup;
 pub mod candles;
 pub mod migrations;
 
@@ -63,9 +64,18 @@ impl Db {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
+        let conn = Connection::open_with_flags(file_path(path), open_flags())?;
         let mut db = Db { conn };
         db.init(Some(path), migrations::MIGRATIONS)?;
+        Ok(db)
+    }
+
+    /// 写しの一時ファイルを、起動時と同じ確認・移行にかけて開く（移行前の複製は作らない。
+    /// 一時ファイルそのものが写しなので）。復元で、置き換える前に開けることを確かめるのに使う。
+    pub(crate) fn open_copy(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(file_path(path), open_flags())?;
+        let mut db = Db { conn };
+        db.init(None, migrations::MIGRATIONS)?;
         Ok(db)
     }
 
@@ -201,9 +211,35 @@ fn backup_before_migration(
     Ok(backup)
 }
 
+/// データベースを開くときのフラグ。名前を URI として読まない。
+pub(crate) fn open_flags() -> rusqlite::OpenFlags {
+    rusqlite::OpenFlags::default() & !rusqlite::OpenFlags::SQLITE_OPEN_URI
+}
+
+/// SQLite に渡すファイルの名前。同梱の SQLite は URI を既定で読む（`SQLITE_USE_URI`）ため、
+/// フラグを外しても `file:` で始まる名前は URI として読まれる。相対パスで `file:` で始まる名前は
+/// `./` を付けて、その名前のファイル（ロックの名前と同じファイル）を開くようにする。
+pub(crate) fn file_path(path: &Path) -> std::path::PathBuf {
+    let uri_like = path
+        .as_os_str()
+        .to_str()
+        .is_some_and(|s| s.starts_with("file:"));
+    if uri_like && path.is_relative() {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// 持ち主だけが読み書きできる空のファイルを新しく作る（Unix では作った時点から 0600）。
 /// 元のファイルの権限は写さない（持ち主・グループが違うと、同じ権限でも読める人が変わるため）。
-fn create_private_file(path: &Path) -> Result<()> {
+pub(crate) fn create_private_file(path: &Path) -> Result<()> {
+    try_create_private_file(path)
+        .map_err(|e| Error::Invalid(format!("{} を作れません: {e}", path.display())))
+}
+
+/// 持ち主だけが読み書きできる空のファイルを新しく作る（同じ名前があれば `AlreadyExists` のまま返す）。
+pub(crate) fn try_create_private_file(path: &Path) -> std::io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -211,10 +247,7 @@ fn create_private_file(path: &Path) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path).map_err(|e| {
-        Error::Invalid(format!("移行前の複製 {} を作れません: {e}", path.display()))
-    })?;
-    Ok(())
+    opts.open(path).map(|_| ())
 }
 
 /// このコードが必要とする形（最新のスキーマ）か確かめる。
@@ -271,6 +304,17 @@ fn verify_v1(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_names_are_not_read_as_uri() {
+        // 相対パスで file: で始まる名前は ./ を付けて、その名前のファイルとして開く
+        assert_eq!(file_path(Path::new("file:m.db")), Path::new("./file:m.db"));
+        assert_eq!(file_path(Path::new("m.db")), Path::new("m.db"));
+        assert_eq!(
+            file_path(Path::new("/x/file:m.db")),
+            Path::new("/x/file:m.db")
+        );
+    }
 
     #[test]
     fn init_in_memory() {

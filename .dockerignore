@@ -1,0 +1,16 @@
+target/
+data/
+logs/
+backup/
+.git/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+*.lock
+!Cargo.lock
+*.state
+*.log
+.env
+.env.*
+secrets/

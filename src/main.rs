@@ -1,8 +1,10 @@
 //! crypto-analyzer の CLI。引数の解析と各機能の呼び出しだけを行う。
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -12,6 +14,7 @@ use clap::{Parser, Subcommand};
 
 use crypto_analyzer::catalog::{Catalog, import};
 use crypto_analyzer::config::RunFile;
+use crypto_analyzer::daemon;
 use crypto_analyzer::domain::{Interval, TimeRange, Timestamp, parse_dec};
 use crypto_analyzer::engine::grid::run_grid;
 use crypto_analyzer::engine::set::{Candidate, SetResult, run_backtest_set, run_paper_set};
@@ -20,7 +23,7 @@ use crypto_analyzer::engine::{
 };
 use crypto_analyzer::market_data;
 use crypto_analyzer::report;
-use crypto_analyzer::storage::{Db, candles::upsert_candles};
+use crypto_analyzer::storage::{self, Db, candles::upsert_candles};
 use crypto_analyzer::strategy::Strategy;
 use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
@@ -119,6 +122,11 @@ enum Command {
         /// --resume で、running のまま残った実行（停電・強制終了など）も再開する。別のプロセスで動いていないことを確かめてから使う
         #[arg(long, requires = "resume")]
         force_running: bool,
+        /// 続ける実行の ID を覚えるファイル（常駐運用、#31）。ファイルがあればその実行を再開し、なければ新しく始めて
+        /// ID を書く。running のまま残った実行も、実行のロックが取れれば（ほかのプロセスで動いていなければ）再開する。
+        /// 実行が期間の終わりまで終えたら（finished）消す
+        #[arg(long, conflicts_with_all = ["resume", "force_running"])]
+        state_file: Option<PathBuf>,
     },
     /// デモ運用で記録した板から、半スプレッド率と成行の滑り率を集計する
     BookStats {
@@ -216,6 +224,34 @@ enum Command {
 #[derive(Subcommand)]
 enum DbAction {
     Init,
+    /// データベースの一貫した写しを作る（デモが動いていてもよい。#31）
+    Backup {
+        /// 写しを置くディレクトリ（ネットワークドライブでもよい）。名前は `<DB のファイル名>.backup-<時刻>-<プロセスID>.bak`
+        #[arg(long)]
+        to: PathBuf,
+        /// 指定すると、このディレクトリの同じ DB の写しを新しい順にこの数だけ残し、古いものを消す（省略時は消さない）
+        #[arg(long)]
+        keep: Option<usize>,
+        /// デモの状態ファイル（paper --state-file）。写しの前後で実行 ID を読み、写しの隣の <写し>.state に残す
+        /// （前後で同じで、その実行が写しに含まれるときだけ残し、そうでなければ警告する。復元のときに状態ファイルを合わせられる）
+        #[arg(long)]
+        state_file: Option<PathBuf>,
+    },
+    /// 写しが壊れていないか（integrity_check）と、スキーマのバージョンを確かめる
+    CheckBackup {
+        file: PathBuf,
+    },
+    /// 写しでデータベースを置き換える。デモなどデータベースを使うプロセスを止めてから行う
+    /// （置き換える前のデータベースは <DB>.before-restore-<時刻>.bak に残す）
+    Restore {
+        file: PathBuf,
+        /// 実際に置き換える（省略時は、確認の結果と行う内容を示すだけ）
+        #[arg(long)]
+        yes: bool,
+        /// デモの状態ファイル（paper --state-file）。写しの隣に <写し>.state があれば、その実行 ID に合わせる
+        #[arg(long)]
+        state_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -289,7 +325,138 @@ fn main() -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    // データベースを使う間は共有のロックを持つ（復元は占有で取り、使っているプロセスがあれば拒否する。#31）
+    let _db_lock = match &cli.command {
+        Command::Db {
+            action: DbAction::Restore { .. } | DbAction::CheckBackup { .. },
+        } => None,
+        _ => Some(
+            daemon::try_lock_shared(&daemon::db_lock_path(&daemon::canonical_path(&cli.db)?))?
+                .with_context(|| {
+                    format!("データベース {} を復元中のため使えません", cli.db.display())
+                })?,
+        ),
+    };
     match cli.command {
+        Command::Db {
+            action:
+                DbAction::Backup {
+                    to,
+                    keep,
+                    state_file,
+                },
+        } => {
+            let db = Db::open(&cli.db)?;
+            let state = state_file.as_deref().map(daemon::StateFile::new);
+            let r = storage::backup::backup(&db, &cli.db, &to, keep, state.as_ref())?;
+            println!("写しを作りました: {}", r.path.display());
+            if let Some(id) = r.state_recorded {
+                println!("状態ファイルの実行 {id} を写しの隣に残しました");
+            }
+            if let Some(why) = &r.state_skipped {
+                tracing::warn!(
+                    "{why}。状態ファイルの記録は写しの隣に残しませんでした（状態ファイルとデータベースが合っているか確かめてください）"
+                );
+            }
+            print_check(&r.check);
+            for p in &r.removed {
+                println!("古い写しを消しました: {}", p.display());
+            }
+            if !r.check.ok {
+                bail!("作った写しの確認で問題が見つかりました");
+            }
+        }
+        Command::Db {
+            action: DbAction::CheckBackup { file },
+        } => {
+            let c = storage::backup::verify(&file)?;
+            print_check(&c);
+            if !c.ok {
+                bail!("写し {} に問題があります", file.display());
+            }
+        }
+        Command::Db {
+            action:
+                DbAction::Restore {
+                    file,
+                    yes,
+                    state_file,
+                },
+        } => {
+            let c = storage::backup::verify(&file)?;
+            print_check(&c);
+            if !c.ok {
+                bail!("写し {} が壊れているため復元しません", file.display());
+            }
+            // 確認だけのときも、実際の復元と同じ基準（このプログラムで開けるスキーマか）で確かめる
+            storage::backup::check_restorable(&c, &file)?;
+            // 一時ファイルに写して、起動時と同じ確認（必要なテーブル・古い版の移行）を通ることも確かめる
+            storage::backup::check_openable(&cli.db, &file)?;
+            // 写しの隣の状態ファイルの記録（<写し>.state）は、置き換える前に読んで確かめる
+            // （読めない記録や、写しにない実行を指す記録のために、データベースだけ置き換わった
+            //   状態や、次の起動が止まる状態にしないように）
+            let companion = storage::backup::state_companion(&file);
+            let state_id: Option<i64> = match &state_file {
+                Some(_) if companion.exists() => {
+                    let id: i64 = std::fs::read_to_string(&companion)?
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("{} を読めません", companion.display()))?;
+                    if !storage::backup::has_paper_run(&file, id)? {
+                        bail!(
+                            "{} の実行 {id} が写しに状態ファイルで続けられるデモの実行（複数候補・総当たりの親や候補でないもの）として見つからないため、復元しません（--state-file を付けずに復元し、状態ファイルを手で合わせてください）",
+                            companion.display()
+                        );
+                    }
+                    Some(id)
+                }
+                _ => None,
+            };
+            if !yes {
+                println!(
+                    "--yes を付けると、{} を写しで置き換えます（今のデータベースは同じ場所に .before-restore-<時刻>.bak として残します）。デモなどデータベースを使うプロセスを止めてから行ってください",
+                    cli.db.display()
+                );
+                if let Some(id) = state_id {
+                    println!("状態ファイルは実行 {id} に合わせます");
+                }
+                return Ok(());
+            }
+            // 状態ファイルを使っているデモ（状態ファイルのロックを持つ）があれば、置き換えない。
+            // ロックは状態ファイルを合わせ終わるまで持つ
+            let _state_lock = match &state_file {
+                Some(p) => Some(daemon::StateFile::new(p).lock()?),
+                None => None,
+            };
+            // 状態ファイルを合わせ終わるまでデータベースのロックを持つ（その間にデモが古い状態ファイルで始まらないように）
+            let restored = storage::backup::restore(&cli.db, &file)?;
+            match &restored.kept {
+                Some(kept) => println!(
+                    "復元しました。置き換える前のデータベース: {}",
+                    kept.display()
+                ),
+                None => println!("復元しました（置き換える前のデータベースはありませんでした）"),
+            }
+            if let Some(p) = &state_file {
+                match state_id {
+                    Some(id) => {
+                        daemon::StateFile::new(p).write(id).with_context(|| {
+                            format!(
+                                "データベースは復元しましたが、状態ファイル {} を実行 {id} に合わせられませんでした。デモを始める前に合わせてください",
+                                p.display()
+                            )
+                        })?;
+                        println!("状態ファイル {} を実行 {id} に合わせました", p.display());
+                    }
+                    None => println!(
+                        "写しの隣に状態ファイルの記録（{}）がないため、状態ファイル {} は変えていません。写しにある実行を report などで確かめ、続ける実行の ID を書くか、新しく始めるなら状態ファイルを消してから起動してください",
+                        companion.display(),
+                        p.display()
+                    ),
+                }
+            }
+            drop(restored);
+        }
         Command::Db {
             action: DbAction::Init,
         } => {
@@ -391,13 +558,64 @@ fn run(cli: Cli) -> Result<()> {
             snapshot_levels,
             resume,
             force_running,
+            state_file,
         } => {
             let db = Db::open(&cli.db)?;
-            if resume.is_some() && config.len() != 1 {
+            if (resume.is_some() || state_file.is_some()) && config.len() != 1 {
                 bail!(
-                    "--resume では --config を 1 つだけ指定してください（複数候補のデモの再開には対応していません）"
+                    "--resume・--state-file では --config を 1 つだけ指定してください（複数候補のデモの再開には対応していません）"
                 );
             }
+            // 続ける実行を決め、実行のロックを取る（同じ実行を 2 つのプロセスで動かさない。#31）
+            let state = state_file.map(daemon::StateFile::new);
+            // 同じ状態ファイルで 2 つのプロセスが起動しないよう、判断の前に状態ファイルのロックを取って終わるまで持つ
+            let _state_lock = state.as_ref().map(|s| s.lock()).transpose()?;
+            let run_lock: Rc<RefCell<Option<daemon::FileLock>>> = Rc::new(RefCell::new(None));
+            let (resume, force_running) = match &state {
+                Some(s) => match daemon::plan_start(db.conn(), s)? {
+                    daemon::StartPlan::Abandon { run_id, .. } => {
+                        // 最初の判断時刻の前に止まった実行は続けられない（状態の写しがない）。
+                        // ほかで動いていないこと（ロック）を確かめてから aborted にし、新しく始める
+                        let _lock = daemon::lock_run(&cli.db, run_id)?;
+                        // ロックを取る前に読んだ判断を、ロックを取った後に確かめ直す（その間に別の
+                        // プロセスが状態の写し・判断を記録して終えていれば、捨てずに起動をやり直す）
+                        let stale_running = daemon::confirm_abandon(db.conn(), s, run_id)?;
+                        if stale_running {
+                            daemon::abandon(db.conn(), run_id)?;
+                        }
+                        s.remove()?;
+                        tracing::warn!(
+                            "実行 {run_id} は最初の判断時刻の前に止まっていた（状態の写しがない）ため、再開せずに新しく始めます"
+                        );
+                        (None, false)
+                    }
+                    daemon::StartPlan::New => {
+                        tracing::info!(
+                            "状態ファイル {} に続ける実行がないため、新しく始めます",
+                            s.path().display()
+                        );
+                        (None, false)
+                    }
+                    daemon::StartPlan::Resume {
+                        run_id,
+                        stale_running,
+                    } => {
+                        *run_lock.borrow_mut() = Some(daemon::lock_run(&cli.db, run_id)?);
+                        if stale_running {
+                            tracing::warn!(
+                                "実行 {run_id} は running のまま残っていましたが、ほかのプロセスでは動いていない（実行のロックを取れた）ため再開します"
+                            );
+                        }
+                        (Some(run_id), stale_running)
+                    }
+                },
+                None => {
+                    if let Some(id) = resume {
+                        *run_lock.borrow_mut() = Some(daemon::lock_run(&cli.db, id)?);
+                    }
+                    (resume, force_running)
+                }
+            };
             let now = Timestamp(chrono::Utc::now().timestamp_millis());
             let to = match (until.as_deref(), resume) {
                 (Some(u), _) => Timestamp::parse(u)?,
@@ -460,6 +678,19 @@ fn run(cli: Cli) -> Result<()> {
                 retry_wait: Duration::from_secs(retry_secs),
                 max_ticks,
                 snapshot_levels,
+                on_started: (candidates.len() == 1).then(|| {
+                    let (db_path, state, lock) = (cli.db.clone(), state.clone(), run_lock.clone());
+                    Box::new(move |run_id: i64| -> crypto_analyzer::Result<()> {
+                        // 新しく始めた実行は、ここで実行のロックを取る（再開では先に取っている）
+                        if lock.borrow().is_none() {
+                            *lock.borrow_mut() = Some(daemon::lock_run(&db_path, run_id)?);
+                        }
+                        if let Some(s) = &state {
+                            s.write(run_id)?;
+                        }
+                        Ok(())
+                    }) as Box<dyn FnMut(i64) -> crypto_analyzer::Result<()>>
+                }),
             };
             if candidates.len() == 1 {
                 let c = &mut candidates[0];
@@ -489,6 +720,13 @@ fn run(cli: Cli) -> Result<()> {
                         String::new()
                     }
                 );
+                // 期間の終わりまで終えたら、続ける実行はないので状態ファイルを消す
+                if r.status == "finished"
+                    && let Some(s) = &state
+                    && s.read()? == Some(r.run_id)
+                {
+                    s.remove()?;
+                }
                 print!("{}", report::summary(db.conn(), r.run_id)?);
             } else {
                 let r = run_paper_set(&db, &catalog, &mut candidates, opts)?;
@@ -813,4 +1051,18 @@ fn print_set_result(r: &SetResult) {
         }
     }
     println!("※ 比較は参考です。動いている候補の設定を自動で切り替えることはしません。\n");
+}
+
+/// 写しの確認の結果を示す。
+fn print_check(c: &storage::backup::Check) {
+    println!(
+        "確認: {}（スキーマ {}）",
+        if c.ok {
+            "問題なし".to_string()
+        } else {
+            format!("問題あり: {}", c.detail)
+        },
+        c.schema_version
+            .map_or("不明".to_string(), |v| format!("v{v}"))
+    );
 }

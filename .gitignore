@@ -17,6 +17,22 @@ secrets/
 *.db-shm
 # 移行前に作るデータベースの複製（<ファイル名>.v<旧バージョン>-<時刻>.bak、#28）
 *.bak
+# 常駐運用（#31）のロックファイル・状態ファイル・復元の途中の一時ファイル
+*.db.lock
+*.db.run-*.lock
+*.state
+*.state.tmp
+*.state.*.tmp
+*.restoring-*.tmp
+*.partial
+*.bak-wal
+*.bak-shm
+*.bak-journal
+*.undo-*.tmp
+*.reserve
+*.backup-lock
+# バックアップの写しの置き場所（例）
+backup/
 *.sqlite
 *.sqlite3
 data/

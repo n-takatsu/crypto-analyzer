@@ -308,6 +308,8 @@ struct Opts {
     /// 比較基準と期間の終わりを置き換える（再開のテスト用）。
     benchmarks: Option<Vec<String>>,
     range_to: Option<Timestamp>,
+    /// 実行の登録の直後に呼ぶ（#31。ロックと状態ファイル）。
+    on_started: Option<Box<dyn FnMut(i64) -> Result<()>>>,
 }
 
 impl Opts {
@@ -329,6 +331,7 @@ impl Opts {
             gaps_from: None,
             benchmarks: None,
             range_to: None,
+            on_started: None,
         }
     }
 }
@@ -427,6 +430,7 @@ fn try_run_inner(
         retry_wait: Duration::ZERO,
         max_ticks: o.max_ticks,
         snapshot_levels: o.snapshot_levels,
+        on_started: o.on_started,
     };
     match resume {
         None => run_paper(&f.db, &f.catalog, strategy, &cfg, opts),
@@ -488,6 +492,19 @@ impl Strategy for Switch {
 
 fn count(db: &Db, sql: &str) -> i64 {
     db.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// テスト用の一時ファイル・ディレクトリを、スコープを抜けるとき（テストが失敗したときも）消す。
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        } else {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 }
 
 #[test]
@@ -849,6 +866,11 @@ fn books_are_fetched_outside_the_write_transaction() {
         std::process::id()
     ));
     let _ = std::fs::remove_file(&path);
+    let _cleanup = [
+        RemoveOnDrop(path.clone()),
+        RemoveOnDrop(path.with_extension("sqlite-wal")),
+        RemoveOnDrop(path.with_extension("sqlite-shm")),
+    ];
     let f = fixture_with(Db::open(&path).unwrap());
     let probe = rusqlite::Connection::open(&path).unwrap();
     probe.busy_timeout(Duration::ZERO).unwrap();
@@ -1176,6 +1198,7 @@ fn run_set(
             retry_wait: Duration::ZERO,
             max_ticks: None,
             snapshot_levels: 5,
+            on_started: None,
         },
     )
     .unwrap()
@@ -2343,4 +2366,279 @@ fn resume_settles_the_gap_at_the_first_processed_tick() {
     );
     let g = report::gaps::gap_summary(f.db.conn(), r.run_id, None).unwrap();
     assert_eq!((g.gaps[0].to, g.gaps[0].missed), (tick(97), 95));
+}
+
+/// 常駐運用（#31）: 状態ファイルに始めた実行を書き、次の起動では続ける実行を決める。
+/// running のまま残った実行は、実行のロックが取れれば（ほかのプロセスで動いていなければ）再開する。
+#[test]
+fn state_file_resumes_the_run_and_locks_prevent_double_runs() {
+    use crypto_analyzer::daemon::{self, StartPlan, StateFile};
+    let dir = std::env::temp_dir().join(format!("ca-paper-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
+    let db_path = dir.join("p.db");
+    let f = fixture_with(Db::open(&db_path).unwrap());
+    let state = StateFile::new(dir.join("paper.state"));
+    assert_eq!(
+        daemon::plan_start(f.db.conn(), &state).unwrap(),
+        StartPlan::New
+    );
+
+    // 新しく始めた実行: 登録の直後にロックを取り、状態ファイルに ID を書く
+    let held: std::rc::Rc<std::cell::RefCell<Option<daemon::FileLock>>> = Default::default();
+    let hook = {
+        let (st, held, db_path) = (state.clone(), held.clone(), db_path.clone());
+        Box::new(move |id: i64| -> Result<()> {
+            *held.borrow_mut() = Some(daemon::lock_run(&db_path, id)?);
+            st.write(id)
+        }) as Box<dyn FnMut(i64) -> Result<()>>
+    };
+    let mut s = resume_acc("20000");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            stop_after: Some(1),
+            on_started: Some(hook),
+            ..Opts::new(vec![tick(1), tick(2)])
+        },
+    )
+    .unwrap();
+    assert_eq!(r.status, "aborted");
+    assert_eq!(state.read().unwrap(), Some(r.run_id));
+    // 動いている間（ロックを持っている間）は、同じ実行のロックを取れない
+    assert!(daemon::lock_run(&db_path, r.run_id).is_err());
+    held.borrow_mut().take();
+
+    // 中断した実行は続ける
+    assert_eq!(
+        daemon::plan_start(f.db.conn(), &state).unwrap(),
+        StartPlan::Resume {
+            run_id: r.run_id,
+            stale_running: false
+        }
+    );
+    // 強制終了で running のまま残った実行も、ロックが取れれば続ける（running の再開を許す）
+    f.db.conn()
+        .execute(
+            "UPDATE runs SET status = 'running' WHERE run_id = ?1",
+            [r.run_id],
+        )
+        .unwrap();
+    let plan = daemon::plan_start(f.db.conn(), &state).unwrap();
+    assert_eq!(
+        plan,
+        StartPlan::Resume {
+            run_id: r.run_id,
+            stale_running: true
+        }
+    );
+    let _lock = daemon::lock_run(&db_path, r.run_id).unwrap();
+    f.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut s = resume_acc("20000");
+    let r2 = try_resume_with(
+        &f,
+        &mut s,
+        Opts::new(vec![tick(2), tick(3)]),
+        r.run_id,
+        true,
+    )
+    .unwrap();
+    assert_eq!((r2.run_id, r2.status), (r.run_id, "finished"));
+
+    // 期間の終わりまで終えた実行は続けず、状態ファイルを消して新しく始める
+    assert_eq!(
+        daemon::plan_start(f.db.conn(), &state).unwrap(),
+        StartPlan::New
+    );
+    assert_eq!(state.read().unwrap(), None);
+    // 別のデータベースの実行を指している（見つからない）ときは、新しく始めずに止める
+    state.write(9999).unwrap();
+    assert!(daemon::plan_start(f.db.conn(), &state).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 登録の直後の処理（ロック・状態ファイル）が失敗したら、判断を始めずに実行を failed にして止める。
+#[test]
+fn failure_right_after_start_fails_the_run_before_any_tick() {
+    let f = fixture();
+    let mut s = resume_acc("20000");
+    let e = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            on_started: Some(Box::new(|_| {
+                Err(Error::Invalid("ロックを取れません（テスト）".into()))
+            })),
+            ..Opts::new(vec![tick(1), tick(2)])
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(e.to_string().contains("ロックを取れません"), "{e}");
+    let status: String =
+        f.db.conn()
+            .query_row("SELECT status FROM runs", [], |x| x.get(0))
+            .unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(count(&f.db, "SELECT COUNT(*) FROM decisions"), 0);
+}
+
+/// 最初の判断時刻の前に止まった実行（状態の写しがない）は続けられないので、再開せずに新しく始める（#31）。
+#[test]
+fn run_stopped_before_the_first_tick_is_abandoned() {
+    use crypto_analyzer::daemon::{self, StartPlan, StateFile};
+    let dir = std::env::temp_dir().join(format!("ca-paper-abandon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
+    let f = fixture_with(Db::open(dir.join("p.db")).unwrap());
+    let state = StateFile::new(dir.join("paper.state"));
+    // 登録の直後に中断の合図が来た（最初の判断時刻の前に止まる）
+    let hook = {
+        let (st, stop) = (state.clone(), f.stop.clone());
+        Box::new(move |id: i64| -> Result<()> {
+            st.write(id)?;
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }) as Box<dyn FnMut(i64) -> Result<()>>
+    };
+    let mut s = resume_acc("20000");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            on_started: Some(hook),
+            ..Opts::new(vec![tick(1), tick(2)])
+        },
+    )
+    .unwrap();
+    assert_eq!((r.status, r.ticks), ("aborted", 0));
+    assert_eq!(
+        daemon::plan_start(f.db.conn(), &state).unwrap(),
+        StartPlan::Abandon {
+            run_id: r.run_id,
+            stale_running: false
+        }
+    );
+    // running のまま残っていた場合は、aborted にしてから新しく始める
+    f.db.conn()
+        .execute(
+            "UPDATE runs SET status = 'running' WHERE run_id = ?1",
+            [r.run_id],
+        )
+        .unwrap();
+    assert_eq!(
+        daemon::plan_start(f.db.conn(), &state).unwrap(),
+        StartPlan::Abandon {
+            run_id: r.run_id,
+            stale_running: true
+        }
+    );
+    // 実行のロックを取った後に確かめ直す: まだ捨ててよければ、今 running かを返す
+    assert!(daemon::confirm_abandon(f.db.conn(), &state, r.run_id).unwrap());
+    // ロックを取る前に読んだ後で、別のプロセスが状態の写しを記録していたら、捨てずに止まる
+    f.db.conn()
+        .execute(
+            "INSERT INTO run_checkpoints (run_id, ts, state_json) VALUES (?1, 1, '{}')",
+            [r.run_id],
+        )
+        .unwrap();
+    let e = daemon::confirm_abandon(f.db.conn(), &state, r.run_id)
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("変わりました"), "{e}");
+    f.db.conn()
+        .execute("DELETE FROM run_checkpoints WHERE run_id = ?1", [r.run_id])
+        .unwrap();
+    daemon::abandon(f.db.conn(), r.run_id).unwrap();
+    let status: String =
+        f.db.conn()
+            .query_row(
+                "SELECT status FROM runs WHERE run_id = ?1",
+                [r.run_id],
+                |x| x.get(0),
+            )
+            .unwrap();
+    assert_eq!(status, "aborted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 状態の写しがなくても、判断を記録している実行（写しを保存しない版で記録したなど）は、
+/// 新しく始めずに止まる（保有を引き継がずに始めないように。#31）。
+#[test]
+fn run_with_decisions_but_no_checkpoint_is_not_replaced() {
+    use crypto_analyzer::daemon::{self, StateFile};
+    let dir = std::env::temp_dir().join(format!("ca-paper-nockpt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
+    let f = fixture_with(Db::open(dir.join("p.db")).unwrap());
+    let state = StateFile::new(dir.join("paper.state"));
+    let mut s = resume_acc("20000");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            stop_after: Some(1),
+            ..Opts::new(vec![tick(1), tick(2)])
+        },
+    )
+    .unwrap();
+    state.write(r.run_id).unwrap();
+    // 写しを保存しない版で記録した実行を再現する
+    f.db.conn()
+        .execute("DELETE FROM run_checkpoints WHERE run_id = ?1", [r.run_id])
+        .unwrap();
+    let e = daemon::plan_start(f.db.conn(), &state).err().unwrap();
+    assert!(e.to_string().contains("状態の写しがありません"), "{e}");
+    assert_eq!(
+        state.read().unwrap(),
+        Some(r.run_id),
+        "状態ファイルは消さない"
+    );
+    // 複数候補・総当たりの親や候補の実行は、状態ファイルでは扱わない（止まった実行と見なして
+    // aborted にしない）
+    let (status, n): (String, i64) = (
+        f.db.conn()
+            .query_row(
+                "SELECT status FROM runs WHERE run_id = ?1",
+                [r.run_id],
+                |x| x.get(0),
+            )
+            .unwrap(),
+        f.db.conn()
+            .query_row("SELECT COUNT(*) FROM runs", [], |x| x.get(0))
+            .unwrap(),
+    );
+    f.db.conn()
+        .execute(
+            "INSERT INTO runs (mode, exchange, strategy, params_json, exec_model_json, initial_jpy, interval, started_at, parent_run_id)
+             SELECT mode, exchange, strategy, params_json, exec_model_json, initial_jpy, interval, started_at, ?1 FROM runs WHERE run_id = ?1",
+            [r.run_id],
+        )
+        .unwrap();
+    let child: i64 = f.db.conn().last_insert_rowid();
+    assert_eq!(
+        n + 1,
+        f.db.conn()
+            .query_row("SELECT COUNT(*) FROM runs", [], |x| x.get::<_, i64>(0))
+            .unwrap()
+    );
+    for id in [r.run_id, child] {
+        state.write(id).unwrap();
+        let e = daemon::plan_start(f.db.conn(), &state).err().unwrap();
+        assert!(e.to_string().contains("候補の実行"), "{e}");
+    }
+    let after: String =
+        f.db.conn()
+            .query_row(
+                "SELECT status FROM runs WHERE run_id = ?1",
+                [r.run_id],
+                |x| x.get(0),
+            )
+            .unwrap();
+    assert_eq!(after, status, "状態を変えない");
+    let _ = std::fs::remove_dir_all(&dir);
 }

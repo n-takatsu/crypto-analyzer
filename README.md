@@ -94,6 +94,62 @@ target/release/crypto-analyzer report --run <実行ID>   # 段階ごとの成績
 
 データベースの既定の場所は `data/crypto-analyzer.db`（`--db` で変更可）。閲覧ツール（Datasette など）では読み取り専用で開くこと。
 
+### 常駐運用・バックアップと復元（#31）
+
+デモを常時動く機械（小型 PC・NAS・VPS など）で動かし続けるための機能と手順です。
+
+- **続ける実行の自動再開**: `paper --state-file <ファイル>` を付けると、始めた実行の ID をそのファイルに書きます。次の起動時にファイルがあれば、その実行を続けます（停電・強制終了で `running` のまま残った実行も、ほかのプロセスで動いていなければ続けます）。期間の終わりまで終えた（`finished`）実行のファイルは消し、次は新しく始めます。設定が元の実行と違うなど再開できない場合は、新しく始めずに止まります。
+- **二重起動の防止**: 動いている実行は、データベースの隣の `<DB>.run-<実行ID>.lock` をロックします（OS のロックなので、プロセスが終われば外れます）。同じ実行は 2 つのプロセスで動かせません。
+- **データベースの置き場所**: 動かす機械のローカルのディスク（直接つないだ外付けドライブを含む）に置きます。SMB・NFS などのネットワークドライブには置かないでください（SQLite のロックと WAL がネットワーク越しでは正しく動かず、壊れることがあります）。ネットワークドライブはバックアップの置き場所に使えます。
+
+```sh
+# 常駐（Docker）: ./config/run.toml に実行設定を置き、条件ファイルの取り込み・足の取得を済ませてから
+mkdir -p data config logs backup
+# コンテナはホストの自分のユーザー（APP_UID・APP_GID）で動かし、./data・./logs・./backup に書けるようにする
+# （bind mount ではホスト側の権限がそのまま使われる。指定しなければ UID 10001 で動くので、その場合は
+#   sudo chown -R 10001:10001 data logs backup でそのユーザーに書かせる）
+export APP_UID=$(id -u) APP_GID=$(id -g)
+GIT_HASH=$(git rev-parse --short=12 HEAD) docker compose build
+docker compose run --rm paper --db /app/data/crypto-analyzer.db db init
+docker compose up -d            # 再起動（restart: unless-stopped）しても同じ実行を続ける
+docker compose logs -f paper    # 止めるときは docker compose stop（中断の合図で aborted にして終える）
+
+# 常駐（systemd）: deploy/systemd/ の例のパス・ユーザーを書き換えて /etc/systemd/system/ に置く
+sudo systemctl enable --now crypto-analyzer-paper.service
+sudo systemctl enable --now crypto-analyzer-backup.timer   # 毎日のバックアップ（14 世代を残す例）
+
+# バックアップ（デモが動いていてもよい。--keep を付けたときだけ古い写しを消す）
+#   --state-file を付けると、状態ファイルの実行 ID を写しの前後で読み、写しの隣（<写し>.state）に残す
+#   （前後で同じ ID で、その実行が写しにデモの実行として含まれるときだけ残す。そうでなければ警告を出して
+#   残さない。復元のときに状態ファイルを合わせられる）
+target/release/crypto-analyzer db backup --to backup --keep 14 --state-file data/paper.state
+target/release/crypto-analyzer db check-backup backup/crypto-analyzer.db.backup-<時刻>-<プロセスID>.bak
+# Docker で動かしている場合（backup をボリュームとして足す）
+docker compose run --rm -v ./backup:/app/backup paper --db /app/data/crypto-analyzer.db db backup --to /app/backup --keep 14 --state-file /app/data/paper.state
+
+# 復元（デモなどデータベースを使うプロセスを止めてから。--yes なしでは確認だけ）
+#   --state-file を付けると、写しの隣の <写し>.state があれば状態ファイルをその実行 ID に合わせる
+target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-<時刻>-<プロセスID>.bak --yes --state-file data/paper.state
+```
+
+- 写しは持ち主だけが読める権限で作ります。写しにも秘密情報は入りません（データベースに秘密情報を置かない方針）。作っている途中の写しは `.partial` の名前で、確かめてから `.bak` に付け替えます（`--keep` の世代には `.bak` だけを数えます）。
+- `--keep` は、置き場所にある `<DB のファイル名>.backup-` で始まる写しを数えて消します。対象は DB のファイル名だけで決まるので、別のディレクトリにある同じファイル名の DB（`a/trades.db` と `b/trades.db` など）の写しを同じ場所に置くと、互いの写しを消し合います。データベースごとに別の置き場所を使ってください。
+- 復元は、写しが壊れていないことと、このプログラムで開けるスキーマのバージョンであることを確かめてから行います。写しは SQLite で読み（隣に `-wal` があればその内容も含めて）、一貫した形に写してから使います。そのため、`.before-restore-<時刻>.bak` を `.bak-wal` と一緒に置いたまま、復元元に指定できます。
+- 置き換える前のデータベースは、`-wal`・`-shm`・`-journal` も含めて `<DB>.before-restore-<時刻>.bak`（`.bak-wal`・`.bak-shm`・`.bak-journal`）として残します（ハードリンクで残すので中身を読まず、今のデータベースが壊れていても残せます）。置き換えは名前の付け替え 1 回で行うので、途中で止まってもデータベースの場所が空になることはありません。置き換えた後に開けなければ、残した組で元に戻します（戻しきれなければ、その旨と残した場所を示します）。写しが古いスキーマなら、次に開いたときに移行します（#28）。
+- `--state-file` を付けた復元は、その状態ファイルのロックを取ってから行います。その状態ファイルでデモが動いていれば、復元しません。
+- **復元が途中で止まったとき**（停電・強制終了など）: 置き換えの直前に今の `-wal` を消すため、その瞬間に止まると、データベースの場所には `-wal` の分を含まない元のデータベースが残ります。開いてもエラーにはなりませんが、`-wal` にだけあった記録は見えません。次の手順で確かめてから再開してください。
+  1. デモなど、データベースを使うプロセスを止めます。
+  2. データベースと同じ場所に `<DB>.before-restore-<時刻>.bak`（と `.bak-wal` など）の組が残っているか確かめます。
+  3. 残っていれば、`db check-backup` で確かめてから、その `.bak` を復元元に指定して `db restore` をやり直します（`.bak-wal` の内容も含めて戻します）。そのうえで、改めて目的の写しで復元します。
+- **復元と状態ファイル**: 状態ファイル（`--state-file`）はデータベースとは別のファイルです。復元した写しより後に始めた実行の ID が残っていると、その実行が写しにないため、次の起動は止まります（新しく始めません）。
+  - `db backup --state-file` は、状態ファイルの実行 ID を写しを作る前に読み、その ID のデモの実行が写しにあるときだけ写しの隣（`<写し>.state`）に記録します。写しにない（古い写しを復元した後で状態ファイルを合わせていないときなど）場合は記録せず、警告を出します。記録があれば、`db restore --state-file` で状態ファイルを写しの時点の実行 ID に合わせます（状態ファイルを別にコピーする方法では、コピーの後にデモが新しい実行を始めると、写しにない ID になることがあります）。
+  - 記録がない写しを復元したときは、手動で合わせます。`report` などで写しにある実行と状態を確かめてから、続けたい実行の ID を状態ファイルに書くか（`echo <実行ID> > data/paper.state`）、新しく始めるなら状態ファイルを消してから起動してください。
+- 定期的なバックアップは OS の機能（systemd のタイマー・cron）で動かします。cron の例（毎日 4:17。パスは置き場所に合わせて書き換え、`crontab -e` で、デモを動かすのと同じユーザーに登録します）:
+
+  ```cron
+  17 4 * * * /opt/crypto-analyzer/crypto-analyzer --db /var/lib/crypto-analyzer/crypto-analyzer.db db backup --to /var/backups/crypto-analyzer --keep 14 --state-file /var/lib/crypto-analyzer/paper.state >> /var/log/crypto-analyzer/backup.log 2>&1
+  ```
+
 ## 状態
 
 - 実装済み（#3）: DB 初期化、条件ファイルの取り込みと時点ごとの参照、bitbank 公開 API からのローソク足取得、CSV 取り込み、バックテスト（未来データの遮断、手数料の履歴、廃止の扱い、移動平均法、利確分の BTC 移送、複数の比較基準）、要約・CSV 出力・総平均法の年別集計
@@ -107,5 +163,6 @@ target/release/crypto-analyzer report --run <実行ID>   # 段階ごとの成績
 - 実装済み（#23）: 段階の切替（`[[phases]]`。例: 積立から予定日に売買へ。保有は売らずに引き継ぐ）、含み損による切替の延期（日時指定・無期限。無期限は明示したときだけ）、延期と含み損の期間の見える化（`report`・`risk`）、税率の期間（`[[tax.periods]]`）
 - 実装済み（#17）: デモの再開（`paper --resume <実行ID>`。判断時刻ごとに保存した状態の写しから、保有・取得単価・利回りサービスの口・比較基準・積立と入金・段階の切替・戦略の状態を戻し、同じ実行 ID のまま続ける。設定が違う・写しが残高の記録と一致しない場合は拒否）、ログのファイル出力（`--log-file`）
 - 実装済み（#28）: スキーマの移行（既存のデータベースを `migrations/` の移行 SQL で最新にする。移行の前に複製を作る）
+- 実装済み（#31）: 常駐運用（`paper --state-file` での自動再開、実行のロックによる二重起動の防止、Docker・systemd の例）、データベースのバックアップ・写しの確認・復元（`db backup`・`db check-backup`・`db restore`）
 - 実装済み（#27）: 判断時刻が抜けたとき（デモの中断・足の欠け）の積立は、再開した期間の 1 回分だけ入金・購入し残りは見送る扱いに揃えた。逆張りの保有の上限は既定で時間（足の本数）で数える（`hold_basis = "decisions"` で判断の回数）
 - 予定: ストレスシナリオ（#15）、閲覧ツールの選定と接続（#16）、評価分析の統計と係数の提案（#20）
