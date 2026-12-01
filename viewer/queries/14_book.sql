@@ -47,10 +47,10 @@ SELECT datetime(t.ts / 1000 + 32400, 'unixepoch') AS jst_time,
        -- 買いは book-stats と同じく、使った金額が notional の 0.999999 倍以上なら足りるとする
        CASE WHEN buy.used_jpy >= CAST(:notional AS REAL) * 0.999999 AND buy.used_qty > 0
             THEN (buy.used_jpy / buy.used_qty) / t.ask - 1 END AS buy_slippage,
-       -- 売りは book-stats では数量が目標以上のときだけ出す。ここでは浮動小数の足し算の誤差
-       -- （相対 1e-16 程度 × 段数）の分だけ許す。許す幅は相対 1e-12 とし、実際に足りない板
-       -- （数量の最小単位 1e-8 程度の不足でも、相対では 1e-12 よりずっと大きい）は空にする
-       CASE WHEN sell.used_qty >= sell.target * (1 - 1e-12) AND sell.used_qty > 0
+       -- 売りは book-stats では数量が目標以上のときだけ出す。ここでは浮動小数の足し算・割り算の誤差
+       -- （1 回あたり相対 1e-16 程度）の分だけ許し、許す幅は相対 1e-14 とする。これより小さい不足
+       -- （例: 目標 10 万に対し 1e-9 未満の不足）は浮動小数では見分けられないので、book-stats で確かめる
+       CASE WHEN sell.used_qty >= sell.target * (1 - 1e-14) AND sell.used_qty > 0
             THEN 1 - (sell.used_jpy / sell.used_qty) / t.bid END AS sell_slippage
 FROM top t
 LEFT JOIN buy ON buy.sid = t.sid
