@@ -4,6 +4,11 @@
 - 待ち受けは 127.0.0.1 だけ（ネットワークに公開しない）。別の PC からは SSH のポート転送で見る。
 - データベースは Datasette の読み取り専用の接続で読む（書き込みの API は使わない）。デモ（paper）の
   実行中でも読める（データベースは WAL モード）。`--immutable` は使わない（書き込み中の DB には使えない）。
+- 起動している間は、データベースのロック（`<DB>.lock`）を共有で持つ。デモなどと同じロックで、
+  `db restore` はこれを占有で取るので、閲覧ツールが動いている間は復元が「使用中」で止まり、
+  復元の最中には閲覧ツールが起動しない（読みかけのデータベースを置き換えない）。
+- ほかの人もログインするマシンでは、そのマシンの利用者なら誰でも画面から記録を読める
+  （閲覧側にログインの仕組みはない）。一人で使うマシンで動かす。
 - 画面のクエリは viewer/queries/*.sql から作る。各ファイルの先頭の `-- title:` と `-- description:` が
   表題と説明になる。クエリは起動のたびに読み直すので、ファイルを足せば次の起動から画面に出る。
 
@@ -12,6 +17,7 @@
 """
 
 import argparse
+import fcntl
 import json
 import os
 import sys
@@ -47,6 +53,28 @@ def load_queries() -> dict:
     return queries
 
 
+def hold_db_lock(db: Path):
+    """データベースのロック（`<DB>.lock`）を共有で取り、取った記述子を返す。復元の最中（占有で
+    持たれている）なら None。
+
+    crypto-analyzer（Rust）と同じく flock で取る。`db` は正規化した場所（シンボリックリンクを
+    たどった実体）を渡す。記述子は Datasette に引き継ぐ（exec の後も閉じない）ので、閲覧ツールが
+    終わるまでロックを持ち続ける。
+    """
+    path = os.fsencode(db) + b".lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    os.set_inheritable(fd, True)
+    return fd
+
+
 def metadata(db: Path) -> dict:
     return {
         "title": "crypto-analyzer の記録",
@@ -72,6 +100,9 @@ def main() -> int:
         # 無いファイルを作らない（Datasette は無い名前を新しいデータベースとして作りうる）
         print(f"データベース {db} がありません（先に crypto-analyzer db init などで作ってください）", file=sys.stderr)
         return 2
+    if hold_db_lock(db) is None:
+        print(f"データベース {db} を復元中のため開けません（復元が終わってから起動してください）", file=sys.stderr)
+        return 3
 
     meta = tempfile.NamedTemporaryFile("w", suffix=".json", prefix="crypto-analyzer-viewer-", delete=False, encoding="utf-8")
     with meta:

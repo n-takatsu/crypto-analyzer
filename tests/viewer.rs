@@ -319,3 +319,74 @@ fn book_query_rejects_slightly_insufficient_sell_quantity() {
         assert_eq!(got, None, "売りの数量が足りない板の滑りは空: {bids}");
     }
 }
+
+/// 閲覧ツール（serve.py）は、データベースのロックを共有で持つ。持っている間は復元が止まり、
+/// 復元の最中（占有で持たれている間）は閲覧ツールがロックを取れない。
+#[test]
+fn viewer_takes_the_database_lock_shared_with_restore() {
+    use crypto_analyzer::daemon::{canonical_path, db_lock_path, try_lock_exclusive};
+    use crypto_analyzer::storage::backup;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let dir = std::env::temp_dir().join(format!("ca-viewer-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.db");
+    let bak = {
+        let db = Db::open(&path).unwrap();
+        backup::backup(&db, &path, &dir, None, None).unwrap().path
+    };
+    let serve = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("viewer/serve.py");
+    // serve.py の hold_db_lock を呼び、結果を 1 行書いてから、標準入力が閉じるまでロックを持つ
+    let script = r#"
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("serve", sys.argv[1])
+serve = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(serve)
+fd = serve.hold_db_lock(Path(sys.argv[2]).resolve(strict=True))
+print("locked" if fd is not None else "busy", flush=True)
+sys.stdin.read()
+"#;
+    let spawn = || {
+        let mut child = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(&serve)
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("python3 を起動できません");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (child, line.trim().to_string())
+    };
+    let finish = |mut child: std::process::Child| {
+        child.stdin.take().unwrap().write_all(b"").unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+
+    // 閲覧ツールが動いている間は、復元が止まる
+    let (child, got) = spawn();
+    assert_eq!(got, "locked");
+    let e = backup::restore(&path, &bak).expect_err("閲覧ツールの使用中は復元しない");
+    assert!(e.to_string().contains("閲覧ツール"), "{e}");
+    finish(child);
+
+    // 復元の最中（占有のロック）は、閲覧ツールがロックを取れない
+    let held = try_lock_exclusive(&db_lock_path(&canonical_path(&path).unwrap()))
+        .unwrap()
+        .unwrap();
+    let (child, got) = spawn();
+    assert_eq!(got, "busy");
+    finish(child);
+    drop(held);
+
+    // 閲覧ツールが止まれば復元できる
+    backup::restore(&path, &bak).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

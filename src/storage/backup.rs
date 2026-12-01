@@ -529,7 +529,7 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
     let db_path = canonical_path(db_path)?;
     let lock = try_lock_exclusive(&db_lock_path(&db_path))?.ok_or_else(|| {
         Error::Invalid(
-            "データベースを使っているプロセス（デモ・バックテストなど）があるため復元できません。止めてから行ってください"
+            "データベースを使っているプロセス（デモ・バックテスト・閲覧ツールなど）があるため復元できません。止めてから行ってください"
                 .into(),
         )
     })?;
