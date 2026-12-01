@@ -255,7 +255,24 @@ fn index_columns(conn: &Connection, index: &str) -> Result<Vec<String>> {
 /// 定義の SQL から注釈（`--` から行末、`/* */`）を除き、空白をまとめ、`IF NOT EXISTS` の有無をそろえる。
 #[cfg(test)]
 fn normalize_sql(sql: &str) -> String {
-    scan_sql(sql).0.replace(" IF NOT EXISTS", "")
+    let s = scan_sql(sql).0;
+    // `IF NOT EXISTS` は文の頭（CREATE ... の直後）にあるものだけを除く（引用符の中などは残す）
+    for kw in [
+        "CREATE TABLE",
+        "CREATE VIEW",
+        "CREATE TRIGGER",
+        "CREATE INDEX",
+        "CREATE UNIQUE INDEX",
+    ] {
+        let head = format!("{kw} IF NOT EXISTS ");
+        if s.len() >= head.len()
+            && s.is_char_boundary(head.len())
+            && s[..head.len()].eq_ignore_ascii_case(&head)
+        {
+            return format!("{kw} {}", &s[head.len()..]);
+        }
+    }
+    s
 }
 
 /// 定義の SQL に現れる文字列の定数（`'...'`）を、現れた順に返す。
@@ -369,6 +386,15 @@ mod tests {
             assert_ne!(a, b, "{q}");
             assert!(a.ends_with("1 AS r FROM x"), "{a}");
         }
+        // IF NOT EXISTS は文の頭のものだけを除く
+        assert_eq!(
+            normalize_sql("CREATE VIEW IF NOT EXISTS v AS SELECT 1"),
+            normalize_sql("CREATE VIEW v AS SELECT 1")
+        );
+        assert_ne!(
+            normalize_sql("CREATE VIEW v AS SELECT \"a IF NOT EXISTS\" AS r FROM t"),
+            normalize_sql("CREATE VIEW v AS SELECT \"a\" AS r FROM t")
+        );
         assert_eq!(
             normalize_sql("SELECT [a]]b] -- c\n, 1"),
             "SELECT [a]]b] , 1",
