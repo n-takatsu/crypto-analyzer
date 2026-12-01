@@ -45,19 +45,22 @@ pub fn migrate(
         ));
     }
     let pending: Vec<&Migration> = migrations.iter().filter(|m| m.version > from).collect();
-    let mut applied = 0;
-    let mut current = from;
-    for (i, m) in pending.iter().enumerate() {
-        if m.version != current + 1 {
+    // 並びの連続は当てる前にまとめて確かめる（途中まで当ててから止まらないように）
+    let mut expect = from;
+    for m in &pending {
+        if m.version != expect + 1 {
             return Err(Error::Invalid(format!(
-                "移行のバージョンが連続していません（v{current} の次が v{}）",
+                "移行のバージョンが連続していません（v{expect} の次が v{}）",
                 m.version
             )));
         }
+        expect = m.version;
+    }
+    let mut applied = 0;
+    for (i, m) in pending.iter().enumerate() {
         let last = i + 1 == pending.len();
         apply_one(conn, m, last.then_some(verify))?;
         tracing::info!("スキーマを v{} に移行しました（{}）", m.version, m.name);
-        current = m.version;
         applied += 1;
     }
     Ok(applied)
@@ -69,8 +72,25 @@ fn apply_one(conn: &Connection, m: &Migration, verify: Option<&Verify>) -> Resul
     // PRAGMA foreign_keys はトランザクションの中では変えられないため、外で止める
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     let result = (|| -> Result<()> {
-        conn.execute_batch("BEGIN")?;
+        // 書き込みの鍵を先に取り、その下で現在のバージョンを確かめる（同時に開いた別の処理との重複を防ぐ）
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let now: Option<i64> =
+            conn.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))?;
+        if now != Some(m.version - 1) {
+            return Err(Error::Invalid(format!(
+                "データベースのバージョンが移行の前提（v{}）と違います（v{}。別の処理が移行した可能性があります）",
+                m.version - 1,
+                now.map_or("なし".into(), |v| v.to_string())
+            )));
+        }
         conn.execute_batch(m.sql)?;
+        if conn.is_autocommit() {
+            // 移行 SQL が COMMIT などでトランザクションを終えた（BEGIN/COMMIT は書かない決まり）
+            return Err(Error::Invalid(format!(
+                "移行 v{}（{}）の SQL がトランザクションを終えています。BEGIN・COMMIT などを書かないでください（変更の一部が確定している可能性があります。移行前の複製から戻してください）",
+                m.version, m.name
+            )));
+        }
         let violations: i64 =
             conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
                 r.get(0)
@@ -152,6 +172,41 @@ pub fn shape(conn: &Connection) -> Result<Vec<String>> {
                 }
                 keys.sort();
                 out.push(format!("table {name} indexes [{}]", keys.join("; ")));
+                // 外部キー（参照先・対応する列・更新時と削除時の動作）
+                let fks: Vec<FkRow> = conn
+                    .prepare(&format!(
+                        "SELECT id, \"table\", \"from\", \"to\", on_update, on_delete, \"match\"
+                         FROM pragma_foreign_key_list('{name}') ORDER BY id, seq"
+                    ))?
+                    .query_map([], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<_, _>>()?;
+                let mut groups: std::collections::BTreeMap<i64, (String, Vec<String>)> =
+                    std::collections::BTreeMap::new();
+                for (id, parent, from, to, upd, del, mat) in fks {
+                    let g = groups.entry(id).or_insert_with(|| {
+                        (
+                            format!("{parent} on_update={upd} on_delete={del} match={mat}"),
+                            Vec::new(),
+                        )
+                    });
+                    g.1.push(format!("{from}->{}", to.unwrap_or_default()));
+                }
+                let mut fk: Vec<String> = groups
+                    .into_values()
+                    .map(|(head, cols)| format!("{head} ({})", cols.join(", ")))
+                    .collect();
+                fk.sort();
+                out.push(format!("table {name} foreign_keys [{}]", fk.join("; ")));
             }
             "index" => {
                 let cols = index_columns(conn, &name)?;
@@ -174,14 +229,24 @@ pub fn shape(conn: &Connection) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// 外部キーの 1 行（id・参照先・列・参照先の列・更新時・削除時・MATCH）。
+#[cfg(test)]
+type FkRow = (i64, String, String, Option<String>, String, String, String);
+
 #[cfg(test)]
 fn index_columns(conn: &Connection, index: &str) -> Result<Vec<String>> {
     let cols = conn
         .prepare(&format!(
-            "SELECT name FROM pragma_index_info('{index}') ORDER BY seqno"
+            "SELECT name, coll, \"desc\" FROM pragma_index_xinfo('{index}') WHERE key = 1 ORDER BY seqno"
         ))?
         .query_map([], |r| {
-            r.get::<_, Option<String>>(0).map(|n| n.unwrap_or_default())
+            // 列名・照合順序・降順か（式の索引は列名が NULL）
+            Ok(format!(
+                "{} collate={} desc={}",
+                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, i64>(2)?
+            ))
         })?
         .collect::<std::result::Result<_, _>>()?;
     Ok(cols)
@@ -268,6 +333,28 @@ fn scan_sql(sql: &str) -> (String, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 移行 SQL にトランザクションの操作を書かない（適用する側が行う）。
+    #[test]
+    fn migrations_do_not_control_transactions() {
+        for m in MIGRATIONS {
+            // 文の始まりの語だけを見る（CASE ... END や引用符の中の語は対象外。
+            // 引用符の中の ; で文を区切り損ねても、誤って失敗する側に倒れる）
+            let code = normalize_sql(m.sql).to_uppercase();
+            for stmt in code.split(';') {
+                let word = stmt.split_whitespace().next().unwrap_or("");
+                assert!(
+                    !matches!(
+                        word,
+                        "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE"
+                    ),
+                    "移行 v{}（{}）に {word} があります",
+                    m.version,
+                    m.name
+                );
+            }
+        }
+    }
 
     #[test]
     fn scan_sql_keeps_comment_marks_inside_quotes() {

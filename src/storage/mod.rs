@@ -403,6 +403,16 @@ mod tests {
             "name            TEXT NOT NULL UNIQUE,",
             "name            TEXT NOT NULL,"
         ));
+        // UNIQUE の照合順序だけの違い
+        assert!(differs(
+            "name            TEXT NOT NULL UNIQUE,",
+            "name            TEXT NOT NULL COLLATE NOCASE UNIQUE,"
+        ));
+        // 外部キーだけの違い
+        assert!(differs(
+            "exchange            TEXT NOT NULL REFERENCES exchanges(exchange), -- 価格データと執行の取引所",
+            "exchange            TEXT NOT NULL, -- 価格データと執行の取引所"
+        ));
         // 注釈・空白だけの違いは同じとみなす
         assert!(!differs(
             "CAST(r.initial_jpy AS REAL) - 1 AS total_return",
@@ -426,6 +436,68 @@ mod tests {
         assert_eq!(db.schema_version().unwrap(), Some(1));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 並びの途中に飛びがあれば、1 つも当てずに止める。
+    #[test]
+    fn gap_after_first_step_applies_nothing() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_sql(&conn, SCHEMA_SQL).unwrap();
+        let v4 = Migration {
+            version: 4,
+            name: "test_v4",
+            sql: "CREATE TABLE test_v4 (id INTEGER PRIMARY KEY);",
+        };
+        let e = migrations::migrate(&conn, 1, &[FAKE_V2, v4], &verify_tables)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("連続していません"), "{e}");
+        assert_eq!(schema_version(&conn).unwrap(), Some(1));
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'test_extra'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "v2 も当てない");
+    }
+
+    /// 移行 SQL がトランザクションを終えたら失敗にする。
+    #[test]
+    fn migration_that_commits_is_rejected() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_sql(&conn, SCHEMA_SQL).unwrap();
+        let bad = Migration {
+            version: 2,
+            name: "test_commit",
+            sql: "CREATE TABLE test_c (id INTEGER PRIMARY KEY); COMMIT;",
+        };
+        let e = migrations::migrate(&conn, 1, &[bad], &verify_tables)
+            .err()
+            .unwrap();
+        assert!(
+            e.to_string().contains("トランザクションを終えています"),
+            "{e}"
+        );
+        assert_eq!(schema_version(&conn).unwrap(), Some(1));
+    }
+
+    /// 記録されたバージョンが前提と違えば（別の処理が先に移行したなど）当てない。
+    #[test]
+    fn migration_rechecks_version_under_lock() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_sql(&conn, SCHEMA_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at) VALUES (2, 0)",
+            [],
+        )
+        .unwrap();
+        // 呼び出し側は古い v1 を読んだつもりで移行を始める
+        let e = migrations::migrate(&conn, 1, &[FAKE_V2], &verify_tables)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("前提"), "{e}");
     }
 
     /// v1 より前（v0 など）は移行せず、複製も作らずに作り直しを求める。
