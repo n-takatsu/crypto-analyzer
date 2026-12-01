@@ -97,7 +97,6 @@ pub fn backup(
     // 作っている間は保持の対象にならない名前（.partial）にし、確かめてから .bak に付け替える
     // （途中で止まった不完全な写しを世代に数えて、正常な写しを消さないように）
     let partial = dir.join(format!("{name}.partial"));
-    let path = dir.join(format!("{name}.bak"));
     let state_before = match state {
         Some(st) => st.read()?,
         None => None,
@@ -130,7 +129,13 @@ pub fn backup(
             }
         };
     std::fs::File::open(&partial)?.sync_all()?;
-    std::fs::rename(&partial, &path)?;
+    let path = match publish(&partial, dir, &name) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+    };
     if let Some(id) = state_recorded {
         let companion = state_companion(&path);
         create_private_file(&companion)?;
@@ -196,6 +201,44 @@ fn check_restorable(check: &Check, path: &Path) -> Result<()> {
 
 /// 写しを読み取り専用で開き、`integrity_check` とスキーマのバージョンを確かめる。
 /// SQLite のデータベースとして開けない場合も、`ok = false` として返す。
+/// 確かめた写し（`.partial`）を `<name>.bak` として公開する。同じ名前の写し（またはその記録）が
+/// すでにあれば置き換えず、`<name>-1.bak`・`<name>-2.bak`… と別の名前にする（別のコンテナで
+/// プロセス ID が同じになり、同じミリ秒に作った場合など）。
+///
+/// 置き換えないように、ハードリンク（同じ名前があれば失敗する）で公開してから `.partial` を消す。
+/// ハードリンクを使えない場所（一部のネットワークドライブなど）では、名前がないことを確かめてから
+/// 付け替える。
+fn publish(partial: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
+    for i in 0..1000 {
+        let path = if i == 0 {
+            dir.join(format!("{name}.bak"))
+        } else {
+            dir.join(format!("{name}-{i}.bak"))
+        };
+        if state_companion(&path).exists() {
+            continue;
+        }
+        match std::fs::hard_link(partial, &path) {
+            Ok(()) => {
+                std::fs::remove_file(partial)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                if path.exists() {
+                    continue;
+                }
+                std::fs::rename(partial, &path)?;
+                return Ok(path);
+            }
+        }
+    }
+    Err(Error::Invalid(format!(
+        "{} に写しの名前を決められませんでした（{name}.bak などがすでにあります）",
+        dir.display()
+    )))
+}
+
 /// 状態ファイルの実行 ID を写しの隣に残すか決める。`before`・`after` は写しの前後で読んだ ID、
 /// `has_run` はその ID のデモの実行が写しにあるか。残す ID と、残さない理由を返す。
 fn judge_state(
@@ -653,6 +696,24 @@ mod tests {
         let c = backup(&db, &path, &bk, None, Some(&st)).unwrap();
         assert_eq!((c.state_recorded, c.state_skipped), (None, None));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 同じ名前の写し（またはその記録）があれば、置き換えずに別の名前で公開する。
+    #[test]
+    fn publish_never_replaces_an_existing_backup() {
+        let d = temp_dir("publish");
+        std::fs::write(d.join("m.db.backup-x.bak"), "first").unwrap();
+        std::fs::write(d.join("m.db.backup-x-1.bak.state"), "7\n").unwrap();
+        std::fs::write(d.join("a.partial"), "second").unwrap();
+        let p = publish(&d.join("a.partial"), &d, "m.db.backup-x").unwrap();
+        assert_eq!(p, d.join("m.db.backup-x-2.bak"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "second");
+        assert_eq!(
+            std::fs::read_to_string(d.join("m.db.backup-x.bak")).unwrap(),
+            "first",
+            "先の写しはそのまま"
+        );
+        assert!(!d.join("a.partial").exists());
     }
 
     /// 写しの前後で状態ファイルの実行 ID が変わった（写しの間に実行が替わった）ら残さない。
