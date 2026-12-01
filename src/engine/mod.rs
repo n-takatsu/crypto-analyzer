@@ -2056,7 +2056,27 @@ impl<'a> Runner<'a> {
         }
         let through = match self.deposited_through {
             Some(x) => x,
-            None => self.start_deposits(t)?,
+            None => {
+                let through = self.start_deposits(t)?;
+                // バックテストで、入金の起点（期間の開始）から最初に処理する判断時刻までに、足がなく
+                // 判断時刻のない期間があれば、途中で抜けた場合と同じく見送る（まとめて入金・購入しない。#27）
+                // デモでは入金の起点を最初に処理する判断時刻（複数候補では最初の候補のもの）にしており、
+                // 後から処理を始めた候補は入金の合計をそろえるため追いつかせる（#19・#22）ので対象外
+                let cur = self.deposit.as_ref().map_or(through, |p| p.period.index(t));
+                if !self.paper && cur - 1 > through {
+                    self.deposited_through = Some(cur - 1);
+                    self.strategy.skip_periods_before(cur);
+                    tracing::warn!(
+                        run_id = self.run_id,
+                        "最初の判断時刻 {} より前に判断時刻のない積立の期間が {} 回あったため、その分の入金と購入は見送りました",
+                        t.to_jst_string(),
+                        cur - 1 - through
+                    );
+                    cur - 1
+                } else {
+                    through
+                }
+            }
         };
         let Some(plan) = &self.deposit else {
             return Ok(());
@@ -2299,7 +2319,22 @@ impl<'a> Runner<'a> {
         } else {
             self.ticks.last().copied().unwrap_or(self.cfg.range.to)
         };
-        let planned = plan.amount * Decimal::from(plan.periods_until(end));
+        // 一括購入の比較基準は、本体が入金する期間の分だけを最初に持つ。バックテストでは判断時刻の
+        // 一覧（足のある時刻）が決まっているので、判断時刻のない期間（見送る期間。#27）を除いて数える。
+        // デモでは先の判断時刻が分からないため、期間の終わりまでの予定の全期間で数える
+        let periods = if self.paper {
+            plan.periods_until(end)
+        } else {
+            let last = plan.period.index(end);
+            let set: BTreeSet<i64> = self
+                .ticks
+                .iter()
+                .map(|x| plan.period.index(*x))
+                .filter(|p| *p >= plan.first_period && *p <= last)
+                .collect();
+            i64::try_from(set.len()).unwrap_or(i64::MAX)
+        };
+        let planned = plan.amount * Decimal::from(periods);
         for b in &mut self.benches {
             if let BenchKind::Lump(a) = &b.kind {
                 b.portfolio.jpy += planned;

@@ -3,7 +3,7 @@
 //! JPY で待機中は、対象銘柄の過去 N 本の騰落率を調べ、`entry_drop` 以上下げた銘柄のうち
 //! 最も下げた銘柄を買う。保有中は、最新の終値が直近 N 本の終値の平均に戻ったら売って JPY に戻る。
 //! 保有が `max_hold_bars` に達しても戻らなければ売る（0 なら上限なし）。
-//! 上限は既定では時間（保有を始めた判断時刻からの足の本数）で数え、デモの中断中や足の欠けの間も
+//! 上限は既定では時間（買うと決めた判断時刻からの足の本数）で数え、デモの中断中や足の欠けの間も
 //! 保有の期間に含める。`hold_basis = "decisions"` なら、戦略が判断した回数で数える（#27）。
 //! 本ツールは投資助言を行わない。パラメータの良し悪しはバックテストの結果から利用者が判断する。
 
@@ -87,6 +87,8 @@ pub struct MeanReversion {
     held: Option<(Asset, usize)>,
     /// 保有を始めた判断時刻（時間で数えるときに使う）。
     since: Option<Timestamp>,
+    /// 買うと決めた銘柄と判断時刻（約定したかは次の判断で保有を見て確かめる）。
+    entry: Option<(Asset, Timestamp)>,
 }
 
 impl MeanReversion {
@@ -96,6 +98,7 @@ impl MeanReversion {
             p,
             held: None,
             since: None,
+            entry: None,
         })
     }
 
@@ -151,7 +154,11 @@ impl Strategy for MeanReversion {
     }
 
     fn state(&self) -> Value {
-        json!({ "held": self.held, "since": self.since.map(|t| t.ms()) })
+        json!({
+            "held": self.held,
+            "since": self.since.map(|t| t.ms()),
+            "entry": self.entry.as_ref().map(|(a, t)| (a, t.ms())),
+        })
     }
 
     fn restore_state(&mut self, v: &Value) -> Result<()> {
@@ -164,6 +171,9 @@ impl Strategy for MeanReversion {
                 Error::Invalid("逆張りの状態（since）を読めません".into())
             })?)),
         };
+        self.entry = serde_json::from_value::<Option<(Asset, i64)>>(v["entry"].clone())
+            .map_err(|e| Error::Invalid(format!("逆張りの状態（entry）を読めません: {e}")))?
+            .map(|(a, t)| (a, Timestamp(t)));
         Ok(())
     }
 
@@ -205,10 +215,16 @@ impl Strategy for MeanReversion {
             let decisions = match &self.held {
                 Some((a, n)) if *a == h => n + 1,
                 _ => {
-                    self.since = Some(now);
+                    // 買うと決めた判断時刻（下の待機中の分岐で覚えた時刻）から数える。買った直後に
+                    // 判断時刻が抜けても、その間を保有の期間に含めるため（#27）。覚えていなければいまから
+                    if !matches!(&self.entry, Some((a, _)) if *a == h) {
+                        self.entry = Some((h.clone(), now));
+                    }
+                    self.since = self.entry.as_ref().map(|(_, t)| *t);
                     1
                 }
             };
+            self.entry = None;
             // 保有を始めた時刻がない（#27 より前の写しから再開した）ときは、判断の回数から補う
             if self.since.is_none() {
                 let back =
@@ -246,6 +262,8 @@ impl Strategy for MeanReversion {
         }
         self.held = None;
         self.since = None;
+        // 前の判断で買うと決めたが約定しなかった（いまも JPY）なら、その時刻は保有の始まりにしない
+        self.entry = None;
 
         // JPY で待機中: 最も下げた銘柄（同率なら銘柄名順で先のもの）が下落の条件を満たせば買う
         let worst = scored
@@ -256,15 +274,19 @@ impl Strategy for MeanReversion {
             })
             .cloned();
         match worst {
-            Some((a, ch)) if ch <= -self.p.entry_drop => hold(
-                &a,
-                format!(
-                    "{a} が直近 {} 本で {} 下げ、条件の {} 以上の下落のため買う",
-                    self.p.lookback,
-                    pct(-ch),
-                    pct(self.p.entry_drop)
-                ),
-            ),
+            Some((a, ch)) if ch <= -self.p.entry_drop => {
+                // 約定すれば、この判断時刻を保有の始まりにする（次に保有を見た判断時刻で確定する）
+                self.entry = Some((a.clone(), market.now()));
+                hold(
+                    &a,
+                    format!(
+                        "{a} が直近 {} 本で {} 下げ、条件の {} 以上の下落のため買う",
+                        self.p.lookback,
+                        pct(-ch),
+                        pct(self.p.entry_drop)
+                    ),
+                )
+            }
             Some((a, ch)) => cash(format!(
                 "最も下げた {a} の騰落率 {} が条件の −{} に届かないため JPY で待機",
                 pct(ch),
@@ -387,6 +409,55 @@ mod tests {
             last = Some(s.decide(&view, &holding, &costs()).target);
         }
         assert_eq!(last, Some(Target::Cash));
+    }
+
+    /// 買った直後に判断時刻が抜けても、買うと決めた判断時刻から数える。約定しなかった買いの
+    /// 時刻は保有の始まりにしない（#27）。
+    #[test]
+    fn hold_limit_counts_from_the_buy_decision() {
+        let day = Interval::Day1.duration_ms();
+        let p = MeanReversionParams {
+            lookback: 3,
+            entry_drop: dec("0.10"),
+            max_hold_bars: 3,
+            hold_basis: HoldBasis::Bars,
+            interval: Interval::Day1,
+        };
+        // 20% 下げた足（買う条件）と、平均を下回ったままの足
+        let drop = bars(&["100", "90", "85", "80"]);
+        let at = |s: &mut MeanReversion, d: i64, held: Option<&str>| {
+            let universe = vec!["ETH".to_string()];
+            let candles = [("ETH", drop.as_slice())].into_iter().collect();
+            let view = MarketView::new(Timestamp(d * day), &universe, candles);
+            let holding = HoldingView {
+                asset: held.map(str::to_string),
+                locked_until: None,
+            };
+            s.decide(&view, &holding, &costs()).target
+        };
+        // 1 日目に買い、2〜8 日目は判断時刻がなく、9 日目に初めて保有を見る（写しを経由しても同じ）
+        let mut s = MeanReversion::new(p.clone()).unwrap();
+        assert_ne!(at(&mut s, 1, None), Target::Cash);
+        let mut s2 = MeanReversion::new(p.clone()).unwrap();
+        s2.restore_state(&s.state()).unwrap();
+        assert_eq!(
+            at(&mut s2, 9, Some("ETH")),
+            Target::Cash,
+            "9 本目なので上限 3 で売る"
+        );
+        assert_eq!(s2.since, Some(Timestamp(day)));
+        // 1 日目の買いが約定せず（2 日目も JPY）、3 日目に買い直したなら、3 日目から数える
+        let mut s = MeanReversion::new(p).unwrap();
+        at(&mut s, 1, None);
+        at(&mut s, 2, None);
+        assert_eq!(s.entry.as_ref().map(|(_, t)| *t), Some(Timestamp(2 * day)));
+        at(&mut s, 3, None);
+        assert_ne!(
+            at(&mut s, 4, Some("ETH")),
+            Target::Cash,
+            "3 日目から 2 本目"
+        );
+        assert_eq!(s.since, Some(Timestamp(3 * day)));
     }
 
     /// #27 より前の写し（保有を始めた時刻がない）から再開すると、判断の回数から補う。
