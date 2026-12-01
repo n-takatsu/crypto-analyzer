@@ -21,6 +21,9 @@ data/
 
 # 出力・分析用の一時ファイル
 out/
+# ログ（--log-file の出力先）
+*.log
+logs/
 *.csv
 .ipynb_checkpoints/
 

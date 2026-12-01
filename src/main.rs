@@ -15,11 +15,14 @@ use crypto_analyzer::config::RunFile;
 use crypto_analyzer::domain::{Interval, TimeRange, Timestamp, parse_dec};
 use crypto_analyzer::engine::grid::run_grid;
 use crypto_analyzer::engine::set::{Candidate, SetResult, run_backtest_set, run_paper_set};
-use crypto_analyzer::engine::{PaperOptions, RunConfig, run_backtest, run_paper};
+use crypto_analyzer::engine::{
+    PaperOptions, ResumeOptions, RunConfig, resume_paper, run_backtest, run_paper,
+};
 use crypto_analyzer::market_data;
 use crypto_analyzer::report;
 use crypto_analyzer::storage::{Db, candles::upsert_candles};
 use crypto_analyzer::strategy::Strategy;
+use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
 
 #[derive(Parser)]
@@ -31,6 +34,9 @@ struct Cli {
     /// SQLite データベースのパス
     #[arg(long, global = true, default_value = "data/crypto-analyzer.db")]
     db: PathBuf,
+    /// 進捗・警告のログを標準エラー出力に加えてこのファイルにも追記する（例: logs/paper.log。.gitignore 済み）
+    #[arg(long, global = true)]
+    log_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -107,6 +113,12 @@ enum Command {
         /// 約定ごとに記録する板の段数
         #[arg(long, default_value_t = 50)]
         snapshot_levels: usize,
+        /// 中断した実行（aborted・failed）を、同じ実行 ID のまま続ける。--config には元の実行と同じ設定を 1 つだけ指定する
+        #[arg(long)]
+        resume: Option<i64>,
+        /// --resume で、running のまま残った実行（停電・強制終了など）も再開する。別のプロセスで動いていないことを確かめてから使う
+        #[arg(long, requires = "resume")]
+        force_running: bool,
     },
     /// デモ運用で記録した板から、半スプレッド率と成行の滑り率を集計する
     BookStats {
@@ -211,8 +223,72 @@ enum CatalogAction {
     Import { file: PathBuf },
 }
 
+/// ログの出力先を用意する。標準エラー出力には常に出し、`--log-file` があればファイルにも追記する。
+/// ログに出すのは判断時刻・銘柄・件数・エラーの内容だけで、秘密情報（API キーなど）は出さない
+/// （デモ段階は公開 API だけを使い、秘密情報を持たない。本番に備えて、出す項目はメッセージで明示的に選ぶ）。
+fn init_logging(path: Option<&PathBuf>) -> Result<()> {
+    use std::io::Write;
+    use std::sync::Mutex;
+    let file = match path {
+        Some(p) => {
+            if let Some(dir) = p.parent()
+                && !dir.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("{} を作れません", dir.display()))?;
+            }
+            Some(Arc::new(Mutex::new(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .with_context(|| format!("ログファイル {} を開けません", p.display()))?,
+            )))
+        }
+        None => None,
+    };
+    struct Tee(Option<Arc<Mutex<File>>>);
+    impl Tee {
+        fn with_file(&self, op: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+            match &self.0 {
+                None => Ok(()),
+                Some(f) => op(&mut *f
+                    .lock()
+                    .map_err(|_| io::Error::other("ログファイルのロックに失敗しました"))?),
+            }
+        }
+    }
+    impl Write for Tee {
+        // 片方が失敗しても、もう片方には書く（標準エラー出力が閉じても、ログファイルには残す）
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let err = io::stderr().write_all(buf);
+            let file = self.with_file(|f| f.write_all(buf));
+            err.and(file).map(|()| buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            let err = io::stderr().flush();
+            let file = self.with_file(|f| f.flush());
+            err.and(file)
+        }
+    }
+    let ansi = file.is_none();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_target(false)
+        .with_ansi(ansi)
+        .with_writer(move || Tee(file.clone()))
+        .init();
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    init_logging(cli.log_file.as_ref())?;
+    // 失敗の理由もログに残す（長期稼働のデモで、ログファイルだけを見て原因を追えるように）
+    run(cli).inspect_err(|e| tracing::error!("{e:#}"))
+}
+
+fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Db {
             action: DbAction::Init,
@@ -313,13 +389,31 @@ fn main() -> Result<()> {
             retries,
             retry_secs,
             snapshot_levels,
+            resume,
+            force_running,
         } => {
             let db = Db::open(&cli.db)?;
+            if resume.is_some() && config.len() != 1 {
+                bail!(
+                    "--resume では --config を 1 つだけ指定してください（複数候補のデモの再開には対応していません）"
+                );
+            }
             let now = Timestamp(chrono::Utc::now().timestamp_millis());
-            let to = match until.as_deref() {
-                Some(u) => Timestamp::parse(u)?,
+            let to = match (until.as_deref(), resume) {
+                (Some(u), _) => Timestamp::parse(u)?,
+                // 再開で --until がなければ、元の実行の期間の終わりをそのまま使う
+                (None, Some(id)) => {
+                    let to: Option<i64> = db
+                        .conn()
+                        .query_row("SELECT data_to FROM runs WHERE run_id = ?1", [id], |r| {
+                            r.get(0)
+                        })
+                        .optional()?
+                        .flatten();
+                    Timestamp(to.with_context(|| format!("実行 {id} が見つかりません"))?)
+                }
                 // 期限なし（中断するまで）
-                None => now.plus_ms(100 * 366 * 86_400_000),
+                (None, None) => now.plus_ms(100 * 366 * 86_400_000),
             };
             let range = TimeRange::new(now, to)
                 .context("--until には現在より後の時刻を指定してください")?;
@@ -333,13 +427,17 @@ fn main() -> Result<()> {
             {
                 let stop = stop.clone();
                 ctrlc::set_handler(move || {
-                    eprintln!("中断の合図を受け取りました。次の区切りで終了します");
+                    tracing::info!("中断の合図を受け取りました。次の区切りで終了します");
                     stop.store(true, Ordering::SeqCst);
                 })
                 .context("Ctrl+C の受け付けを設定できません")?;
             }
-            eprintln!(
-                "デモ運用を開始します（{} {}、{}{}）。Ctrl+C で中断できます",
+            tracing::info!(
+                "デモ運用を{}（{} {}、{}{}）。Ctrl+C で中断できます",
+                match resume {
+                    Some(id) => format!("再開します（実行 {id}）"),
+                    None => "開始します".to_string(),
+                },
                 exchange,
                 interval.as_str(),
                 match until {
@@ -365,10 +463,31 @@ fn main() -> Result<()> {
             };
             if candidates.len() == 1 {
                 let c = &mut candidates[0];
-                let r = run_paper(&db, &catalog, c.strategy.as_mut(), &c.cfg, opts)?;
+                let r = match resume {
+                    Some(run_id) => resume_paper(
+                        &db,
+                        &catalog,
+                        c.strategy.as_mut(),
+                        &c.cfg,
+                        opts,
+                        ResumeOptions {
+                            run_id,
+                            force_running,
+                        },
+                    )?,
+                    None => run_paper(&db, &catalog, c.strategy.as_mut(), &c.cfg, opts)?,
+                };
                 println!(
-                    "実行 {} を {} で終えました（判断 {} 回、足が揃わず見送り {} 回）\n",
-                    r.run_id, r.status, r.ticks, r.skipped
+                    "実行 {} を {} で終えました（判断 {} 回、足が揃わず見送り {} 回{}）\n",
+                    r.run_id,
+                    r.status,
+                    r.ticks,
+                    r.skipped,
+                    if resume.is_some() {
+                        format!("、中断していた間に処理しなかった判断時刻 {} 回", r.missed)
+                    } else {
+                        String::new()
+                    }
                 );
                 print!("{}", report::summary(db.conn(), r.run_id)?);
             } else {
@@ -630,7 +749,7 @@ fn load_candidate(path: &PathBuf, what: &str) -> Result<(String, RunConfig, Box<
             if p["deposits"] == "stop"
                 && let Some(from) = p["from"].as_str().and_then(|f| Timestamp::parse(f).ok())
             {
-                eprintln!(
+                tracing::warn!(
                     "{}（{}）",
                     crypto_analyzer::engine::deposit_stop_notice(
                         i,

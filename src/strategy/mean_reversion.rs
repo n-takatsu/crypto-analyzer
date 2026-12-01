@@ -98,6 +98,16 @@ impl Strategy for MeanReversion {
         self.p.lookback + 1
     }
 
+    fn state(&self) -> Value {
+        json!({ "held": self.held })
+    }
+
+    fn restore_state(&mut self, v: &Value) -> Result<()> {
+        self.held = serde_json::from_value(v["held"].clone())
+            .map_err(|e| Error::Invalid(format!("逆張りの状態を読めません: {e}")))?;
+        Ok(())
+    }
+
     fn decide(
         &mut self,
         market: &MarketView,
@@ -196,6 +206,20 @@ mod tests {
 
     use super::*;
     use crate::domain::{Candle, Timestamp, dec};
+
+    #[test]
+    fn held_count_round_trips() {
+        let p = MeanReversionParams {
+            lookback: 3,
+            entry_drop: dec("0.1"),
+            max_hold_bars: 5,
+        };
+        let mut a = MeanReversion::new(p.clone()).unwrap();
+        a.held = Some(("ETH".into(), 3));
+        let mut b = MeanReversion::new(p).unwrap();
+        b.restore_state(&a.state()).unwrap();
+        assert_eq!(b.held, Some(("ETH".into(), 3)));
+    }
 
     fn bars(closes: &[&str]) -> Vec<Candle> {
         closes

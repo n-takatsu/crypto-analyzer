@@ -33,6 +33,8 @@ pub struct RunRecord<'a> {
     pub market_events_digest: Option<String>,
     /// 税額の見込みに使う税率（`runs.tax_json`、#22）。
     pub tax_json: Option<String>,
+    /// 実行の開始時の条件の要約値（`runs.conditions_digest`、#17）。
+    pub conditions_digest: Option<String>,
     pub initial_jpy: Decimal,
     pub code_version: Option<&'a str>,
     pub data_from: Timestamp,
@@ -49,9 +51,10 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
         "INSERT INTO runs (mode, exchange, watchlist_id, strategy, params_json, fee_mode, fee_exchange,
                            fee_override_json, exec_model_json, sweep_json, initial_jpy, code_version,
                            data_from, data_to, split_role, parent_run_id, started_at, status, note, yield_json,
-                           event_rule_json, anomaly_rule_json, interval, market_events_digest, tax_json)
+                           event_rule_json, anomaly_rule_json, interval, market_events_digest, tax_json,
+                           conditions_digest)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18, ?19,
-                 ?20, ?21, ?22, ?23, ?24)",
+                 ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             r.mode,
             r.exchange,
@@ -77,6 +80,7 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
             r.interval,
             r.market_events_digest,
             r.tax_json,
+            r.conditions_digest,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -126,6 +130,103 @@ pub fn finish_run(conn: &Connection, run_id: i64, status: &str) -> Result<()> {
     conn.execute(
         "UPDATE runs SET status = ?2, finished_at = ?3 WHERE run_id = ?1",
         params![run_id, status, chrono::Utc::now().timestamp_millis()],
+    )?;
+    Ok(())
+}
+
+/// 中断した実行を再開する（#17）。デモの実行が `aborted`・`failed`（`allow_running` なら `running` も）のときだけ、
+/// 状態を `running` に戻し、期間の終わりを置き換える。確認と更新を 1 つの文で行うので、同じ実行を 2 つのプロセスが
+/// ほぼ同時に再開しようとしても、先に更新した方だけが `true` になる。
+/// `checkpoint_ts` は再開の前に読んだ状態の写しの時刻。写しがその後に書き換わっていれば（別のプロセスが先に
+/// 再開して進めた場合）、更新せずに `false` を返す。
+pub fn resume_run(
+    conn: &Connection,
+    run_id: i64,
+    data_to: Timestamp,
+    allow_running: bool,
+    checkpoint_ts: Timestamp,
+) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE runs SET status = 'running', finished_at = NULL, failure_reason = NULL, data_to = ?2
+         WHERE run_id = ?1 AND mode = 'paper'
+           AND (status IN ('aborted', 'failed') OR (?3 AND status = 'running'))
+           AND EXISTS (SELECT 1 FROM run_checkpoints c WHERE c.run_id = ?1 AND c.ts = ?4)",
+        params![run_id, data_to.ms(), allow_running, checkpoint_ts.ms()],
+    )?;
+    Ok(n == 1)
+}
+
+/// 中断した区間を記録する（#17）。
+pub fn insert_gap(
+    conn: &Connection,
+    run_id: i64,
+    gap_from: Timestamp,
+    gap_to: Timestamp,
+    missed: usize,
+    notes: &[String],
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO run_gaps (run_id, gap_from, gap_to, missed, notes_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            run_id,
+            gap_from.ms(),
+            gap_to.ms(),
+            missed as i64,
+            serde_json::to_string(notes).unwrap_or_else(|_| "[]".into())
+        ],
+    )?;
+    Ok(())
+}
+
+/// 再開の履歴（#17）。
+pub struct ResumeRecord<'a> {
+    pub checkpoint_ts: Timestamp,
+    pub prev_status: &'a str,
+    pub prev_failure_reason: Option<&'a str>,
+    pub code_version: Option<&'a str>,
+    pub conditions_digest: Option<&'a str>,
+    pub warnings: &'a [String],
+}
+
+pub fn insert_resume(conn: &Connection, run_id: i64, r: &ResumeRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO run_resumes (run_id, resumed_at, checkpoint_ts, prev_status, prev_failure_reason,
+                                  code_version, conditions_digest, warnings_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            run_id,
+            chrono::Utc::now().timestamp_millis(),
+            r.checkpoint_ts.ms(),
+            r.prev_status,
+            r.prev_failure_reason,
+            r.code_version,
+            r.conditions_digest,
+            serde_json::to_string(r.warnings).unwrap_or_else(|_| "[]".into())
+        ],
+    )?;
+    Ok(())
+}
+
+/// 実行を失敗として終え、理由を残す（#17）。
+pub fn fail_run(conn: &Connection, run_id: i64, reason: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE runs SET status = 'failed', finished_at = ?2, failure_reason = ?3 WHERE run_id = ?1",
+        params![run_id, chrono::Utc::now().timestamp_millis(), reason],
+    )?;
+    Ok(())
+}
+
+/// デモの実行の状態の写しを保存する（#17。1 実行に 1 行で、判断時刻ごとに書き換える）。
+pub fn upsert_checkpoint(
+    conn: &Connection,
+    run_id: i64,
+    ts: Timestamp,
+    state_json: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO run_checkpoints (run_id, ts, state_json) VALUES (?1, ?2, ?3)
+         ON CONFLICT (run_id) DO UPDATE SET ts = excluded.ts, state_json = excluded.state_json",
+        params![run_id, ts.ms(), state_json],
     )?;
     Ok(())
 }

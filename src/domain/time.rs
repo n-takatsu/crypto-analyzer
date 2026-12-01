@@ -10,7 +10,9 @@ pub const DAY_MS: i64 = 24 * HOUR_MS;
 const JST_OFFSET_SECS: i32 = 9 * 3600;
 
 /// UTC の UNIX ミリ秒。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Timestamp(pub i64);
 
 impl Timestamp {

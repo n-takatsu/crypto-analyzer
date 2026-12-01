@@ -198,8 +198,37 @@ impl Strategy for Phased {
         self.phases[0].strategy.set_deposit_origin(origin);
     }
 
+    fn skip_periods_before(&mut self, period: i64) {
+        // 入金の予定（積立）は最初の段階だけが持つ
+        self.phases[0].strategy.skip_periods_before(period);
+    }
+
     fn on_buy_result(&mut self, asset: &str, spent_jpy: Decimal) {
         self.cur().on_buy_result(asset, spent_jpy);
+    }
+
+    fn state(&self) -> Value {
+        json!({
+            "current": self.current,
+            "phases": self.phases.iter().map(|p| p.strategy.state()).collect::<Vec<_>>(),
+        })
+    }
+
+    fn restore_state(&mut self, v: &Value) -> Result<()> {
+        let current = v["current"]
+            .as_u64()
+            .map(|c| c as usize)
+            .filter(|c| *c < self.phases.len())
+            .ok_or_else(|| Error::Invalid("段階の状態（current）を読めません".into()))?;
+        let states = v["phases"]
+            .as_array()
+            .filter(|a| a.len() == self.phases.len())
+            .ok_or_else(|| Error::Invalid("段階の数が、保存した状態と合いません".into()))?;
+        for (p, s) in self.phases.iter_mut().zip(states) {
+            p.strategy.restore_state(s)?;
+        }
+        self.current = current;
+        Ok(())
     }
 
     fn current_phase(&self) -> Option<(usize, String)> {

@@ -171,7 +171,7 @@ pub struct Accumulate {
 }
 
 /// 結果を待っている購入。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Pending {
     prev_paid: i64,
     amount: Decimal,
@@ -257,6 +257,56 @@ impl Strategy for Accumulate {
 
     fn set_deposit_origin(&mut self, origin: Timestamp) {
         self.reset(origin);
+    }
+
+    fn skip_periods_before(&mut self, period: i64) {
+        for paid in self.paid_through.values_mut() {
+            *paid = (*paid).max(period - 1);
+        }
+        // 見送った期間の持ち越し（一部だけ約定した残り）も、まとめて買わないように捨てる
+        self.carry.clear();
+        self.pending.clear();
+    }
+
+    fn state(&self) -> serde_json::Value {
+        let anchor_day = match self.p.period {
+            Period::Days { anchor_day, .. } => Some(anchor_day),
+            Period::Weekly => None,
+        };
+        json!({
+            "first_period": self.first_period,
+            "anchor_day": anchor_day,
+            "paid_through": self.paid_through,
+            "pending": self.pending,
+            "carry": self.carry,
+        })
+    }
+
+    fn restore_state(&mut self, v: &serde_json::Value) -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct S {
+            first_period: i64,
+            anchor_day: Option<i64>,
+            paid_through: HashMap<Asset, i64>,
+            pending: HashMap<Asset, Pending>,
+            carry: HashMap<Asset, Decimal>,
+        }
+        let s: S = serde_json::from_value(v.clone())
+            .map_err(|e| Error::Invalid(format!("積立の状態を読めません: {e}")))?;
+        match (&mut self.p.period, s.anchor_day) {
+            (Period::Days { anchor_day, .. }, Some(a)) => *anchor_day = a,
+            (Period::Weekly, None) => {}
+            _ => {
+                return Err(Error::Invalid(
+                    "積立の期間の設定が、保存した状態と合いません".into(),
+                ));
+            }
+        }
+        self.first_period = s.first_period;
+        self.paid_through = s.paid_through;
+        self.pending = s.pending;
+        self.carry = s.carry;
+        Ok(())
     }
 
     fn on_buy_result(&mut self, asset: &str, spent_jpy: Decimal) {
@@ -388,6 +438,53 @@ impl Strategy for Accumulate {
 mod tests {
     use super::*;
     use crate::domain::{Candle, dec};
+
+    /// 再開（#17）: 保存した状態を新しく作った戦略に戻すと、期間の起点・購入済みの期間・持ち越しが一致する。
+    #[test]
+    fn state_round_trips_into_a_new_instance() {
+        let p = AccumulateParams {
+            period: Period::Days {
+                days: 3,
+                anchor_day: 0,
+            },
+            budget_jpy: dec("9000"),
+            targets: vec![("BTC".into(), dec("0.5")), ("ETH".into(), dec("0.5"))],
+            lookback: 2,
+            delay_rise: None,
+            buy_below_mean: false,
+        };
+        let from = Timestamp::parse("2024-01-01").unwrap();
+        let mut a = Accumulate::new(p.clone(), Interval::Day1, from).unwrap();
+        a.set_deposit_origin(Timestamp::parse("2024-02-10").unwrap());
+        a.paid_through.insert("BTC".into(), a.first_period + 2);
+        a.carry.insert("ETH".into(), dec("12.5"));
+        a.pending.insert(
+            "ETH".into(),
+            Pending {
+                prev_paid: a.first_period,
+                amount: dec("4500"),
+                prev_carry: dec("1"),
+            },
+        );
+        let state = a.state();
+        let mut b = Accumulate::new(p, Interval::Day1, from).unwrap();
+        assert_ne!(b.params(), a.params(), "起点の違う新しい戦略");
+        b.restore_state(&state).unwrap();
+        assert_eq!(b.params(), a.params());
+        assert_eq!(b.state(), state);
+        assert_eq!(b.deposit_plan(), a.deposit_plan());
+        // 期間の種類が違う状態は戻せない
+        let mut w = Accumulate::new(
+            AccumulateParams {
+                period: Period::Weekly,
+                ..a.p.clone()
+            },
+            Interval::Day1,
+            from,
+        )
+        .unwrap();
+        assert!(w.restore_state(&state).is_err());
+    }
 
     #[test]
     fn weekly_periods_start_on_jst_monday() {

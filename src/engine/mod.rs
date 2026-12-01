@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use rust_decimal::Decimal;
 use serde_json::json;
 
@@ -84,6 +84,38 @@ pub struct RunResult {
     pub skipped: usize,
     /// 実行の最終状態（`finished` または `aborted`）。
     pub status: &'static str,
+    /// 再開した実行で、中断していた間に処理しなかった判断時刻の数（後から埋めない、#17）。
+    pub missed: usize,
+}
+
+/// 中断したデモの実行の再開（#17）。
+#[derive(Debug, Clone, Copy)]
+pub struct ResumeOptions {
+    pub run_id: i64,
+    /// `running` のまま残った実行（停電・強制終了など）も再開する。二重に動かしていないことは利用者が確かめる。
+    pub force_running: bool,
+}
+
+/// 実行の状態の写し（`run_checkpoints.state_json`、#17）。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkpoint {
+    ts: Timestamp,
+    portfolio: Portfolio,
+    benches: Vec<BenchCheckpoint>,
+    /// 入金の予定が有効か（積立で、切替で入金をやめていない）。
+    deposit_active: bool,
+    deposited_through: Option<i64>,
+    deposited_jpy: Decimal,
+    phase: PhaseState,
+    strategy: serde_json::Value,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BenchCheckpoint {
+    name: String,
+    pending: Vec<(Asset, Decimal)>,
+    resolve: Option<(String, Decimal)>,
+    portfolio: Portfolio,
 }
 
 /// デモ執行（paper モード）の設定（docs/architecture.md §6）。
@@ -192,12 +224,36 @@ pub fn run_backtest(
 /// バックテストと同じ実行ループで、時刻源・執行・データの取り直しだけを差し替える。
 /// 約定は公開 API の板で模擬し（`PaperExecutor`）、約定の瞬間の板を `book_snapshots` に記録する。
 /// 比較基準は仮想の保有なので、最新の終値に約定モデルを当てて評価する。
+/// 中断したデモの実行を、同じ実行 ID のまま続ける（#17）。状態は判断時刻ごとに保存した写しから戻す。
+/// 中断していた間の判断時刻は後から埋めない（`RunResult::missed` に数を返す）。
+pub fn resume_paper(
+    db: &Db,
+    catalog: &Catalog,
+    strategy: &mut dyn Strategy,
+    cfg: &RunConfig,
+    opts: PaperOptions<'_>,
+    resume: ResumeOptions,
+) -> Result<RunResult> {
+    paper_inner(db, catalog, strategy, cfg, opts, Some(resume))
+}
+
 pub fn run_paper(
     db: &Db,
     catalog: &Catalog,
     strategy: &mut dyn Strategy,
     cfg: &RunConfig,
+    opts: PaperOptions<'_>,
+) -> Result<RunResult> {
+    paper_inner(db, catalog, strategy, cfg, opts, None)
+}
+
+fn paper_inner(
+    db: &Db,
+    catalog: &Catalog,
+    strategy: &mut dyn Strategy,
+    cfg: &RunConfig,
     mut opts: PaperOptions<'_>,
+    resume: Option<ResumeOptions>,
 ) -> Result<RunResult> {
     validate(cfg)?;
     if cfg.split_role.is_some() || cfg.parent_run_id.is_some() {
@@ -232,6 +288,9 @@ pub fn run_paper(
     executor.snapshot_levels = opts.snapshot_levels;
     let mut runner = Runner::prepare(db.conn(), catalog, strategy, cfg, false)?;
     runner.executor = Box::new(executor);
+    if let Some(r) = resume {
+        runner.restore(r)?;
+    }
     runner.run(Some(opts))
 }
 
@@ -468,10 +527,92 @@ struct Runner<'a> {
     deposit_origin: Option<Timestamp>,
     /// 段階の切替（#23）の状態。
     phase: PhaseState,
+    /// 再開した実行（#17）なら、状態の写しを取った判断時刻。
+    resumed_from: Option<Timestamp>,
+    /// 再開で `running` のまま残った実行も受け付けるか（`--force-running`）。
+    resume_force: bool,
+    /// 再開して最初に処理する判断時刻で記録する、中断した区間（写しの時刻・処理しなかった判断時刻の数・説明）。
+    pending_gap: Option<(Timestamp, usize, Vec<String>)>,
+    /// 実行の条件（手数料・送金手数料・利回りサービス・銘柄と上場廃止の記録・銘柄リスト）の要約値（#17）。
+    conditions_digest: Option<String>,
+    /// 再開の履歴に残す内容（前の状態・失敗の理由・元の実行との違いの警告）。
+    resume_note: Option<(String, Option<String>, Vec<String>)>,
+}
+
+/// 実行の条件（手数料・送金手数料・利回りサービス・銘柄と上場廃止の記録・銘柄リスト）の要約値（#17）。
+/// 再開したときに、元の実行から条件が変わったかを知らせるために使う（市場イベントは `market_events_digest`）。
+fn conditions_digest(
+    conn: &Connection,
+    exchange: &str,
+    fee_exchange: Option<&str>,
+    watchlist_id: i64,
+) -> Result<String> {
+    let queries: [(&str, bool); 6] = [
+        (
+            "SELECT * FROM fee_schedules WHERE exchange = ?1 ORDER BY 1",
+            true,
+        ),
+        (
+            "SELECT * FROM withdrawal_fees WHERE exchange = ?1 ORDER BY 1",
+            true,
+        ),
+        (
+            "SELECT * FROM yield_programs WHERE exchange = ?1 ORDER BY 1",
+            true,
+        ),
+        (
+            "SELECT * FROM instruments WHERE exchange = ?1 ORDER BY 1, 2",
+            true,
+        ),
+        (
+            "SELECT * FROM instrument_events WHERE exchange = ?1 ORDER BY 1",
+            true,
+        ),
+        (
+            "SELECT * FROM watchlist_members WHERE watchlist_id = ?1 ORDER BY 1, 2, 3",
+            false,
+        ),
+    ];
+    let mut text = String::new();
+    for (sql, by_exchange) in queries {
+        let mut stmt = conn.prepare(sql)?;
+        let cols = stmt.column_count();
+        let mut rows = if by_exchange {
+            stmt.query([exchange])?
+        } else {
+            stmt.query([watchlist_id])?
+        };
+        while let Some(row) = rows.next()? {
+            for i in 0..cols {
+                text.push_str(&format!("{:?}|", row.get_ref(i)?));
+            }
+            text.push('\n');
+        }
+        text.push_str("--\n");
+    }
+    // 手数料を別の取引所の履歴で当てる設定なら、その取引所の手数料の履歴も含める
+    if let Some(fx) = fee_exchange.filter(|f| *f != exchange) {
+        let mut stmt =
+            conn.prepare("SELECT * FROM fee_schedules WHERE exchange = ?1 ORDER BY 1")?;
+        let cols = stmt.column_count();
+        let mut rows = stmt.query([fx])?;
+        while let Some(row) = rows.next()? {
+            for k in 0..cols {
+                text.push_str(&format!("{:?}|", row.get_ref(k)?));
+            }
+            text.push('\n');
+        }
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(format!("{h:016x}"))
 }
 
 /// 段階の切替の進み具合（#23）。切り替えるたびに初めに戻す（`started` を除く）。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct PhaseState {
     /// 最初の段階の始まりを記録したか。
     started: bool,
@@ -688,6 +829,19 @@ impl<'a> Runner<'a> {
             deposited_jpy: cfg.initial_jpy,
             deposit_origin: None,
             phase: PhaseState::default(),
+            resumed_from: None,
+            resume_force: false,
+            pending_gap: None,
+            conditions_digest: Some(conditions_digest(
+                conn,
+                &cfg.exchange,
+                match &cfg.fee {
+                    FeeMode::Historical { fee_exchange } => fee_exchange.as_deref(),
+                    FeeMode::Fixed { .. } => None,
+                },
+                watchlist_id,
+            )?),
+            resume_note: None,
         })
     }
 
@@ -697,10 +851,48 @@ impl<'a> Runner<'a> {
             None => Box::new(HistoricalClock::new(self.ticks.clone())),
             Some(opts) => self.make_clock(opts)?,
         };
-        self.start(paper.is_some())?;
+        match self.resumed_from {
+            None => self.start(paper.is_some())?,
+            Some(_) => {
+                // 状態の確認と running への切り替えを 1 回の更新で行う（同じ実行の二重の再開を防ぐ）。
+                // 再開の履歴の記録と同じトランザクションにし、片方だけが残らないようにする
+                let tx = self.conn.unchecked_transaction()?;
+                if !recorder::resume_run(
+                    self.conn,
+                    self.run_id,
+                    self.cfg.range.to,
+                    self.resume_force,
+                    self.resumed_from.unwrap_or(Timestamp(i64::MIN)),
+                )? {
+                    return Err(Error::Invalid(format!(
+                        "実行 {} の状態が変わったため再開できません（別のプロセスが先に再開した可能性があります）",
+                        self.run_id
+                    )));
+                }
+                if let Some((prev_status, prev_failure, warnings)) = self.resume_note.take() {
+                    for w in &warnings {
+                        tracing::warn!(run_id = self.run_id, "{w}");
+                    }
+                    recorder::insert_resume(
+                        self.conn,
+                        self.run_id,
+                        &recorder::ResumeRecord {
+                            checkpoint_ts: self.resumed_from.unwrap_or(Timestamp(0)),
+                            prev_status: &prev_status,
+                            prev_failure_reason: prev_failure.as_deref(),
+                            code_version: self.cfg.code_version.as_deref(),
+                            conditions_digest: self.conditions_digest.as_deref(),
+                            warnings: &warnings,
+                        },
+                    )?;
+                }
+                tx.commit()?;
+            }
+        }
 
         let conn = self.conn;
-        let (mut ticks, mut skipped) = (0usize, 0usize);
+        let (mut ticks, mut skipped, mut missed) = (0usize, 0usize, 0usize);
+        let mut first = true;
         let stopped = |p: &Option<PaperOptions<'a>>| {
             p.as_ref().is_some_and(|o| o.stop.load(Ordering::SeqCst))
         };
@@ -708,10 +900,14 @@ impl<'a> Runner<'a> {
             if stopped(&paper) {
                 break;
             }
+            // 再開した実行: 写しを取った判断時刻以前は処理しない（記録済みの判断を繰り返さない）
+            if self.resumed_from.is_some_and(|from| t <= from) {
+                continue;
+            }
             // 設定の期間より後の判断時刻は扱わない（期間内の銘柄しか準備していないため）。
             // 実時間の時刻源はこの時刻を返さない。外から渡された時刻源でも同じ扱いにする
             if paper.is_some() && t > self.cfg.range.to {
-                eprintln!(
+                tracing::info!(
                     "{} は設定の期間（{} まで）より後のため、ここで終えます",
                     t.to_jst_string(),
                     self.cfg.range.to.to_jst_string()
@@ -725,7 +921,7 @@ impl<'a> Runner<'a> {
                     Ok(DataStatus::Stopped) => break,
                     Ok(DataStatus::Missing) => {
                         skipped += 1;
-                        eprintln!(
+                        tracing::warn!(
                             "{} の足が揃わないため、この判断時刻を見送ります",
                             t.to_jst_string()
                         );
@@ -736,6 +932,30 @@ impl<'a> Runner<'a> {
                 if stopped(&paper) {
                     break;
                 }
+            }
+            // 中断していた間の判断時刻は後から埋めず、数だけ示す（#17）。足が揃って実際に処理する
+            // 最初の判断時刻で確定する（足が揃わず見送った判断時刻も、処理しなかった数に含める）
+            if std::mem::take(&mut first)
+                && let Some(from) = self.resumed_from
+            {
+                let iv = self.cfg.interval.duration_ms();
+                missed = usize::try_from(((t.ms() - from.ms()) / iv - 1).max(0)).unwrap_or(0);
+                // 中断した区間は、その判断時刻の処理と同じトランザクションで記録する
+                if missed > 0 {
+                    let mut notes = self.skip_gap_periods(from, t);
+                    notes.extend(self.gap_notes(from, t));
+                    for n in &notes {
+                        tracing::warn!(run_id = self.run_id, "{n}");
+                    }
+                    self.pending_gap = Some((from, missed, notes));
+                }
+                tracing::info!(
+                    run_id = self.run_id,
+                    "実行 {} を {} から再開します（中断していた間の判断時刻 {} 回は処理しません）",
+                    self.run_id,
+                    t.to_jst_string(),
+                    missed
+                );
             }
             match self.process_tick(t, paper.as_ref().map(|o| o.stop.as_ref())) {
                 Ok(TickOutcome::Done) => {}
@@ -762,6 +982,7 @@ impl<'a> Runner<'a> {
             ticks,
             skipped,
             status,
+            missed,
         })
     }
 
@@ -782,7 +1003,7 @@ impl<'a> Runner<'a> {
                     match self.refresh(opts.candles, now) {
                         Ok(()) => break,
                         Err(e) if is_retryable(&e) && attempt < opts.retries => {
-                            eprintln!("起動時の足の取得に失敗しました（{e}）。再試行します");
+                            tracing::warn!("起動時の足の取得に失敗しました（{e}）。再試行します");
                             attempt += 1;
                             if !sleep_unless_stopped(opts.retry_wait, &opts.stop) {
                                 return Err(Error::Invalid("起動中に中断しました".into()));
@@ -813,8 +1034,8 @@ impl<'a> Runner<'a> {
         })
     }
 
-    /// 実行を登録する（`runs`・比較基準・市場イベントの写し）。
-    fn start(&mut self, paper: bool) -> Result<()> {
+    /// 実行の記録（`runs` の 1 行）を設定から作る。新しく登録するときと、再開の照合（#17）で使う。
+    fn run_record(&self, paper: bool) -> RunRecord<'_> {
         let (fee_mode, fee_exchange, fee_override) = match &self.cfg.fee {
             FeeMode::Historical { fee_exchange } => ("historical", fee_exchange.as_deref(), None),
             FeeMode::Fixed { maker, taker } => (
@@ -826,46 +1047,48 @@ impl<'a> Runner<'a> {
                 ),
             ),
         };
-        let params = self.strategy.params().to_string();
+        RunRecord {
+            mode: if paper { "paper" } else { "backtest" },
+            exchange: &self.cfg.exchange,
+            watchlist_id: Some(self.watchlist_id),
+            strategy: self.strategy.name(),
+            params_json: self.strategy.params().to_string(),
+            fee_mode,
+            fee_exchange,
+            fee_override_json: fee_override,
+            exec_model_json: self.cfg.exec_model.to_json().to_string(),
+            sweep_json: self.cfg.sweep.as_ref().map(|s| s.to_json().to_string()),
+            yield_json: self.cfg.yield_cfg.as_ref().map(|y| y.to_json().to_string()),
+            event_rule_json: self
+                .cfg
+                .event_rule
+                .as_ref()
+                .map(|r| r.to_json().to_string()),
+            anomaly_rule_json: self
+                .cfg
+                .anomaly_rule
+                .as_ref()
+                .map(|r| r.to_json().to_string()),
+            market_events_digest: crate::catalog::market_events_digest(
+                self.catalog.market_events(),
+            ),
+            tax_json: self.cfg.tax.as_ref().map(|x| x.to_json().to_string()),
+            conditions_digest: self.conditions_digest.clone(),
+            initial_jpy: self.cfg.initial_jpy,
+            code_version: self.cfg.code_version.as_deref(),
+            data_from: self.cfg.range.from,
+            data_to: self.cfg.range.to,
+            interval: self.cfg.interval.as_str(),
+            split_role: self.cfg.split_role.as_deref(),
+            parent_run_id: self.cfg.parent_run_id,
+            note: self.cfg.note.as_deref(),
+        }
+    }
+
+    /// 実行を登録する（`runs`・比較基準・市場イベントの写し）。
+    fn start(&mut self, paper: bool) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        self.run_id = recorder::insert_run(
-            &tx,
-            &RunRecord {
-                mode: if paper { "paper" } else { "backtest" },
-                exchange: &self.cfg.exchange,
-                watchlist_id: Some(self.watchlist_id),
-                strategy: self.strategy.name(),
-                params_json: params,
-                fee_mode,
-                fee_exchange,
-                fee_override_json: fee_override,
-                exec_model_json: self.cfg.exec_model.to_json().to_string(),
-                sweep_json: self.cfg.sweep.as_ref().map(|s| s.to_json().to_string()),
-                yield_json: self.cfg.yield_cfg.as_ref().map(|y| y.to_json().to_string()),
-                event_rule_json: self
-                    .cfg
-                    .event_rule
-                    .as_ref()
-                    .map(|r| r.to_json().to_string()),
-                anomaly_rule_json: self
-                    .cfg
-                    .anomaly_rule
-                    .as_ref()
-                    .map(|r| r.to_json().to_string()),
-                market_events_digest: crate::catalog::market_events_digest(
-                    self.catalog.market_events(),
-                ),
-                tax_json: self.cfg.tax.as_ref().map(|x| x.to_json().to_string()),
-                initial_jpy: self.cfg.initial_jpy,
-                code_version: self.cfg.code_version.as_deref(),
-                data_from: self.cfg.range.from,
-                data_to: self.cfg.range.to,
-                interval: self.cfg.interval.as_str(),
-                split_role: self.cfg.split_role.as_deref(),
-                parent_run_id: self.cfg.parent_run_id,
-                note: self.cfg.note.as_deref(),
-            },
-        )?;
+        self.run_id = recorder::insert_run(&tx, &self.run_record(paper))?;
         for b in &self.benches {
             recorder::insert_benchmark(&tx, self.run_id, &b.name, &json!({ "spec": b.name }))?;
         }
@@ -907,7 +1130,7 @@ impl<'a> Runner<'a> {
 
     /// tick の失敗を記録し、返すエラーを作る。
     fn fail(&self, t: Timestamp, e: Error) -> Error {
-        match recorder::finish_run(self.conn, self.run_id, "failed") {
+        match recorder::fail_run(self.conn, self.run_id, &e.to_string()) {
             Ok(()) => e,
             Err(update) => Error::Invalid(format!(
                 "実行 {} の tick {} が失敗しました（{e}）。さらに状態を failed に更新できませんでした（{update}）",
@@ -970,7 +1193,7 @@ impl<'a> Runner<'a> {
             let mut candles = match src.fetch(&pair, iv, TimeRange::new(from, t.plus_ms(1))?) {
                 Ok(c) => c,
                 Err(e) if asset != BTC && is_retryable(&e) => {
-                    eprintln!(
+                    tracing::warn!(
                         "{asset} の足の取得に失敗しました（{e}）。この判断時刻では古い足のまま扱います"
                     );
                     continue;
@@ -989,7 +1212,7 @@ impl<'a> Runner<'a> {
                 let mut more = match src.fetch(&pair, iv, TimeRange::new(wider, t.plus_ms(1))?) {
                     Ok(c) => c,
                     Err(e) if is_retryable(&e) => {
-                        eprintln!(
+                        tracing::warn!(
                             "{asset} の古い足の取得に失敗しました（{e}）。取得できた分で判断します"
                         );
                         break;
@@ -1071,7 +1294,7 @@ impl<'a> Runner<'a> {
                         return Ok(DataStatus::Ready);
                     }
                 }
-                Err(e) if is_retryable(&e) => eprintln!(
+                Err(e) if is_retryable(&e) => tracing::warn!(
                     "{} の足の取得に失敗しました（{e}）。再試行します",
                     t.to_jst_string()
                 ),
@@ -1474,6 +1697,335 @@ impl<'a> Runner<'a> {
                 b.portfolio.hot_value(&prices),
             )?;
         }
+        // 8. デモでは、再開に使う状態の写しを同じトランザクションで保存する（#17）。
+        //    再開して最初に処理した判断時刻なら、中断した区間も記録する
+        if let Some((from, missed, notes)) = self.pending_gap.take() {
+            recorder::insert_gap(self.conn, self.run_id, from, t, missed, &notes)?;
+        }
+        if self.paper {
+            let state = serde_json::to_string(&self.checkpoint(t))
+                .map_err(|e| Error::Invalid(format!("状態の写しを作れません: {e}")))?;
+            recorder::upsert_checkpoint(self.conn, self.run_id, t, &state)?;
+        }
+        Ok(())
+    }
+
+    /// デモを再開したとき、中断中に始まった積立の期間の分をまとめて入金・購入しない（#17）。
+    /// 入金と購入は再開した判断時刻の期間の 1 回分だけにし、それより前のまだの期間は見送る
+    /// （比較基準にも入金しない）。見送った期間があれば、その説明を返す。
+    fn skip_gap_periods(&mut self, from: Timestamp, t: Timestamp) -> Vec<String> {
+        let (Some(plan), Some(through)) = (&self.deposit, self.deposited_through) else {
+            return Vec::new();
+        };
+        let cur = plan.period.index(t);
+        // 中断が同じ期間の中で終わっていれば、見送るものはない
+        if cur <= plan.period.index(from) {
+            return Vec::new();
+        }
+        let skipped = cur - 1 - through;
+        // 購入は、期限を過ぎて買えていない期間も含めて、再開した期間より前を見送る
+        self.strategy.skip_periods_before(cur);
+        if skipped <= 0 {
+            return Vec::new();
+        }
+        self.deposited_through = Some(cur - 1);
+        vec![format!(
+            "中断中に始まった積立の期間 {} 回のうち、入金と購入は再開した期間の 1 回分だけ行い、残り {skipped} 回分は見送りました（まとめて入金・購入しない）",
+            skipped + 1
+        )]
+    }
+
+    /// 中断した区間（`from` の後から `t` まで）に期限を迎えたものの説明（#17）。
+    fn gap_notes(&self, from: Timestamp, t: Timestamp) -> Vec<String> {
+        let mut notes = Vec::new();
+        if let Some(rule) = self.strategy.next_switch()
+            && rule.from > from
+            && rule.from <= t
+        {
+            notes.push(format!(
+                "中断中に段階 {}（{}）への切替の予定日 {} が来ました。再開した判断時刻で延期の条件を見て切り替えます",
+                rule.to_index + 1,
+                self.phase_name(rule.to_index),
+                rule.from.to_jst_string()
+            ));
+        }
+        notes
+    }
+
+    fn checkpoint(&self, t: Timestamp) -> Checkpoint {
+        Checkpoint {
+            ts: t,
+            portfolio: self.portfolio.clone(),
+            benches: self
+                .benches
+                .iter()
+                .map(|b| BenchCheckpoint {
+                    name: b.name.clone(),
+                    pending: b.pending.clone(),
+                    resolve: b.resolve.clone(),
+                    portfolio: b.portfolio.clone(),
+                })
+                .collect(),
+            deposit_active: self.deposit.is_some(),
+            deposited_through: self.deposited_through,
+            deposited_jpy: self.deposited_jpy,
+            phase: self.phase_copy(),
+            strategy: self.strategy.state(),
+        }
+    }
+
+    fn phase_copy(&self) -> PhaseState {
+        PhaseState {
+            started: self.phase.started,
+            due: self.phase.due,
+            postponed_since: self.phase.postponed_since,
+            postponed_count: self.phase.postponed_count,
+            stop_notified: self.phase.stop_notified,
+        }
+    }
+
+    /// 中断した実行の状態を写しから戻す（#17）。実行の設定が元の実行と同じこと、写しが最後の残高の記録と
+    /// 一致することを確かめる。実行の状態は `run` で `running` に戻す。
+    fn restore(&mut self, opts: ResumeOptions) -> Result<()> {
+        let id = opts.run_id;
+        let row = self.conn.query_row(
+            "SELECT mode, status, parent_run_id, exchange, watchlist_id, strategy, params_json, fee_mode,
+                    fee_exchange, fee_override_json, exec_model_json, sweep_json, yield_json, event_rule_json,
+                    anomaly_rule_json, market_events_digest, tax_json, initial_jpy, interval, data_to
+             FROM runs WHERE run_id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    [r.get::<_, String>(0)?, r.get::<_, String>(1)?],
+                    r.get::<_, Option<i64>>(2)?,
+                    (
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, String>(10)?,
+                    ),
+                    [
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, Option<String>>(13)?,
+                        r.get::<_, Option<String>>(14)?,
+                        r.get::<_, Option<String>>(15)?,
+                        r.get::<_, Option<String>>(16)?,
+                    ],
+                    r.get::<_, String>(17)?,
+                    (r.get::<_, String>(18)?, r.get::<_, Option<i64>>(19)?),
+                ))
+            },
+        );
+        let ([mode, status], parent, head, opt, initial, (interval, data_to)) = match row {
+            Ok(r) => r,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err(Error::NotFound(format!("実行 {id}")));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if mode != "paper" {
+            return Err(Error::Invalid(format!(
+                "実行 {id} はデモの実行ではありません（{mode}）。再開できるのはデモの実行だけです"
+            )));
+        }
+        if parent.is_some() {
+            return Err(Error::Unsupported(format!(
+                "実行 {id} は複数パターンの比較の候補です（候補の再開には対応していません）"
+            )));
+        }
+        match status.as_str() {
+            "aborted" | "failed" => {}
+            "running" if opts.force_running => {}
+            "running" => {
+                return Err(Error::Invalid(format!(
+                    "実行 {id} は running のままです。別のプロセスで動いていないことを確かめたうえで、--force-running を付けてください"
+                )));
+            }
+            other => {
+                return Err(Error::Invalid(format!(
+                    "実行 {id} は {other} です。再開できるのは aborted・failed の実行です"
+                )));
+            }
+        }
+
+        // 写しを読み、戦略の状態を戻してから、設定を照合する（N 日ごとの期間の起点などがパラメータに入るため）
+        let (ts, state): (i64, String) = self
+            .conn
+            .query_row(
+                "SELECT ts, state_json FROM run_checkpoints WHERE run_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "実行 {id} には状態の写しがありません（判断時刻を 1 回も処理していないか、写しを保存しない版で記録した実行です）"
+                ))
+            })?;
+        let cp: Checkpoint = serde_json::from_str(&state)
+            .map_err(|e| Error::Invalid(format!("実行 {id} の状態の写しを読めません: {e}")))?;
+        if cp.ts.ms() != ts {
+            return Err(Error::Invalid(format!(
+                "実行 {id} の状態の写しの時刻が合いません"
+            )));
+        }
+        self.strategy.restore_state(&cp.strategy)?;
+
+        let want = self.run_record(true);
+        let mut diffs = Vec::new();
+        let (
+            exchange,
+            watchlist,
+            strategy,
+            params,
+            fee_mode,
+            fee_exchange,
+            fee_override,
+            exec_model,
+        ) = head;
+        let mut check = |name: &str, same: bool| {
+            if !same {
+                diffs.push(name.to_string());
+            }
+        };
+        check("取引所", exchange == want.exchange);
+        check("銘柄リスト", watchlist == want.watchlist_id);
+        check("戦略", strategy == want.strategy);
+        check("戦略のパラメータ", params == want.params_json);
+        check(
+            "手数料の当て方",
+            fee_mode == want.fee_mode
+                && fee_exchange.as_deref() == want.fee_exchange
+                && fee_override == want.fee_override_json,
+        );
+        check("約定モデル", exec_model == want.exec_model_json);
+        let [sweep, yld, event, anomaly, digest, tax] = opt;
+        check("利確分の移送", sweep == want.sweep_json);
+        check("利回りサービス", yld == want.yield_json);
+        check("予定イベントのルール", event == want.event_rule_json);
+        check("異常な値動きのルール", anomaly == want.anomaly_rule_json);
+        check("市場イベント", digest == want.market_events_digest);
+        check("税率", tax == want.tax_json);
+        check(
+            "元手",
+            crate::domain::parse_dec(&initial).ok() == Some(want.initial_jpy),
+        );
+        check("足の間隔", interval == want.interval);
+        let stored: BTreeSet<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT benchmark FROM benchmarks WHERE run_id = ?1")?;
+            stmt.query_map([id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let names: BTreeSet<String> = self.benches.iter().map(|b| b.name.clone()).collect();
+        check("比較基準", stored == names);
+        // 一括購入の比較基準は、元の期間の終わりまでの入金の予定で始めているため、期間の終わりを変えない
+        if names.iter().any(|b| b.starts_with("lump:")) && data_to != Some(self.cfg.range.to.ms()) {
+            diffs.push(
+                "期間の終わり（比較基準 lump: は元の期間の入金の予定で始めているため、--until を変えて再開できません）"
+                    .to_string(),
+            );
+        }
+        if !diffs.is_empty() {
+            return Err(Error::Invalid(format!(
+                "実行 {id} と設定が違うため再開できません（違う項目: {}）",
+                diffs.join("、")
+            )));
+        }
+
+        // 写しが最後の残高の記録と一致するか
+        type Last = (i64, String, String, String, String, String);
+        let last: Option<Last> = self
+            .conn
+            .query_row(
+                "SELECT ts, jpy_balance, holdings_json, locked_json, cold_btc, deposited_jpy
+                 FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts DESC LIMIT 1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).ok();
+        let dec = |s: &str| crate::domain::parse_dec(s).ok();
+        let matches = last
+            .as_ref()
+            .is_some_and(|(lts, jpy, holdings, locked, cold, deposited)| {
+                *lts == ts
+                    && dec(jpy) == Some(cp.portfolio.jpy)
+                    && parse(holdings) == Some(cp.portfolio.holdings_json())
+                    && parse(locked) == Some(cp.portfolio.locked_json())
+                    && dec(cold) == Some(cp.portfolio.cold_qty(BTC))
+                    && dec(deposited) == Some(cp.deposited_jpy)
+            });
+        if !matches {
+            return Err(Error::Invalid(format!(
+                "実行 {id} の状態の写しが、最後の残高の記録と一致しません（再開できません）"
+            )));
+        }
+        let mut by_name: HashMap<String, BenchCheckpoint> = cp
+            .benches
+            .into_iter()
+            .map(|b| (b.name.clone(), b))
+            .collect();
+        for b in &mut self.benches {
+            let c = by_name.remove(&b.name).ok_or_else(|| {
+                Error::Invalid(format!("比較基準 {} の状態の写しがありません", b.name))
+            })?;
+            b.pending = c.pending;
+            b.resolve = c.resolve;
+            b.portfolio = c.portfolio;
+        }
+        self.portfolio = cp.portfolio;
+        self.deposit = if cp.deposit_active {
+            self.strategy.deposit_plan()
+        } else {
+            None
+        };
+        self.deposited_through = cp.deposited_through;
+        self.deposited_jpy = cp.deposited_jpy;
+        self.phase = cp.phase;
+        // 元の実行との違い（プログラムの版・条件）は拒否せず、警告として再開の履歴に残す
+        let (stored_code, stored_conditions, failure): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = self.conn.query_row(
+            "SELECT code_version, conditions_digest, failure_reason FROM runs WHERE run_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let mut warnings = Vec::new();
+        if stored_code != self.cfg.code_version {
+            warnings.push(format!(
+                "プログラムの版が元の実行と違います（元: {}、今回: {}）。判断の規則が変わっている可能性があります",
+                stored_code.as_deref().unwrap_or("不明"),
+                self.cfg.code_version.as_deref().unwrap_or("不明")
+            ));
+        }
+        if stored_conditions != self.conditions_digest {
+            warnings.push(
+                "元の実行の開始時から、条件（手数料・送金手数料・利回りサービス・銘柄と上場廃止の記録・銘柄リスト）が変わっています。再開後は今の条件で判断します"
+                    .to_string(),
+            );
+        }
+        self.resume_note = Some((status.clone(), failure, warnings));
+        self.run_id = id;
+        self.resumed_from = Some(cp.ts);
+        self.resume_force = opts.force_running;
         Ok(())
     }
 
@@ -1617,7 +2169,7 @@ impl<'a> Runner<'a> {
             return;
         }
         self.phase.stop_notified = Some(rule.to_index);
-        eprintln!(
+        tracing::warn!(
             "{}",
             deposit_stop_notice(rule.to_index, &self.phase_name(rule.to_index), rule.from)
         );
@@ -2917,6 +3469,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
                 anomaly_rule_json: None,
                 market_events_digest: None,
                 tax_json: None,
+                conditions_digest: None,
                 initial_jpy: dec("20000"),
                 code_version: None,
                 data_from: cfg.range.from,
@@ -3080,6 +3633,7 @@ members = [
                 anomaly_rule_json: None,
                 market_events_digest: None,
                 tax_json: None,
+                conditions_digest: None,
                 initial_jpy: dec("10000"),
                 code_version: None,
                 data_from: cfg.range.from,

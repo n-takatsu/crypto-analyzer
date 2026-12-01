@@ -261,6 +261,8 @@ CREATE TABLE IF NOT EXISTS runs (
     anomaly_rule_json   TEXT,                   -- 異常な値動きの検出ルール。NULL なら使わない
     market_events_digest TEXT,                  -- 実行で使った市場イベントの写し（run_market_events）の要約値。イベントがなければ NULL
     tax_json            TEXT,                   -- 税額の見込みに使う税率（利用者が設定、#22）。NULL なら見込みを出さない
+    conditions_digest   TEXT,                   -- 実行の開始時の条件（手数料・送金手数料・利回りサービス・銘柄と上場廃止の記録・銘柄リスト）の要約値（#17。再開時の照合に使う）
+    failure_reason      TEXT,                   -- status が failed になった理由（#17）。再開すると消す（再開の履歴 run_resumes に残す）
     initial_jpy         TEXT NOT NULL,          -- 元手
     code_version        TEXT,                   -- git のコミットハッシュ
     data_from           INTEGER,                -- 対象期間（UTC ms）
@@ -529,6 +531,40 @@ CREATE TABLE IF NOT EXISTS phase_events (
     reason          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_phase_events_run_ts ON phase_events (run_id, ts);
+
+-- デモの実行の状態の写し（#17）。判断時刻ごとに、その判断時刻の記録と同じトランザクションで書き換える。
+-- 中断した実行の再開（paper --resume）に使う。保有・利回りサービスの口・比較基準・入金・段階・戦略の状態を持つ
+CREATE TABLE IF NOT EXISTS run_checkpoints (
+    run_id          INTEGER PRIMARY KEY REFERENCES runs(run_id),
+    ts              INTEGER NOT NULL,           -- 写しを取った判断時刻（equity_snapshots の最後の ts と同じ）
+    state_json      TEXT NOT NULL
+);
+
+-- デモの中断した区間（#17）。再開した実行で、中断していた間に処理しなかった判断時刻がある場合に記録する。
+-- 区間の中は戦略が判断していない（保有をそのまま持っていた）ため、分析の信頼性は Low として示す
+CREATE TABLE IF NOT EXISTS run_gaps (
+    gap_id          INTEGER PRIMARY KEY,
+    run_id          INTEGER NOT NULL REFERENCES runs(run_id),
+    gap_from        INTEGER NOT NULL,           -- 中断する前の最後の判断時刻（状態の写しの時刻）
+    gap_to          INTEGER NOT NULL,           -- 再開して最初に処理した判断時刻
+    missed          INTEGER NOT NULL CHECK (missed >= 1), -- 処理しなかった判断時刻の数
+    notes_json      TEXT NOT NULL DEFAULT '[]'  -- 中断中に期限を迎えたもの（積立の期間・段階の切替の予定日）の説明
+);
+CREATE INDEX IF NOT EXISTS idx_run_gaps_run ON run_gaps (run_id, gap_from);
+
+-- デモの再開の履歴（#17）。再開するたびに、前の状態・失敗の理由と、元の実行との違い（プログラムの版・条件）を記録する
+CREATE TABLE IF NOT EXISTS run_resumes (
+    resume_id           INTEGER PRIMARY KEY,
+    run_id              INTEGER NOT NULL REFERENCES runs(run_id),
+    resumed_at          INTEGER NOT NULL,       -- 再開した時刻（実時間）
+    checkpoint_ts       INTEGER NOT NULL,       -- 再開に使った状態の写しの判断時刻
+    prev_status         TEXT NOT NULL,          -- 再開する前の状態（aborted / failed / running）
+    prev_failure_reason TEXT,                   -- 再開する前の失敗の理由
+    code_version        TEXT,                   -- 再開したプログラムの版
+    conditions_digest   TEXT,                   -- 再開した時点の条件の要約値
+    warnings_json       TEXT NOT NULL DEFAULT '[]' -- 元の実行との違いの警告
+);
+CREATE INDEX IF NOT EXISTS idx_run_resumes_run ON run_resumes (run_id, resumed_at);
 
 -- 比較基準の評価額の推移
 CREATE TABLE IF NOT EXISTS benchmark_snapshots (

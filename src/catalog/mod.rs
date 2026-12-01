@@ -52,7 +52,7 @@ pub struct InstrumentInfo {
 }
 
 /// 利回りサービスの種類。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum YieldKind {
     Staking,
     Lending,
@@ -86,7 +86,7 @@ impl YieldKind {
 }
 
 /// 期間中の途中解約の条件。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum EarlyExit {
     None,
     Allowed,
@@ -95,7 +95,7 @@ pub enum EarlyExit {
 }
 
 /// 利回りサービスの条件（`yield_programs` の 1 行）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct YieldProgram {
     pub id: i64,
     pub exchange: ExchangeId,

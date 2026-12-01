@@ -332,6 +332,8 @@ pub struct RiskRow {
     pub postpone: Option<(u32, Decimal)>,
     /// 含み損で保有していた日の数（JST の日ごとの最後の記録、#23）。記録がなければ `None`。
     pub loss_days: Option<u64>,
+    /// デモの中断（回数・処理しなかった判断時刻の日数・稼働率、#17）。
+    pub gaps: super::gaps::GapSummary,
     pub risk: RunRisk,
     pub bucket: Option<String>,
 }
@@ -400,6 +402,7 @@ fn risk_rows_inner(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Re
         let postpone = super::phases::postpone_totals(conn, id, as_of)?;
         let (loss, observed) = super::phases::loss_days(conn, id, as_of)?;
         let loss_days = (observed > 0).then_some(loss);
+        let gaps = super::gaps::gap_summary(conn, id, as_of)?;
         let bucket = (!opts.levels.is_empty())
             .then(|| opts.bucket_by.value(&risk.all))
             .flatten()
@@ -418,6 +421,7 @@ fn risk_rows_inner(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Re
             diff_vs_hold_btc: total_jpy.zip(hold_btc).map(|(v, b)| v - b),
             postpone,
             loss_days,
+            gaps,
             risk,
             bucket,
         });
@@ -486,7 +490,7 @@ fn opt_yen(v: Option<Decimal>) -> String {
 pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Result<String> {
     let rows = risk_rows(conn, run_ids, opts)?;
     let mut s = String::from(
-        "実行 | 候補 | 状態 | 戦略 | パラメータ | 入金の累計 | 評価額 | 損益 | 損益率 | BTC保有との差 | 最大DD（日次） | 日次の変動 | 下方偏差 | 最悪の日 | 含み損の日数 | 切替の延期",
+        "実行 | 候補 | 状態 | 戦略 | パラメータ | 入金の累計 | 評価額 | 損益 | 損益率 | BTC保有との差 | 最大DD（日次） | 日次の変動 | 下方偏差 | 最悪の日 | 含み損の日数 | 切替の延期 | 中断（稼働率）",
     );
     if let Some(n) = opts.window_days {
         s.push_str(&format!(
@@ -500,7 +504,7 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
     for r in &rows {
         let a = &r.risk.all;
         s.push_str(&format!(
-            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
             r.run_id,
             r.label.as_deref().map(cell).unwrap_or_else(|| "-".into()),
             cell(&r.status),
@@ -521,6 +525,16 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
             r.postpone
                 .map(|(n, d)| format!("{n} 回（{d} 日）"))
                 .unwrap_or_else(|| "-".into()),
+            if r.gaps.gaps.is_empty() {
+                "-".to_string()
+            } else {
+                format!(
+                    "{} 回・約 {} 日（{}）",
+                    r.gaps.gaps.len(),
+                    r.gaps.missed_days(),
+                    r.gaps.uptime().map(pct).unwrap_or_else(|| "-".into())
+                )
+            },
         ));
         if opts.window_days.is_some() {
             let rec = r.risk.recent.as_ref();
@@ -551,6 +565,9 @@ pub fn risk_table(conn: &Connection, run_ids: &[i64], opts: &RiskOptions) -> Res
         ));
     }
     s.push_str("※ 含み損の日数は、JST の日ごとの最後の記録で保有の評価額が取得価額を下回った日の数です。切替の延期は段階の切替のある実行だけに示します（延期の回数と日数。日数は延期を始めてから、切り替えた判断時刻まで。まだ延期中なら集計対象の最後の記録まで）。\n");
+    if rows.iter().any(|r| !r.gaps.gaps.is_empty()) {
+        s.push_str("※ 中断は、デモを止めていた間に処理しなかった判断時刻です（回数・日数・稼働率＝処理した判断時刻の割合）。中断した区間は戦略が判断していないため、分析の信頼性は Low です。損益率・日次の指標はこの区間を含めた値です。\n");
+    }
     s.push_str("※ 「-」は記録がなく求められない値です。\n");
     if let Some(t) = opts.as_of {
         s.push_str(&format!(
@@ -604,6 +621,10 @@ pub fn risk_csv<W: std::io::Write>(
         "loss_days",
         "postpone_count",
         "postponed_days",
+        "gap_count",
+        "missed_ticks",
+        "missed_days",
+        "uptime",
         "window_days",
         "recent_volatility",
         "recent_downside_deviation",
@@ -637,6 +658,10 @@ pub fn risk_csv<W: std::io::Write>(
             r.loss_days.map(|n| n.to_string()).unwrap_or_default(),
             r.postpone.map(|(n, _)| n.to_string()).unwrap_or_default(),
             d(r.postpone.map(|(_, d)| d)),
+            r.gaps.gaps.len().to_string(),
+            r.gaps.missed().to_string(),
+            d(Some(r.gaps.missed_days())),
+            d(r.gaps.uptime()),
             r.risk
                 .window_days
                 .map(|n| n.to_string())

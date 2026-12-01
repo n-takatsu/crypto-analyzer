@@ -2,6 +2,7 @@
 
 pub mod book;
 pub mod events;
+pub mod gaps;
 pub mod phases;
 pub mod risk;
 pub mod tax;
@@ -811,6 +812,11 @@ fn summary_inner(conn: &Connection, run_id: i64) -> Result<String> {
     if let Some(r) = phases::phase_report(conn, run_id, None)? {
         s.push_str(&phases::summary_lines(&r));
     }
+    // デモの中断した区間と稼働率（#17）
+    s.push_str(&gaps::summary_lines(&gaps::gap_summary(
+        conn, run_id, None,
+    )?));
+    s.push_str(&gaps::resume_lines(conn, run_id)?);
     s.push_str(&format!(
         "約定 {} 件  手数料 {}  滑り {}\n",
         m.fills,
