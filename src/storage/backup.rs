@@ -153,9 +153,11 @@ pub fn backup(
                     .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".bak"))
             })
             .collect();
-        // 名前の時刻（UTC、ミリ秒まで）の順が作った順
-        found.sort();
-        let excess = found.len().saturating_sub(keep);
+        // 名前の時刻（UTC、ミリ秒まで）の順が作った順。`.bak` を除いた名前で比べる（同じ名前を
+        // 避けた `<名前>-1.bak` が `<名前>.bak` より後になるように）。今作った写しは消さない
+        found.retain(|p| p != &path);
+        found.sort_by_key(|p| backup_order_key(p));
+        let excess = (found.len() + 1).saturating_sub(keep);
         for p in found.into_iter().take(excess) {
             std::fs::remove_file(&p)?;
             match std::fs::remove_file(state_companion(&p)) {
@@ -199,13 +201,22 @@ fn check_restorable(check: &Check, path: &Path) -> Result<()> {
 
 /// 写しを読み取り専用で開き、`integrity_check` とスキーマのバージョンを確かめる。
 /// SQLite のデータベースとして開けない場合も、`ok = false` として返す。
+/// 写しを作った順に並べるための鍵（`.bak` を除いた名前。`<名前>-1.bak` は `<名前>.bak` の後）。
+fn backup_order_key(path: &Path) -> String {
+    let n = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    n.strip_suffix(".bak").map(str::to_string).unwrap_or(n)
+}
+
 /// 確かめた写し（`.partial`）を `<name>.bak` として公開する。同じ名前の写し（またはその記録）が
 /// すでにあれば置き換えず、`<name>-1.bak`・`<name>-2.bak`… と別の名前にする（別のコンテナで
 /// プロセス ID が同じになり、同じミリ秒に作った場合など）。
 ///
 /// 置き換えないように、ハードリンク（同じ名前があれば失敗する）で公開してから `.partial` を消す。
-/// ハードリンクを使えない場所（一部のネットワークドライブなど）では、名前がないことを確かめてから
-/// 付け替える。
+/// ハードリンクを使えない場所（一部のネットワークドライブなど）では、名前を排他的に作って確保して
+/// から、その確保したファイルを写しで置き換える。
 fn publish(partial: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
     for i in 0..1000 {
         let path = if i == 0 {
@@ -223,10 +234,17 @@ fn publish(partial: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => {
-                if path.exists() {
-                    continue;
+                // ハードリンクを使えない場所: 名前を排他的に作って（同じ名前があれば失敗する）
+                // 確保してから、その自分の空のファイルを写しで置き換える
+                match create_private_file(&path) {
+                    Ok(()) => {}
+                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
                 }
-                std::fs::rename(partial, &path)?;
+                if let Err(e) = std::fs::rename(partial, &path) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.into());
+                }
                 return Ok(path);
             }
         }
@@ -724,6 +742,37 @@ mod tests {
             "先の写しはそのまま"
         );
         assert!(!d.join("a.partial").exists());
+        // 名前を避けた写しは、元の名前の写しより新しいものとして数える
+        let mut names: Vec<PathBuf> = ["x-2", "x", "w", "x-1"]
+            .iter()
+            .map(|n| d.join(format!("m.db.backup-{n}.bak")))
+            .collect();
+        names.sort_by_key(|p| backup_order_key(p));
+        let names: Vec<String> = names.iter().map(|p| backup_order_key(p)).collect();
+        assert_eq!(
+            names,
+            [
+                "m.db.backup-w",
+                "m.db.backup-x",
+                "m.db.backup-x-1",
+                "m.db.backup-x-2"
+            ]
+        );
+    }
+
+    /// `--keep` は、今作った写しを（名前の並びにかかわらず）消さない。
+    #[test]
+    fn keep_never_removes_the_backup_just_made() {
+        let d = temp_dir("keep-new");
+        let path = d.join("m.db");
+        let db = Db::open(&path).unwrap();
+        // 名前の時刻が今より後の写し（時計の戻りなど）があっても、今作った写しを残す
+        let future = d.join("m.db.backup-29990101T000000000Z.bak");
+        std::fs::write(&future, "x").unwrap();
+        let r = backup(&db, &path, &d, Some(1), None).unwrap();
+        assert!(r.path.exists(), "今作った写しは残す");
+        assert_eq!(r.removed, vec![future.clone()]);
+        assert!(!future.exists());
     }
 
     /// 写しの前後で状態ファイルの実行 ID が変わった（写しの間に実行が替わった）ら残さない。
