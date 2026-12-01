@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::{Db, SCHEMA_VERSION, create_private_file};
+use super::{Db, SCHEMA_VERSION, create_private_file, try_create_private_file};
 use crate::daemon::{
-    FileLock, StateFile, canonical_path, create_dir_all_synced, db_lock_path, sync_dir,
-    try_lock_exclusive,
+    FileLock, StateFile, canonical_path, create_dir_all_synced, db_lock_path, lock_exclusive_wait,
+    sync_dir, try_lock_exclusive,
 };
 use crate::{Error, Result};
 
@@ -87,22 +87,40 @@ pub fn backup(
         ));
     }
     create_dir_all_synced(dir)?;
+    // 絶対パスにしておく（VACUUM INTO に渡す名前が `file:` で始まって URI として読まれないように）
+    let dir = &std::fs::canonicalize(dir)?;
     // 名前には時刻とプロセス ID を入れる（同じミリ秒に別のプロセスが作っても、互いの写しを置き換えない）
-    let name = format!(
+    let base = format!(
         "{}{}-{}",
         backup_prefix(db_path),
         stamp(),
         std::process::id()
     );
-    // 作っている間は保持の対象にならない名前（.partial）にし、確かめてから .bak に付け替える
-    // （途中で止まった不完全な写しを世代に数えて、正常な写しを消さないように）
-    let partial = dir.join(format!("{name}.partial"));
     let state_before = match state {
         Some(st) => st.read()?,
         None => None,
     };
+    // 作っている間は保持の対象にならない名前（.partial）にし、確かめてから .bak に付け替える
+    // （途中で止まった不完全な写しを世代に数えて、正常な写しを消さないように）。同じ名前の
+    // .partial があれば（同じミリ秒・同じプロセス ID の別の作業）、次の名前にする
+    let (name, partial) = {
+        let mut i = 0;
+        loop {
+            let name = if i == 0 {
+                base.clone()
+            } else {
+                format!("{base}-{i}")
+            };
+            let partial = dir.join(format!("{name}.partial"));
+            sqlite_path(&partial)?;
+            match try_create_private_file(&partial) {
+                Ok(()) => break (name, partial),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && i < 1000 => i += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    };
     let partial_name = sqlite_path(&partial)?;
-    create_private_file(&partial)?;
     if let Err(e) = db.conn().execute("VACUUM INTO ?1", [partial_name]) {
         let _ = std::fs::remove_file(&partial);
         return Err(e.into());
@@ -127,6 +145,18 @@ pub fn backup(
             }
         };
     std::fs::File::open(&partial)?.sync_all()?;
+    // 公開・状態の記録・古い写しの削除は、同じ置き場所の同じ DB のバックアップどうしで順に行う
+    // （並べて動かしても、互いの写しを世代として消し合わないように）。写しを作るのはその前でよい
+    let _dir_lock = match lock_exclusive_wait(&dir.join(format!("{}lock", backup_prefix(db_path))))
+    {
+        Ok(l) => Some(l),
+        // ロックを使えない場所（一部のネットワークドライブ）では、ロックなしで続ける
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported => None,
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+    };
     let path = match publish(&partial, dir, &name) {
         Ok(p) => p,
         Err(e) => {
@@ -135,10 +165,14 @@ pub fn backup(
         }
     };
     if let Some(id) = state_recorded {
+        // 一時ファイルに書いて同期してから最終の名前にする（途中で止まっても空の記録を残さない）
         let companion = state_companion(&path);
-        create_private_file(&companion)?;
-        std::fs::write(&companion, format!("{id}\n"))?;
-        std::fs::File::open(&companion)?.sync_all()?;
+        let tmp = suffixed(&companion, ".tmp");
+        remove_if_exists(&tmp)?;
+        create_private_file(&tmp)?;
+        std::fs::write(&tmp, format!("{id}\n"))?;
+        std::fs::File::open(&tmp)?.sync_all()?;
+        std::fs::rename(&tmp, &companion)?;
     }
     sync_dir(dir)?;
     let mut removed = Vec::new();
@@ -178,7 +212,7 @@ pub fn backup(
 }
 
 /// 写しで復元できるか（壊れていない・このプログラムが開けるスキーマのバージョン）。
-fn check_restorable(check: &Check, path: &Path) -> Result<()> {
+pub fn check_restorable(check: &Check, path: &Path) -> Result<()> {
     if !check.ok {
         return Err(Error::Invalid(format!(
             "写し {} が壊れています（{}）",
@@ -303,7 +337,7 @@ fn judge_state(
 }
 
 /// 写しに、その ID のデモの実行があるか。
-fn has_paper_run(path: &Path, run_id: i64) -> Result<bool> {
+pub fn has_paper_run(path: &Path, run_id: i64) -> Result<bool> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -385,13 +419,22 @@ fn keep_file(src: &Path, dst: &Path) -> Result<()> {
 
 /// `VACUUM INTO` に渡す名前。SQLite には名前を文字列で渡すので、UTF-8 にできない場所
 /// （名前が UTF-8 でないディレクトリなど）では、別の場所に書かないよう、作る前に止める。
+///
+/// 名前は絶対パスに限る（`file:` で始まる名前は URI として読まれ、別の場所に書かれうるため）。
 fn sqlite_path(path: &Path) -> Result<&str> {
-    path.to_str().ok_or_else(|| {
+    let s = path.to_str().ok_or_else(|| {
         Error::Invalid(format!(
             "{} は名前が UTF-8 でないため、写しを作れません（UTF-8 の名前の場所を使ってください）",
             path.display()
         ))
-    })
+    })?;
+    if !path.is_absolute() || s.starts_with("file:") {
+        return Err(Error::Invalid(format!(
+            "{} は絶対パスでないため、写しを作れません",
+            path.display()
+        )));
+    }
+    Ok(s)
 }
 
 /// SQLite がデータベースの隣に作るファイル。
@@ -502,6 +545,10 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
                 errs.push(format!("{}: {e}", live(ext).display()));
             }
         }
+        // 置き換えた分の -wal などを消せなければ、元の本体と組み合わさらないよう、ここで止める
+        if !errs.is_empty() {
+            return Err(errs.join("; "));
+        }
         // 本体を先に戻す（写しの本体に元の WAL が当たらないように）。残した名前は使い切らず、
         // 別の一時名に写してから付け替える
         if exts.contains(&"") {
@@ -510,7 +557,8 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
                 .and_then(|()| std::fs::rename(&back, &db_path).map_err(Error::from));
             if let Err(e) = r {
                 let _ = std::fs::remove_file(&back);
-                errs.push(format!("{}: {e}", db_path.display()));
+                // 本体を戻せなければ、元の -wal などは戻さない（写しの本体と組み合わさらないように）
+                return Err(format!("{}: {e}", db_path.display()));
             }
         } else if let Err(e) = remove_if_exists(&db_path) {
             errs.push(format!("{}: {e}", db_path.display()));
@@ -716,6 +764,10 @@ mod tests {
             std::fs::read_to_string(state_companion(&a)).unwrap().trim(),
             "7"
         );
+        assert!(
+            !suffixed(&state_companion(&a), ".tmp").exists(),
+            "記録は一時ファイルに書いてから名前を付ける"
+        );
         std::thread::sleep(std::time::Duration::from_millis(5));
         let b = backup(&db, &path, &bk, Some(1), None).unwrap();
         assert_eq!(b.removed, vec![a.clone()]);
@@ -790,6 +842,49 @@ mod tests {
                 "m.db.backup-x-1",
                 "m.db.backup-x-2"
             ]
+        );
+    }
+
+    /// 同じ置き場所の同じ DB のバックアップを並べて `--keep 1` で動かしても、互いの写しを消し合って
+    /// 写しが 1 つも残らない、ということがない（公開・削除を順に行う）。
+    #[test]
+    fn concurrent_backups_with_keep_leave_a_backup() {
+        let d = temp_dir("keep-concurrent");
+        let path = d.join("m.db");
+        drop(Db::open(&path).unwrap());
+        let bk = d.join("bk");
+        for _ in 0..5 {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let (path, bk, barrier) = (path.clone(), bk.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        let db = Db::open(&path).unwrap();
+                        barrier.wait();
+                        backup(&db, &path, &bk, Some(1), None).unwrap().path
+                    })
+                })
+                .collect();
+            let made: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let left: Vec<_> = std::fs::read_dir(&bk)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|x| x == "bak"))
+                .collect();
+            assert_eq!(left.len(), 1, "{left:?}");
+            assert!(made.contains(&left[0]), "残るのは今作った写しのどちらか");
+        }
+    }
+
+    /// VACUUM INTO に渡す名前は、絶対パスで `file:` で始まらないものに限る（URI として読まれないように）。
+    #[test]
+    fn sqlite_path_rejects_names_read_as_uri() {
+        assert!(sqlite_path(Path::new("file:x/m.partial")).is_err());
+        assert!(sqlite_path(Path::new("relative/m.partial")).is_err());
+        #[cfg(unix)]
+        assert_eq!(
+            sqlite_path(Path::new("/tmp/file:x/m.partial")).unwrap(),
+            "/tmp/file:x/m.partial"
         );
     }
 

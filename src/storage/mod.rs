@@ -205,6 +205,12 @@ fn backup_before_migration(
 /// 持ち主だけが読み書きできる空のファイルを新しく作る（Unix では作った時点から 0600）。
 /// 元のファイルの権限は写さない（持ち主・グループが違うと、同じ権限でも読める人が変わるため）。
 pub(crate) fn create_private_file(path: &Path) -> Result<()> {
+    try_create_private_file(path)
+        .map_err(|e| Error::Invalid(format!("{} を作れません: {e}", path.display())))
+}
+
+/// 持ち主だけが読み書きできる空のファイルを新しく作る（同じ名前があれば `AlreadyExists` のまま返す）。
+pub(crate) fn try_create_private_file(path: &Path) -> std::io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -212,9 +218,7 @@ pub(crate) fn create_private_file(path: &Path) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)
-        .map_err(|e| Error::Invalid(format!("{} を作れません: {e}", path.display())))?;
-    Ok(())
+    opts.open(path).map(|_| ())
 }
 
 /// このコードが必要とする形（最新のスキーマ）か確かめる。

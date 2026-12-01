@@ -55,6 +55,16 @@ pub fn try_lock_exclusive(path: &Path) -> Result<Option<FileLock>> {
     }
 }
 
+/// 占有のロックを、取れるまで待って取る。
+pub fn lock_exclusive_wait(path: &Path) -> Result<FileLock> {
+    let file = open_lock_file(path)?;
+    file.lock()?;
+    Ok(FileLock {
+        _file: file,
+        path: path.to_path_buf(),
+    })
+}
+
 /// 共有のロックを取る。ほかが占有で持っていれば `None`。
 pub fn try_lock_shared(path: &Path) -> Result<Option<FileLock>> {
     let file = open_lock_file(path)?;
@@ -151,9 +161,15 @@ impl StateFile {
         &self.path
     }
 
+    /// 読み書きする実際の場所（シンボリックリンクならリンク先）。ロックの名前と同じ正規の場所から
+    /// 決めるので、別名のリンクで指しても、読み書きとロックが同じファイルになる。
+    fn target(&self) -> Result<PathBuf> {
+        canonical_path(&self.path)
+    }
+
     /// 覚えている実行 ID。ファイルがなければ `None`。
     pub fn read(&self) -> Result<Option<i64>> {
-        match std::fs::read_to_string(&self.path) {
+        match std::fs::read_to_string(self.target()?) {
             Ok(s) => s.trim().parse::<i64>().map(Some).map_err(|_| {
                 Error::Invalid(format!(
                     "状態ファイル {} の内容（実行 ID）を読めません",
@@ -182,28 +198,29 @@ impl StateFile {
     /// 停電でも、書いたと返した ID が失われないように）。
     pub fn write(&self, run_id: i64) -> Result<()> {
         use std::io::Write;
-        let dir = self
-            .path
+        // リンク自体ではなくリンク先を置き換える（ロックと同じファイルを書く）
+        let target = self.target()?;
+        let dir = target
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .map(Path::to_path_buf);
         if let Some(d) = &dir {
             create_dir_all_synced(d)?;
         }
-        let tmp = with_suffix(&self.path, ".tmp");
+        let tmp = with_suffix(&target, ".tmp");
         {
             let mut f = File::create(&tmp)?;
             f.write_all(format!("{run_id}\n").as_bytes())?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, &self.path)?;
+        std::fs::rename(&tmp, &target)?;
         sync_dir(dir.as_deref().unwrap_or(Path::new(".")))?;
         Ok(())
     }
 
     /// 消す（なければ何もしない）。
     pub fn remove(&self) -> Result<()> {
-        match std::fs::remove_file(&self.path) {
+        match std::fs::remove_file(self.target()?) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -485,5 +502,30 @@ mod tests {
         s.remove().unwrap();
         assert_eq!(s.read().unwrap(), None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 状態ファイルを別名のシンボリックリンクで指しても、読み書きはリンク先に対して行い、
+    /// ロックも同じになる（リンク自体を置き換えて、別のロックで書けるようにならない）。
+    #[cfg(unix)]
+    #[test]
+    fn state_file_writes_through_a_symlink() {
+        let d = temp_dir("state-link");
+        let real = StateFile::new(d.join("paper.state"));
+        let alias = StateFile::new(d.join("alias.state"));
+        std::os::unix::fs::symlink(d.join("paper.state"), d.join("alias.state")).unwrap();
+        let held = real.lock().unwrap();
+        assert!(alias.lock().is_err(), "別名でも同じロック");
+        drop(held);
+        alias.write(7).unwrap();
+        assert!(
+            std::fs::symlink_metadata(d.join("alias.state"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "リンクを置き換えない"
+        );
+        assert_eq!(real.read().unwrap(), Some(7));
+        alias.remove().unwrap();
+        assert_eq!(real.read().unwrap(), None);
     }
 }

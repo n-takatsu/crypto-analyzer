@@ -388,11 +388,36 @@ fn run(cli: Cli) -> Result<()> {
             if !c.ok {
                 bail!("写し {} が壊れているため復元しません", file.display());
             }
+            // 確認だけのときも、実際の復元と同じ基準（このプログラムで開けるスキーマか）で確かめる
+            storage::backup::check_restorable(&c, &file)?;
+            // 写しの隣の状態ファイルの記録（<写し>.state）は、置き換える前に読んで確かめる
+            // （読めない記録や、写しにない実行を指す記録のために、データベースだけ置き換わった
+            //   状態や、次の起動が止まる状態にしないように）
+            let companion = storage::backup::state_companion(&file);
+            let state_id: Option<i64> = match &state_file {
+                Some(_) if companion.exists() => {
+                    let id: i64 = std::fs::read_to_string(&companion)?
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("{} を読めません", companion.display()))?;
+                    if !storage::backup::has_paper_run(&file, id)? {
+                        bail!(
+                            "{} の実行 {id} が写しにデモの実行として見つからないため、復元しません（--state-file を付けずに復元し、状態ファイルを手で合わせてください）",
+                            companion.display()
+                        );
+                    }
+                    Some(id)
+                }
+                _ => None,
+            };
             if !yes {
                 println!(
                     "--yes を付けると、{} を写しで置き換えます（今のデータベースは同じ場所に .before-restore-<時刻>.bak として残します）。デモなどデータベースを使うプロセスを止めてから行ってください",
                     cli.db.display()
                 );
+                if let Some(id) = state_id {
+                    println!("状態ファイルは実行 {id} に合わせます");
+                }
                 return Ok(());
             }
             // 状態ファイルを使っているデモ（状態ファイルのロックを持つ）があれば、置き換えない。
@@ -400,18 +425,6 @@ fn run(cli: Cli) -> Result<()> {
             let _state_lock = match &state_file {
                 Some(p) => Some(daemon::StateFile::new(p).lock()?),
                 None => None,
-            };
-            // 写しの隣の状態ファイルの記録（<写し>.state）は、置き換える前に読んで確かめる
-            // （読めない記録のためにデータベースだけ置き換わった状態にしないように）
-            let companion = storage::backup::state_companion(&file);
-            let state_id: Option<i64> = match &state_file {
-                Some(_) if companion.exists() => Some(
-                    std::fs::read_to_string(&companion)?
-                        .trim()
-                        .parse()
-                        .with_context(|| format!("{} を読めません", companion.display()))?,
-                ),
-                _ => None,
             };
             // 状態ファイルを合わせ終わるまでデータベースのロックを持つ（その間にデモが古い状態ファイルで始まらないように）
             let restored = storage::backup::restore(&cli.db, &file)?;

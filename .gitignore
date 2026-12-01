@@ -29,6 +29,7 @@ secrets/
 *.bak-journal
 *.undo-*.tmp
 *.reserve
+*.backup-lock
 # バックアップの写しの置き場所（例）
 backup/
 *.sqlite
