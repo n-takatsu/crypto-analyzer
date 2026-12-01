@@ -403,10 +403,10 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
         // 残した組は消さないので戻せる）
         for ext in &exts {
             let r = if ext.is_empty() {
-                std::fs::rename(kept_of(ext), live(ext))
+                std::fs::rename(kept_of(ext), live(ext)).map_err(Error::from)
             } else {
-                std::fs::hard_link(kept_of(ext), live(ext))
-                    .or_else(|_| std::fs::copy(kept_of(ext), live(ext)).map(|_| ()))
+                // ハードリンクできなければ写して、ファイルも同期する（keep_file）
+                keep_file(&kept_of(ext), &live(ext))
             };
             if let Err(e) = r {
                 errs.push(format!("{}: {e}", live(ext).display()));
