@@ -101,6 +101,11 @@ impl Db {
                     "データベースのスキーマ（v{v}）がこのプログラム（v{latest}）より新しいため開けません"
                 )));
             }
+            Some(v) if v < 1 => {
+                return Err(Error::Invalid(format!(
+                    "データベースのスキーマ（v{v}）は移行できない古い版です。データベースを作り直してください"
+                )));
+            }
             Some(v) => {
                 // 移行の起点（v1）の形を確かめる。v1 より古い形（#17 より前）は移行できない
                 if v == 1 {
@@ -113,7 +118,7 @@ impl Db {
                         backup.display()
                     );
                 }
-                migrations::migrate(&self.conn, v, migrations)?;
+                migrations::migrate(&self.conn, v, migrations, &verify_tables)?;
             }
         }
         verify_tables(&self.conn)
@@ -167,7 +172,7 @@ fn backup_before_migration(
     path: &Path,
     from: i64,
 ) -> Result<std::path::PathBuf> {
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ");
     let name = format!(
         "{}.v{from}-{stamp}.bak",
         path.file_name()
@@ -358,7 +363,7 @@ mod tests {
         apply_sql(&latest, SCHEMA_SQL).unwrap();
         let migrated = Connection::open_in_memory().unwrap();
         apply_sql(&migrated, V1_SQL).unwrap();
-        migrations::migrate(&migrated, 1, MIGRATIONS).unwrap();
+        migrations::migrate(&migrated, 1, MIGRATIONS, &verify_tables).unwrap();
         assert_eq!(shape_with_literals(&latest), shape_with_literals(&migrated));
         assert_eq!(schema_version(&latest).unwrap(), Some(SCHEMA_VERSION));
         assert_eq!(schema_version(&migrated).unwrap(), Some(SCHEMA_VERSION));
@@ -385,6 +390,91 @@ mod tests {
         )
         .unwrap();
         assert_ne!(shape_with_literals(&base), shape_with_literals(&lit));
+        // 書き換えた SQL で作った形が base と違うことを確かめる
+        let differs = |from: &str, to: &str| {
+            let changed = SCHEMA_SQL.replace(from, to);
+            assert_ne!(changed, SCHEMA_SQL, "置き換えの対象が見つかる: {from}");
+            let c = Connection::open_in_memory().unwrap();
+            apply_sql(&c, &changed).unwrap();
+            shape_with_literals(&base) != shape_with_literals(&c)
+        };
+        // ビューの式だけの違い
+        assert!(differs(
+            "CAST(r.initial_jpy AS REAL) - 1 AS total_return",
+            "CAST(r.initial_jpy AS REAL) + 1 AS total_return"
+        ));
+        // UNIQUE 制約（自動索引）だけの違い
+        assert!(differs(
+            "name            TEXT NOT NULL UNIQUE,",
+            "name            TEXT NOT NULL,"
+        ));
+        // 注釈・空白だけの違いは同じとみなす
+        assert!(!differs(
+            "CAST(r.initial_jpy AS REAL) - 1 AS total_return",
+            "CAST(r.initial_jpy AS REAL)   -   1 -- 注釈\n   AS total_return"
+        ));
+    }
+
+    /// 最後の移行の後に必要な形でなければ（必要な列を消すなど）、確定せず元のバージョンのまま止める。
+    #[test]
+    fn migration_breaking_required_shape_is_rolled_back() {
+        let (dir, path) = temp_db("shape");
+        Db::open(&path).unwrap();
+        let bad = Migration {
+            version: 2,
+            name: "test_rename",
+            sql: "ALTER TABLE runs RENAME COLUMN conditions_digest TO conditions_hash;",
+        };
+        let e = open_with(&path, &[bad]).err().unwrap();
+        assert!(e.to_string().contains("v1 のままです"), "{e}");
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), Some(1));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v1 より前（v0 など）は移行せず、複製も作らずに作り直しを求める。
+    #[test]
+    fn version_below_baseline_is_rejected() {
+        let (dir, path) = temp_db("v0");
+        Db::open(&path).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("UPDATE schema_version SET version = 0")
+                .unwrap();
+        }
+        let e = open_with(&path, &[FAKE_V2]).err().unwrap();
+        assert!(e.to_string().contains("作り直して"), "{e}");
+        let has_backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".bak")));
+        assert!(!has_backup);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 呼び出し側のトランザクションの中では移行しない（そのトランザクションを戻さない）。
+    #[test]
+    fn migrate_inside_transaction_is_rejected() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_sql(&conn, SCHEMA_SQL).unwrap();
+        conn.execute_batch(
+            "BEGIN; INSERT INTO exchanges (exchange, name) VALUES ('test_ex', 'x');",
+        )
+        .unwrap();
+        let e = migrations::migrate(&conn, 1, &[FAKE_V2], &verify_tables)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("トランザクションの中"), "{e}");
+        assert!(!conn.is_autocommit(), "呼び出し側のトランザクションは残る");
+        conn.execute_batch("COMMIT").unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM exchanges WHERE exchange = 'test_ex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
     }
 
     const FAKE_V2: Migration = Migration {
@@ -535,7 +625,9 @@ mod tests {
             version: 3,
             ..FAKE_V2
         };
-        let e = migrations::migrate(&conn, 1, &[v3]).err().unwrap();
+        let e = migrations::migrate(&conn, 1, &[v3], &verify_tables)
+            .err()
+            .unwrap();
         assert!(e.to_string().contains("連続していません"), "{e}");
         assert_eq!(schema_version(&conn).unwrap(), Some(1));
     }

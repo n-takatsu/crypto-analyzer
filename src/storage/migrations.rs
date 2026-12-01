@@ -25,18 +25,37 @@ pub const MIGRATIONS: &[Migration] = &[];
 #[cfg(test)]
 pub const V1_SQL: &str = include_str!("../../migrations/0001_v1.sql");
 
+/// 移行の後の形を確かめる処理。
+pub type Verify = dyn Fn(&Connection) -> Result<()>;
+
 /// `from` のデータベースに、それより新しい移行を順に当てる。当てた移行の数を返す。
-pub fn migrate(conn: &Connection, from: i64, migrations: &[Migration]) -> Result<usize> {
+///
+/// `verify` は最後の移行の確定（COMMIT）の前に呼び、このコードが必要とする形になったかを確かめる。
+/// 失敗したらその移行を確定しない（必要な列を消す移行などを、記録してから見つけることのないように）。
+pub fn migrate(
+    conn: &Connection,
+    from: i64,
+    migrations: &[Migration],
+    verify: &Verify,
+) -> Result<usize> {
+    if !conn.is_autocommit() {
+        // 呼び出し側のトランザクションの中では当てない（失敗時に他人のトランザクションを戻さないように）
+        return Err(Error::Invalid(
+            "トランザクションの中ではスキーマを移行できません".into(),
+        ));
+    }
+    let pending: Vec<&Migration> = migrations.iter().filter(|m| m.version > from).collect();
     let mut applied = 0;
     let mut current = from;
-    for m in migrations.iter().filter(|m| m.version > from) {
+    for (i, m) in pending.iter().enumerate() {
         if m.version != current + 1 {
             return Err(Error::Invalid(format!(
                 "移行のバージョンが連続していません（v{current} の次が v{}）",
                 m.version
             )));
         }
-        apply_one(conn, m)?;
+        let last = i + 1 == pending.len();
+        apply_one(conn, m, last.then_some(verify))?;
         tracing::info!("スキーマを v{} に移行しました（{}）", m.version, m.name);
         current = m.version;
         applied += 1;
@@ -46,7 +65,7 @@ pub fn migrate(conn: &Connection, from: i64, migrations: &[Migration]) -> Result
 
 /// 移行 1 つを 1 つのトランザクションで当てる。外部キーの確認は、テーブルの作り直しに備えて
 /// 移行の間だけ止め、確定の前に `foreign_key_check` で違反がないことを確かめる。
-fn apply_one(conn: &Connection, m: &Migration) -> Result<()> {
+fn apply_one(conn: &Connection, m: &Migration, verify: Option<&Verify>) -> Result<()> {
     // PRAGMA foreign_keys はトランザクションの中では変えられないため、外で止める
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     let result = (|| -> Result<()> {
@@ -61,6 +80,9 @@ fn apply_one(conn: &Connection, m: &Migration) -> Result<()> {
                 "移行 v{}（{}）の後に外部キーの違反が {violations} 件あります",
                 m.version, m.name
             )));
+        }
+        if let Some(verify) = verify {
+            verify(conn)?;
         }
         conn.execute(
             "INSERT INTO schema_version (version, applied_at) VALUES (?1, ?2)",
@@ -84,6 +106,8 @@ fn apply_one(conn: &Connection, m: &Migration) -> Result<()> {
 }
 
 /// テーブル・列・索引・ビューの形（比較用）。列は名前の順、ほかは名前の順に並べる。
+/// テーブルごとに索引の一意性と構成列（UNIQUE 制約の自動索引を含む。名前には依らない）を、
+/// ビューは定義（注釈と空白の違いを除く）を比べる。
 #[cfg(test)]
 pub fn shape(conn: &Connection) -> Result<Vec<String>> {
     let mut out = Vec::new();
@@ -112,20 +136,67 @@ pub fn shape(conn: &Connection) -> Result<Vec<String>> {
                     .collect::<std::result::Result<_, _>>()?;
                 cols.sort();
                 out.push(format!("table {name} [{}]", cols.join(", ")));
+                // 索引（UNIQUE・主キーの自動索引を含む）の一意性・由来・部分索引か・構成列
+                let idx: Vec<(String, i64, String, i64)> = conn
+                    .prepare(&format!(
+                        "SELECT name, \"unique\", origin, partial FROM pragma_index_list('{name}')"
+                    ))?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<std::result::Result<_, _>>()?;
+                let mut keys = Vec::new();
+                for (iname, unique, origin, partial) in idx {
+                    keys.push(format!(
+                        "unique={unique} origin={origin} partial={partial} ({})",
+                        index_columns(conn, &iname)?.join(", ")
+                    ));
+                }
+                keys.sort();
+                out.push(format!("table {name} indexes [{}]", keys.join("; ")));
             }
             "index" => {
-                let cols: Vec<String> = conn
-                    .prepare(&format!(
-                        "SELECT name FROM pragma_index_info('{name}') ORDER BY seqno"
-                    ))?
-                    .query_map([], |r| {
-                        r.get::<_, Option<String>>(0).map(|n| n.unwrap_or_default())
-                    })?
-                    .collect::<std::result::Result<_, _>>()?;
+                let cols = index_columns(conn, &name)?;
                 out.push(format!("index {name} on {tbl} ({})", cols.join(", ")));
             }
-            other => out.push(format!("{other} {name}")),
+            other => {
+                // ビュー・トリガーは定義を比べる（式の違いも見つける）
+                let sql: Option<String> = conn.query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = ?1 AND name = ?2",
+                    [other, name.as_str()],
+                    |r| r.get(0),
+                )?;
+                out.push(format!(
+                    "{other} {name}: {}",
+                    normalize_sql(sql.as_deref().unwrap_or(""))
+                ));
+            }
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+fn index_columns(conn: &Connection, index: &str) -> Result<Vec<String>> {
+    let cols = conn
+        .prepare(&format!(
+            "SELECT name FROM pragma_index_info('{index}') ORDER BY seqno"
+        ))?
+        .query_map([], |r| {
+            r.get::<_, Option<String>>(0).map(|n| n.unwrap_or_default())
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(cols)
+}
+
+/// 定義の SQL から注釈（`--` から行末）を除き、空白をまとめ、`IF NOT EXISTS` の有無をそろえる。
+#[cfg(test)]
+fn normalize_sql(sql: &str) -> String {
+    let code: Vec<&str> = sql
+        .lines()
+        .map(|l| l.split("--").next().unwrap_or(""))
+        .collect();
+    code.join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" IF NOT EXISTS", "")
 }

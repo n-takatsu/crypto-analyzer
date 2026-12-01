@@ -14,3 +14,5 @@
    - ビューを変える場合は `DROP VIEW` してから作り直す。
 3. `src/storage/migrations.rs` の `MIGRATIONS` に追加し、`src/storage/mod.rs` の `SCHEMA_VERSION` を上げる。
 4. `cargo test` で、v1 ＋ 移行 SQL の結果が `schema.sql` と一致することを確かめる（`schema_sql_matches_v1_plus_migrations`）。
+   列・索引・UNIQUE 制約・ビューの定義・定義中の文字列の定数を比べる。CHECK の式そのもの（文字列の定数以外）と列の並び順は比べないので、目でも確かめる。
+5. 必要な形の確認（`src/storage/mod.rs` の `verify_tables`）に、新しく必要になった列・テーブルを足す。
