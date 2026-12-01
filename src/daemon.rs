@@ -330,6 +330,23 @@ pub fn plan_start(conn: &Connection, state: &StateFile) -> Result<StartPlan> {
     })
 }
 
+/// `Abandon` と決めた実行について、実行のロックを取った後に判断を確かめ直す。
+///
+/// ロックを取る前に読んだ状態の写し・判断の有無は、その間に別のプロセス（別の状態ファイルや
+/// 手で再開したもの）が記録して終えていれば古くなる。まだ捨ててよければ、今 `running` かを返す。
+/// 変わっていればエラー（捨てずに止まる。もう一度起動すれば、改めて判断する）。
+pub fn confirm_abandon(conn: &Connection, state: &StateFile, run_id: i64) -> Result<bool> {
+    match plan_start(conn, state)? {
+        StartPlan::Abandon {
+            run_id: again,
+            stale_running,
+        } if again == run_id => Ok(stale_running),
+        _ => Err(Error::Invalid(format!(
+            "実行 {run_id} の状態が起動の判断の間に変わりました（別のプロセスが記録した可能性があります）。もう一度起動してください"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

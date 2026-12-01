@@ -2536,6 +2536,22 @@ fn run_stopped_before_the_first_tick_is_abandoned() {
             stale_running: true
         }
     );
+    // 実行のロックを取った後に確かめ直す: まだ捨ててよければ、今 running かを返す
+    assert!(daemon::confirm_abandon(f.db.conn(), &state, r.run_id).unwrap());
+    // ロックを取る前に読んだ後で、別のプロセスが状態の写しを記録していたら、捨てずに止まる
+    f.db.conn()
+        .execute(
+            "INSERT INTO run_checkpoints (run_id, ts, state_json) VALUES (?1, 1, '{}')",
+            [r.run_id],
+        )
+        .unwrap();
+    let e = daemon::confirm_abandon(f.db.conn(), &state, r.run_id)
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("変わりました"), "{e}");
+    f.db.conn()
+        .execute("DELETE FROM run_checkpoints WHERE run_id = ?1", [r.run_id])
+        .unwrap();
     daemon::abandon(f.db.conn(), r.run_id).unwrap();
     let status: String =
         f.db.conn()

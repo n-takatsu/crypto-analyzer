@@ -558,13 +558,13 @@ fn run(cli: Cli) -> Result<()> {
             let run_lock: Rc<RefCell<Option<daemon::FileLock>>> = Rc::new(RefCell::new(None));
             let (resume, force_running) = match &state {
                 Some(s) => match daemon::plan_start(db.conn(), s)? {
-                    daemon::StartPlan::Abandon {
-                        run_id,
-                        stale_running,
-                    } => {
+                    daemon::StartPlan::Abandon { run_id, .. } => {
                         // 最初の判断時刻の前に止まった実行は続けられない（状態の写しがない）。
                         // ほかで動いていないこと（ロック）を確かめてから aborted にし、新しく始める
                         let _lock = daemon::lock_run(&cli.db, run_id)?;
+                        // ロックを取る前に読んだ判断を、ロックを取った後に確かめ直す（その間に別の
+                        // プロセスが状態の写し・判断を記録して終えていれば、捨てずに起動をやり直す）
+                        let stale_running = daemon::confirm_abandon(db.conn(), s, run_id)?;
                         if stale_running {
                             daemon::abandon(db.conn(), run_id)?;
                         }
