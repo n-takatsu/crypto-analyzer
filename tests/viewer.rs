@@ -241,8 +241,13 @@ fn daily_pnl_and_run_list_exclude_deposits() {
         (Decimal::from(150_000), Decimal::from(1000))
     );
     // 損益率は入金を除く時間加重（1.02 ×（151000 ÷（102000 ＋ 50000））− 1）
-    let expected = 1.02 * (151000.0 / 152000.0) - 1.0;
-    assert!((ret.unwrap() - expected).abs() < 1e-12, "{ret:?}");
+    let expected =
+        Decimal::new(102, 2) * Decimal::from(151_000) / Decimal::from(152_000) - Decimal::ONE;
+    let expected = expected.to_f64().unwrap();
+    assert!(
+        (ret.unwrap() - expected).abs() < 1e-12,
+        "{ret:?} / {expected}"
+    );
 }
 
 /// 売りの数量がちょうど足りる板は、浮動小数の誤差で「足りない」としない。

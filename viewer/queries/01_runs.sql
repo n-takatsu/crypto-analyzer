@@ -1,5 +1,5 @@
 -- title: 実行の一覧と要約
--- description: すべての実行の状態・戦略・最終評価額・損益・損益率・最大ドローダウン・手数料など（v_run_summary）。時刻は JST。損益は最終評価額から元手と入金の累計を引いた額。入金のある実行（積立など）の損益率・最大ドローダウンは、入金を除く時間加重の値（report と同じ求め方）。
+-- description: すべての実行の状態・戦略・最終評価額・損益・損益率・最大ドローダウン・手数料など（v_run_summary）。時刻は JST。損益は最終評価額から元手と入金の累計を引いた額。入金のある実行（積立など）の損益率・最大ドローダウンは、入金を除く時間加重の指数で求める（損益率は report と同じ）。最大ドローダウンは最初の記録からの下落で、元手からの下落は含まない（report は元手が起点）。
 SELECT s.run_id, s.mode, r.status, s.exchange, s.strategy, r.parent_run_id, r.note,
        r.interval,
        datetime(r.started_at / 1000 + 32400, 'unixepoch') AS started_jst,

@@ -6,7 +6,7 @@
 use crypto_analyzer::report;
 use crypto_analyzer::storage::Db;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 
 const DAY: i64 = 86_400_000;
 
@@ -38,32 +38,51 @@ fn run_with(db: &Db, initial: &str, snaps: &[(&str, &str, Option<&str>)]) {
     }
 }
 
-fn summary(db: &Db) -> (Option<f64>, Option<f64>, f64, f64) {
-    db.conn()
+/// ビューが REAL で返す円の金額を、比べるために Decimal にする（円未満 6 桁で丸める）。
+fn jpy(v: f64) -> Decimal {
+    Decimal::from_f64(v).unwrap().round_dp(6).normalize()
+}
+
+/// 整数の円の金額。
+fn yen(v: i64) -> Decimal {
+    Decimal::from(v)
+}
+
+/// 損益率・最大ドローダウン（比率。金額ではないので f64 のまま近似で比べる）と、
+/// 最後の時点の入金の累計・損益（金額）。
+fn summary(db: &Db) -> (Option<f64>, Option<f64>, Decimal, Decimal) {
+    let (ret, dd, dep, pnl): (Option<f64>, Option<f64>, f64, f64) = db
+        .conn()
         .query_row(
             "SELECT total_return, max_drawdown, final_deposited_jpy, pnl_jpy FROM v_run_summary WHERE run_id = 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
-        .unwrap()
+        .unwrap();
+    (ret, dd, jpy(dep), jpy(pnl))
 }
 
-fn daily(db: &Db) -> Vec<(f64, f64)> {
+/// 日ごとの（損益, 入金）。
+fn daily(db: &Db) -> Vec<(Decimal, Decimal)> {
     let mut stmt = db
         .conn()
         .prepare(
             "SELECT total_pnl_jpy, deposit_jpy FROM v_daily_pnl WHERE run_id = 1 ORDER BY jst_date",
         )
         .unwrap();
-    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+    stmt.query_map([], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)))
         .unwrap()
-        .map(|x| x.unwrap())
+        .map(|x| {
+            let (p, d) = x.unwrap();
+            (jpy(p), jpy(d))
+        })
         .collect()
 }
 
+/// 比率の近似の比較（ビューは REAL で計算する）。期待値は Decimal で求めて渡す。
 fn close(a: f64, b: Decimal, what: &str) {
     let b = b.to_f64().unwrap();
-    assert!((a - b).abs() < 1e-9, "{what}: ビュー {a} / report {b}");
+    assert!((a - b).abs() < 1e-12, "{what}: ビュー {a} / 期待 {b}");
 }
 
 /// 元手 10 万円。1 日目に 11 万円。2 日目は値下がりで 9.9 万円になった直後に 5 万円を入金し 14.9 万円。
@@ -92,19 +111,24 @@ fn views_exclude_deposits_like_report() {
     // 日次損益: 入金の日は 149000 − 110000 − 50000 = −11000（入金を利益にしない）
     assert_eq!(
         daily(&db),
-        vec![(10000.0, 0.0), (-11000.0, 50000.0), (11000.0, 0.0)]
+        vec![
+            (yen(10000), yen(0)),
+            (yen(-11000), yen(50000)),
+            (yen(11000), yen(0))
+        ]
     );
 
     // 損益率は report と同じ時間加重。1.1 × 0.9 × (160000 / 149000) − 1
     let m = report::metrics(db.conn(), 1).unwrap();
     let (ret, dd, dep, pnl) = summary(&db);
-    close(ret.unwrap(), m.total_return.unwrap(), "損益率");
-    let expected = 1.1 * 0.9 * (160000.0 / 149000.0) - 1.0;
-    assert!((ret.unwrap() - expected).abs() < 1e-12, "{ret:?}");
+    close(ret.unwrap(), m.total_return.unwrap(), "損益率（report）");
+    let expected =
+        Decimal::new(11, 1) * Decimal::new(9, 1) * yen(160000) / yen(149000) - Decimal::ONE;
+    close(ret.unwrap(), expected, "損益率");
     // 最大ドローダウン: 入金直前の 9.9 万円（指数 0.99）は高値 1.1 から 10% の下落。入金で隠れない
-    assert!((dd.unwrap() - 0.1).abs() < 1e-12, "{dd:?}");
-    close(dd.unwrap(), m.max_drawdown, "最大ドローダウン");
-    assert_eq!((dep, pnl), (150000.0, 10000.0));
+    close(dd.unwrap(), Decimal::new(1, 1), "最大ドローダウン");
+    close(dd.unwrap(), m.max_drawdown, "最大ドローダウン（report）");
+    assert_eq!((dep, pnl), (yen(150000), yen(10000)));
 
     // イベントの切り分け: ビューと report のどちらも、イベントの日は −11000、それ以外は 21000
     let mut stmt = db
@@ -172,20 +196,41 @@ fn runs_without_deposits_keep_their_values() {
             ],
         );
         let (ret, dd, fdep, pnl) = summary(&db);
+        // 作り直す前の式を REAL で計算した値と、ビットまで同じ
         assert_eq!(ret, Some(105000.0 / 100000.0 - 1.0), "{dep}");
         assert_eq!(dd, Some((120000.0 - 90000.0) / 120000.0), "{dep}");
-        assert_eq!((fdep, pnl), (100000.0, 5000.0), "{dep}");
+        assert_eq!((fdep, pnl), (yen(100000), yen(5000)), "{dep}");
         assert_eq!(
             daily(&db),
             vec![
-                (-2000.0, 0.0),
-                (22000.0, 0.0),
-                (-30000.0, 0.0),
-                (15000.0, 0.0)
+                (yen(-2000), yen(0)),
+                (yen(22000), yen(0)),
+                (yen(-30000), yen(0)),
+                (yen(15000), yen(0))
             ],
             "{dep}"
         );
         let m = report::metrics(db.conn(), 1).unwrap();
         close(ret.unwrap(), m.total_return.unwrap(), "損益率");
     }
+}
+
+/// 元手 0 で始め、最初の記録で入金する実行（積立など）。入金直前の評価額は 0 なので、元手の時点
+/// （指数 1）を高値にせず、最初の買いのコストによる下落を最大ドローダウンに含めない。
+#[test]
+fn first_deposit_from_zero_initial_is_not_a_peak() {
+    let db = Db::open_in_memory().unwrap();
+    run_with(
+        &db,
+        "0",
+        &[("9900", "10000", Some("0")), ("9900", "10000", None)],
+    );
+    let (ret, dd, dep, pnl) = summary(&db);
+    close(dd.unwrap(), Decimal::ZERO, "最大ドローダウン");
+    close(ret.unwrap(), Decimal::new(-1, 2), "損益率");
+    assert_eq!((dep, pnl), (yen(10000), yen(-100)));
+    // report は元手（指数 1）を起点にするので、最初の買いのコストの 1% を含む
+    let m = report::metrics(db.conn(), 1).unwrap();
+    close(ret.unwrap(), m.total_return.unwrap(), "損益率（report）");
+    assert_eq!(m.max_drawdown, Decimal::new(1, 2));
 }

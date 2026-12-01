@@ -74,8 +74,10 @@ fac AS (
                           * total_jpy / (pre_deposit_jpy + flow_jpy) END
                 WHEN prev_total_jpy + flow_jpy > 0 THEN total_jpy / (prev_total_jpy + flow_jpy)
            END AS factor,
-           CASE WHEN pre_deposit_jpy IS NOT NULL AND flow_jpy > 0 AND pre_deposit_jpy + flow_jpy > 0 THEN
-                CASE WHEN prev_total_jpy > 0 THEN pre_deposit_jpy / prev_total_jpy ELSE 1.0 END
+           -- 入金直前の点は、前の評価額が正のときだけ下落の判定に使う（元手 0 で始める実行の最初の
+           -- 入金で、元手の時点を高値にしない。損益率の係数は上の factor で 1 として扱う）
+           CASE WHEN pre_deposit_jpy IS NOT NULL AND flow_jpy > 0 AND pre_deposit_jpy + flow_jpy > 0
+                 AND prev_total_jpy > 0 THEN pre_deposit_jpy / prev_total_jpy
            END AS before
     FROM step
 ),
