@@ -22,7 +22,8 @@ benchmarks = ["hold:ETH", "equal_weight:main", "cash"]   # hold:BTC は常に含
 name = "mean_reversion"
 lookback = 7               # 何本前の終値と比べるか、平均を何本で求めるか（日足なら 7 日）
 entry_drop = "0.10"        # 7 本前から 10% 以上下げた銘柄のうち、最も下げた銘柄を買う
-max_hold_bars = 14         # 平均に戻らなくても 14 回の判断で売る（0 なら上限なし）
+max_hold_bars = 14         # 平均に戻らなくても、保有を始めてから 14 本（足の本数）で売る（0 なら上限なし）
+# hold_basis = "decisions" # 上限を判断の回数で数える（既定の "bars" は時間で数え、デモの中断中・足の欠けの間も含める）
 
 [fees]
 mode = "historical"
