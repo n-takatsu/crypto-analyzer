@@ -494,6 +494,19 @@ fn count(db: &Db, sql: &str) -> i64 {
     db.conn().query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
+/// テスト用の一時ファイル・ディレクトリを、スコープを抜けるとき（テストが失敗したときも）消す。
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        } else {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 #[test]
 fn paper_run_fills_on_the_book_and_records_snapshots() {
     let f = fixture();
@@ -853,6 +866,11 @@ fn books_are_fetched_outside_the_write_transaction() {
         std::process::id()
     ));
     let _ = std::fs::remove_file(&path);
+    let _cleanup = [
+        RemoveOnDrop(path.clone()),
+        RemoveOnDrop(path.with_extension("sqlite-wal")),
+        RemoveOnDrop(path.with_extension("sqlite-shm")),
+    ];
     let f = fixture_with(Db::open(&path).unwrap());
     let probe = rusqlite::Connection::open(&path).unwrap();
     probe.busy_timeout(Duration::ZERO).unwrap();
@@ -2358,6 +2376,7 @@ fn state_file_resumes_the_run_and_locks_prevent_double_runs() {
     let dir = std::env::temp_dir().join(format!("ca-paper-state-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
     let db_path = dir.join("p.db");
     let f = fixture_with(Db::open(&db_path).unwrap());
     let state = StateFile::new(dir.join("paper.state"));
@@ -2473,6 +2492,7 @@ fn run_stopped_before_the_first_tick_is_abandoned() {
     let dir = std::env::temp_dir().join(format!("ca-paper-abandon-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
     let f = fixture_with(Db::open(dir.join("p.db")).unwrap());
     let state = StateFile::new(dir.join("paper.state"));
     // 登録の直後に中断の合図が来た（最初の判断時刻の前に止まる）
@@ -2537,6 +2557,7 @@ fn run_with_decisions_but_no_checkpoint_is_not_replaced() {
     let dir = std::env::temp_dir().join(format!("ca-paper-nockpt-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
     let f = fixture_with(Db::open(dir.join("p.db")).unwrap());
     let state = StateFile::new(dir.join("paper.state"));
     let mut s = resume_acc("20000");

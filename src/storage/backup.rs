@@ -14,7 +14,8 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::{Db, SCHEMA_VERSION, create_private_file};
 use crate::daemon::{
-    canonical_path, create_dir_all_synced, db_lock_path, sync_dir, try_lock_exclusive,
+    FileLock, StateFile, canonical_path, create_dir_all_synced, db_lock_path, sync_dir,
+    try_lock_exclusive,
 };
 use crate::{Error, Result};
 
@@ -38,9 +39,9 @@ pub struct BackupResult {
     pub removed: Vec<PathBuf>,
     /// 写しの隣（`<写し>.state`）に残した状態ファイルの実行 ID。
     pub state_recorded: Option<i64>,
-    /// 状態ファイルの実行 ID が写しにデモの実行として見つからず、残さなかったときのその ID
-    /// （復元した写しで再開できない ID を残さないため）。
-    pub state_not_in_backup: Option<i64>,
+    /// 状態ファイルの実行 ID を残さなかった理由（写しにデモの実行として見つからない・
+    /// 写しを作る間に状態ファイルが変わった）。復元した写しで再開できない ID を残さないため。
+    pub state_skipped: Option<String>,
 }
 
 fn file_name(db_path: &Path) -> String {
@@ -69,15 +70,16 @@ pub fn state_companion(backup: &Path) -> PathBuf {
 /// データベースの一貫した写しを `dir` に作る。`keep` を指定すれば、同じ DB の写しを新しい順に
 /// その数だけ残して古いものを消す（このコマンドで作った名前の写しだけが対象）。
 ///
-/// `state_id` は、写しを作る前に読んだ状態ファイルの実行 ID。写しにデモの実行として含まれる
-/// ときだけ、写しの隣の `<写し>.state` に残す（復元のときに状態ファイルを合わせる）。含まれない
-/// （状態ファイルが DB にない実行を指している）ときは残さず、`state_not_in_backup` で知らせる。
+/// `state` を渡すと、状態ファイル（`paper --state-file`）の実行 ID を写しの前後で読み、
+/// 同じ ID で、写しにデモの実行として含まれるときだけ写しの隣の `<写し>.state` に残す（復元の
+/// ときに状態ファイルを合わせる）。前後で変わった（写しの間に実行が替わった）・写しに含まれない
+/// （状態ファイルが DB にない実行を指している）ときは残さず、`state_skipped` で理由を知らせる。
 pub fn backup(
     db: &Db,
     db_path: &Path,
     dir: &Path,
     keep: Option<usize>,
-    state_id: Option<i64>,
+    state: Option<&StateFile>,
 ) -> Result<BackupResult> {
     if keep == Some(0) {
         return Err(Error::Invalid(
@@ -90,6 +92,10 @@ pub fn backup(
     // （途中で止まった不完全な写しを世代に数えて、正常な写しを消さないように）
     let partial = dir.join(format!("{name}.partial"));
     let path = dir.join(format!("{name}.bak"));
+    let state_before = match state {
+        Some(st) => st.read()?,
+        None => None,
+    };
     create_private_file(&partial)?;
     if let Err(e) = db
         .conn()
@@ -105,17 +111,18 @@ pub fn backup(
             "作った写しの確認で問題が見つかりました: {e}"
         )));
     }
-    let (state_recorded, state_not_in_backup) = match state_id {
-        Some(id) => match has_paper_run(&partial, id) {
-            Ok(true) => (Some(id), None),
-            Ok(false) => (None, Some(id)),
+    let state_after = match state {
+        Some(st) => st.read().map_err(|e| e.to_string()),
+        None => Ok(None),
+    };
+    let (state_recorded, state_skipped) =
+        match judge_state(state_before, state_after, |id| has_paper_run(&partial, id)) {
+            Ok(r) => r,
             Err(e) => {
                 let _ = std::fs::remove_file(&partial);
                 return Err(e);
             }
-        },
-        None => (None, None),
-    };
+        };
     std::fs::File::open(&partial)?.sync_all()?;
     std::fs::rename(&partial, &path)?;
     if let Some(id) = state_recorded {
@@ -155,7 +162,7 @@ pub fn backup(
         check,
         removed,
         state_recorded,
-        state_not_in_backup,
+        state_skipped,
     })
 }
 
@@ -183,6 +190,39 @@ fn check_restorable(check: &Check, path: &Path) -> Result<()> {
 
 /// 写しを読み取り専用で開き、`integrity_check` とスキーマのバージョンを確かめる。
 /// SQLite のデータベースとして開けない場合も、`ok = false` として返す。
+/// 状態ファイルの実行 ID を写しの隣に残すか決める。`before`・`after` は写しの前後で読んだ ID、
+/// `has_run` はその ID のデモの実行が写しにあるか。残す ID と、残さない理由を返す。
+fn judge_state(
+    before: Option<i64>,
+    after: std::result::Result<Option<i64>, String>,
+    has_run: impl FnOnce(i64) -> Result<bool>,
+) -> Result<(Option<i64>, Option<String>)> {
+    Ok(match (before, after) {
+        (None, Ok(None)) => (None, None),
+        (_, Err(e)) => (
+            None,
+            Some(format!("写しの後に状態ファイルを読めませんでした: {e}")),
+        ),
+        (Some(id), Ok(Some(after))) if id == after => match has_run(id)? {
+            true => (Some(id), None),
+            false => (
+                None,
+                Some(format!(
+                    "状態ファイルの実行 {id} がデータベースにデモの実行として見つかりません"
+                )),
+            ),
+        },
+        (before, Ok(after)) => (
+            None,
+            Some(format!(
+                "写しを作る間に状態ファイルが変わりました（{} → {}）",
+                before.map_or("なし".into(), |i| i.to_string()),
+                after.map_or("なし".into(), |i| i.to_string())
+            )),
+        ),
+    })
+}
+
 /// 写しに、その ID のデモの実行があるか。
 fn has_paper_run(path: &Path, run_id: i64) -> Result<bool> {
     let conn = Connection::open_with_flags(
@@ -237,19 +277,60 @@ pub fn verify(path: &Path) -> Result<Check> {
     })
 }
 
-/// 写し `from` でデータベース `db_path` を置き換える。置き換える前のデータベースを残した場所を返す。
+/// 復元の結果。
+#[derive(Debug)]
+pub struct Restored {
+    /// 置き換える前のデータベースを残した場所（なければ `None`）。
+    pub kept: Option<PathBuf>,
+    /// データベースのロック（占有）。状態ファイルを合わせ終わるまで持っておき、その間に
+    /// デモなどが古い状態ファイルで始まらないようにする。
+    pub lock: FileLock,
+}
+
+/// 今のデータベースのファイルを、中身を読まずに別名で残す（ハードリンク。できなければ写す）。
+fn keep_file(src: &Path, dst: &Path) -> Result<()> {
+    if std::fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    create_private_file(dst)?;
+    let copied = (|| -> Result<()> {
+        std::fs::copy(src, dst)?;
+        std::fs::File::open(dst)?.sync_all()?;
+        Ok(())
+    })();
+    if copied.is_err() {
+        let _ = std::fs::remove_file(dst);
+    }
+    copied
+}
+
+/// ファイルを消す（なければ何もしない）。
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// 写し `from` でデータベース `db_path` を置き換える。
 ///
 /// - 写しが壊れている・このプログラムで開けないスキーマなら拒否する（置き換える前に確かめる）。
 /// - データベースを使うプロセス（デモ・バックテストなど）があれば拒否する（データベースのロック）。
-/// - 写しを同じ場所の一時ファイルに写してから、今のデータベースとその `-wal`・`-shm` をそのまま
-///   `<DB>.before-restore-<時刻>.bak`（`-wal`・`-shm` は `.bak-wal`・`.bak-shm`）に名前を付け替えて残し、
-///   一時ファイルを置き換える。中身を読まずに付け替えるので、今のデータベースが壊れていても残せる。
-/// - 置き換えた後に開けなければ、置き換えを取り消して元に戻す。
-pub fn restore(db_path: &Path, from: &Path) -> Result<Option<PathBuf>> {
+/// - 写しは SQLite で読んで（隣に `-wal` があればその内容も含めて）同じ場所の一時ファイルに
+///   `VACUUM INTO` し、確かめてから使う。
+/// - 今のデータベースとその `-wal`・`-shm` は、中身を読まずに `<DB>.before-restore-<時刻>.bak`
+///   （`-wal`・`-shm` は `.bak-wal`・`.bak-shm`）として残す（ハードリンク。できなければ写す）。
+///   今のデータベースが壊れていても残せる。
+/// - 置き換えは一時ファイルの名前の付け替え 1 回で行うので、途中で止まってもデータベースの場所が
+///   空になることはない（今の `-wal` があれば、付け替えの直前に消す。それより前に止まれば、
+///   残した組から戻せる）。
+/// - 置き換えた後に開けなければ、残した組で元に戻す。戻しきれなければ、その旨と残した場所を返す。
+pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
     let check = verify(from)?;
     check_restorable(&check, from)?;
     let db_path = canonical_path(db_path)?;
-    let _lock = try_lock_exclusive(&db_lock_path(&db_path))?.ok_or_else(|| {
+    let lock = try_lock_exclusive(&db_lock_path(&db_path))?.ok_or_else(|| {
         Error::Invalid(
             "データベースを使っているプロセス（デモ・バックテストなど）があるため復元できません。止めてから行ってください"
                 .into(),
@@ -261,80 +342,160 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Option<PathBuf>> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    // 1. 写しを同じ場所の一時ファイルに写す（ここで失敗しても何も変えない）
+    let live = |ext: &str| db_path.with_file_name(format!("{name}{ext}"));
+    // 1. 写しを SQLite で読み、同じ場所の一時ファイルに一貫した形で写して確かめる（ここで失敗しても何も変えない）
     let tmp = db_path.with_file_name(format!("{name}.restoring-{stamp}.tmp"));
     create_private_file(&tmp)?;
-    let copied = (|| -> Result<()> {
-        std::fs::copy(from, &tmp)?;
+    let prepared = (|| -> Result<()> {
+        let src = Connection::open_with_flags(
+            from,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        src.execute("VACUUM INTO ?1", [tmp.to_string_lossy().to_string()])?;
+        drop(src);
+        let c = verify(&tmp)?;
+        check_restorable(&c, from)?;
         std::fs::File::open(&tmp)?.sync_all()?;
         Ok(())
     })();
-    if let Err(e) = copied {
+    if let Err(e) = prepared {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    // 2. 今のデータベースと -wal・-shm を、組のまま別名に付け替えて残す
+    // 2. 今のデータベースと -wal・-shm を、組のまま別名で残す（今の場所には残したまま）
     let kept = db_path.with_file_name(format!("{name}.before-restore-{stamp}.bak"));
-    let pairs: Vec<(PathBuf, PathBuf)> = ["", "-wal", "-shm"]
-        .iter()
-        .map(|ext| {
-            (
-                db_path.with_file_name(format!("{name}{ext}")),
-                kept.with_file_name(format!("{name}.before-restore-{stamp}.bak{ext}")),
-            )
-        })
-        .filter(|(from, _)| from.exists())
+    let kept_of =
+        |ext: &str| kept.with_file_name(format!("{name}.before-restore-{stamp}.bak{ext}"));
+    let exts: Vec<&str> = ["", "-wal", "-shm"]
+        .into_iter()
+        .filter(|ext| live(ext).exists())
         .collect();
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (src, dst) in &pairs {
-        if let Err(e) = std::fs::rename(src, dst) {
-            // 付け替えの途中で失敗したら、付け替えた分を戻して何も変えない
-            for (s, d) in moved.iter().rev() {
-                let _ = std::fs::rename(d, s);
-            }
-            let _ = std::fs::remove_file(&tmp);
-            return Err(Error::Invalid(format!(
-                "今のデータベースを残せないため復元しません（{}: {e}）",
-                src.display()
-            )));
+    let mut linked: Vec<PathBuf> = Vec::new();
+    let kept_all = (|| -> Result<()> {
+        for ext in &exts {
+            keep_file(&live(ext), &kept_of(ext)).map_err(|e| {
+                Error::Invalid(format!(
+                    "今のデータベースを残せないため復元しません（{}: {e}）",
+                    live(ext).display()
+                ))
+            })?;
+            linked.push(kept_of(ext));
         }
-        moved.push((src.clone(), dst.clone()));
+        sync_dir(&dir)
+    })();
+    if let Err(e) = kept_all {
+        for p in &linked {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    // 3. 写しを置き換える
-    let undo = |moved: &[(PathBuf, PathBuf)]| {
-        let _ = std::fs::remove_file(&db_path);
-        for (s, d) in moved.iter().rev() {
-            let _ = std::fs::rename(d, s);
+    // 元に戻す: 置き換えた分の -wal・-shm を消し、残した組を今の場所に戻す。
+    // 戻しきれなかったら、その内容を返す（残した組は消さない）
+    let undo = || -> std::result::Result<(), String> {
+        let mut errs = Vec::new();
+        for ext in ["-wal", "-shm"] {
+            if let Err(e) = remove_if_exists(&live(ext)) {
+                errs.push(format!("{}: {e}", live(ext).display()));
+            }
+        }
+        // 本体を先に戻す（写しの本体に元の WAL が当たらないように。本体だけ戻った状態で止まっても、
+        // 残した組は消さないので戻せる）
+        for ext in &exts {
+            let r = if ext.is_empty() {
+                std::fs::rename(kept_of(ext), live(ext))
+            } else {
+                std::fs::hard_link(kept_of(ext), live(ext))
+                    .or_else(|_| std::fs::copy(kept_of(ext), live(ext)).map(|_| ()))
+            };
+            if let Err(e) = r {
+                errs.push(format!("{}: {e}", live(ext).display()));
+            }
+        }
+        if exts.is_empty()
+            && let Err(e) = remove_if_exists(&db_path)
+        {
+            errs.push(format!("{}: {e}", db_path.display()));
+        }
+        if let Err(e) = sync_dir(&dir) {
+            errs.push(format!("{}: {e}", dir.display()));
+        }
+        if errs.is_empty() {
+            // 元に戻せたので、残した -wal・-shm の別名は要らない（本体は付け替えて戻した）
+            for ext in &exts {
+                if !ext.is_empty() {
+                    let _ = std::fs::remove_file(kept_of(ext));
+                }
+            }
+            Ok(())
+        } else {
+            Err(errs.join("; "))
         }
     };
-    if let Err(e) = std::fs::rename(&tmp, &db_path) {
-        undo(&moved);
+    let undo_message = |what: String, undo: std::result::Result<(), String>| match undo {
+        Ok(()) => Error::Invalid(format!("{what}。元に戻しました")),
+        Err(u) => Error::Invalid(format!(
+            "{what}。元に戻しきれませんでした（{u}）。置き換える前のデータベースは {} に残っています",
+            kept.display()
+        )),
+    };
+    // 3. 今の -wal・-shm を消してから（写しに古い WAL が当たらないように）、一時ファイルを付け替える
+    let replaced = (|| -> Result<()> {
+        remove_if_exists(&live("-wal"))?;
+        remove_if_exists(&live("-shm"))?;
+        std::fs::rename(&tmp, &db_path)?;
+        sync_dir(&dir)
+    })();
+    if let Err(e) = replaced {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
+        let u = undo();
+        return Err(undo_message(
+            format!("写しで置き換えられませんでした: {e}"),
+            u,
+        ));
     }
-    sync_dir(&dir)?;
     // 4. 開けること（古いスキーマなら移行すること）を確かめる。開けなければ元に戻す
     if let Err(e) = Db::open(&db_path) {
-        for ext in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(db_path.with_file_name(format!("{name}{ext}")));
-        }
-        undo(&moved);
-        return Err(Error::Invalid(format!(
-            "写しで置き換えたデータベースを開けないため、元に戻しました: {e}"
-        )));
+        let u = undo();
+        return Err(undo_message(
+            format!("写しで置き換えたデータベースを開けません: {e}"),
+            u,
+        ));
     }
-    Ok((!moved.is_empty()).then_some(kept))
+    Ok(Restored {
+        kept: (!exts.is_empty()).then_some(kept),
+        lock,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    /// テスト用の一時ディレクトリ。スコープを抜けるとき（テストが失敗したときも）消す。
+    struct TempDir(PathBuf);
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDir {
         let d = std::env::temp_dir().join(format!("ca-backup-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        TempDir(d)
     }
 
     fn insert_exchange(conn: &Connection, ex: &str) {
@@ -352,6 +513,16 @@ mod tests {
             rusqlite::params![run_id, mode],
         )
         .unwrap();
+    }
+
+    /// `-wal` を見ずに、本体だけを写して確かめる。
+    fn has_exchange_main_only(path: &Path, ex: &str) -> bool {
+        let tmp = path.with_extension("mainonly");
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::copy(path, &tmp).unwrap();
+        let r = has_exchange(&tmp, ex);
+        let _ = std::fs::remove_file(&tmp);
+        r
     }
 
     fn has_exchange(path: &Path, ex: &str) -> bool {
@@ -430,8 +601,13 @@ mod tests {
         insert_exchange(db.conn(), "x");
         insert_run(db.conn(), 7, "paper");
         insert_run(db.conn(), 8, "backtest");
-        let r = backup(&db, &path, &bk, None, Some(7)).unwrap();
-        assert_eq!((r.state_recorded, r.state_not_in_backup), (Some(7), None));
+        let st = StateFile::new(d.join("p.state"));
+        st.write(7).unwrap();
+        let r = backup(&db, &path, &bk, None, Some(&st)).unwrap();
+        assert_eq!(
+            (r.state_recorded, r.state_skipped.as_deref()),
+            (Some(7), None)
+        );
         let a = r.path;
         assert_eq!(
             std::fs::read_to_string(state_companion(&a)).unwrap().trim(),
@@ -444,14 +620,74 @@ mod tests {
         assert!(!state_companion(&b.path).exists(), "指定しなければ残さない");
         // 状態ファイルが写しにない実行（古い写しを復元した後など）やデモでない実行を指すときは残さない
         for id in [99, 8] {
-            let c = backup(&db, &path, &bk, None, Some(id)).unwrap();
-            assert_eq!((c.state_recorded, c.state_not_in_backup), (None, Some(id)));
+            st.write(id).unwrap();
+            let c = backup(&db, &path, &bk, None, Some(&st)).unwrap();
+            assert_eq!(c.state_recorded, None);
+            assert!(c.state_skipped.unwrap().contains("見つかりません"));
             assert!(c.path.exists(), "写しそのものは作る");
             assert!(
                 !state_companion(&c.path).exists(),
                 "再開できない ID は残さない"
             );
         }
+        // 状態ファイルがなければ何も残さず、知らせることもない
+        st.remove().unwrap();
+        let c = backup(&db, &path, &bk, None, Some(&st)).unwrap();
+        assert_eq!((c.state_recorded, c.state_skipped), (None, None));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 写しの前後で状態ファイルの実行 ID が変わった（写しの間に実行が替わった）ら残さない。
+    #[test]
+    fn state_changed_during_backup_is_not_recorded() {
+        let yes = |_| Ok(true);
+        assert_eq!(
+            judge_state(Some(7), Ok(Some(7)), yes).unwrap(),
+            (Some(7), None)
+        );
+        assert_eq!(judge_state(None, Ok(None), yes).unwrap(), (None, None));
+        for (before, after) in [(Some(7), Some(8)), (None, Some(8)), (Some(7), None)] {
+            let (id, why) = judge_state(before, Ok(after), |_| panic!("確かめない")).unwrap();
+            assert_eq!(id, None);
+            assert!(why.unwrap().contains("変わりました"));
+        }
+        let (id, why) = judge_state(Some(7), Err("x".into()), yes).unwrap();
+        assert_eq!(id, None);
+        assert!(why.unwrap().contains("読めません"));
+    }
+
+    /// 退避した DB（`-wal` が隣にある写し）から復元しても、WAL にだけある更新を取り込む。
+    #[test]
+    fn restore_includes_the_wal_next_to_the_backup() {
+        let d = temp_dir("restore-wal");
+        let src = d.join("src.db");
+        drop(Db::open(&src).unwrap());
+        let conn = Connection::open(&src).unwrap();
+        conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        insert_exchange(&conn, "in_wal");
+        // 接続を開いたまま（WAL を本体に戻す前に）、本体と -wal を組で写す
+        let bak = d.join("kept.bak");
+        std::fs::copy(&src, &bak).unwrap();
+        std::fs::copy(d.join("src.db-wal"), d.join("kept.bak-wal")).unwrap();
+        assert!(
+            !has_exchange_main_only(&bak, "in_wal"),
+            "本体だけには入っていない"
+        );
+        // 置き換えられる側も、WAL にだけ更新がある組にしておく
+        let path = d.join("m.db");
+        std::fs::copy(&src, &path).unwrap();
+        std::fs::copy(d.join("src.db-wal"), d.join("m.db-wal")).unwrap();
+        drop(conn);
+        let kept = restore(&path, &bak).unwrap().kept.unwrap();
+        assert!(has_exchange(&path, "in_wal"), "WAL にだけある更新も戻る");
+        assert!(
+            has_exchange(&kept, "in_wal"),
+            "置き換える前の組も WAL ごと残す"
+        );
+        // 写しから戻した DB に、置き換える前の WAL が当たっていない（開けて、確かめられる）
+        assert!(Db::open(&path).is_ok());
+        assert_eq!(verify(&path).unwrap().detail, "ok");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -480,7 +716,7 @@ mod tests {
         let e = restore(&real, &bak).err().unwrap();
         assert!(e.to_string().contains("復元できません"), "{e}");
         drop(in_use);
-        assert!(restore(&link, &bak).unwrap().is_some());
+        assert!(restore(&link, &bak).unwrap().kept.is_some());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -534,7 +770,7 @@ mod tests {
             backup(&db, &path, &d, None, None).unwrap().path
         };
         std::fs::write(&path, "broken database").unwrap();
-        let kept = restore(&path, &bak).unwrap().unwrap();
+        let kept = restore(&path, &bak).unwrap().kept.unwrap();
         assert!(has_exchange(&path, "good"));
         assert_eq!(std::fs::read(&kept).unwrap(), b"broken database");
         let _ = std::fs::remove_dir_all(&d);
@@ -586,7 +822,7 @@ mod tests {
         assert!(e.to_string().contains("復元できません"), "{e}");
         assert!(has_exchange(&path, "new"), "拒否したら何も変えない");
         drop(in_use);
-        let kept = restore(&path, &bak).unwrap().unwrap();
+        let kept = restore(&path, &bak).unwrap().kept.unwrap();
         assert!(has_exchange(&path, "old"));
         assert!(!has_exchange(&path, "new"), "写しの時点に戻る");
         assert!(

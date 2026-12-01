@@ -232,8 +232,8 @@ enum DbAction {
         /// 指定すると、このディレクトリの同じ DB の写しを新しい順にこの数だけ残し、古いものを消す（省略時は消さない）
         #[arg(long)]
         keep: Option<usize>,
-        /// デモの状態ファイル（paper --state-file）。写しを作る前に実行 ID を読み、写しの隣の <写し>.state に残す
-        /// （その実行が写しに含まれるときだけ残し、含まれなければ警告する。復元のときに状態ファイルを合わせられる）
+        /// デモの状態ファイル（paper --state-file）。写しの前後で実行 ID を読み、写しの隣の <写し>.state に残す
+        /// （前後で同じで、その実行が写しに含まれるときだけ残し、そうでなければ警告する。復元のときに状態ファイルを合わせられる）
         #[arg(long)]
         state_file: Option<PathBuf>,
     },
@@ -347,19 +347,15 @@ fn run(cli: Cli) -> Result<()> {
                 },
         } => {
             let db = Db::open(&cli.db)?;
-            // 状態ファイルは写しを作る前に読む（後から始まった実行の ID を残さないように。写しに含まれるかは backup で確かめる）
-            let state_id = match &state_file {
-                Some(p) => daemon::StateFile::new(p).read()?,
-                None => None,
-            };
-            let r = storage::backup::backup(&db, &cli.db, &to, keep, state_id)?;
+            let state = state_file.as_deref().map(daemon::StateFile::new);
+            let r = storage::backup::backup(&db, &cli.db, &to, keep, state.as_ref())?;
             println!("写しを作りました: {}", r.path.display());
             if let Some(id) = r.state_recorded {
                 println!("状態ファイルの実行 {id} を写しの隣に残しました");
             }
-            if let Some(id) = r.state_not_in_backup {
+            if let Some(why) = &r.state_skipped {
                 tracing::warn!(
-                    "状態ファイルの実行 {id} はデータベースにデモの実行として見つからないため、写しの隣に残しませんでした。状態ファイルとデータベースが合っているか確かめてください"
+                    "{why}。状態ファイルの記録は写しの隣に残しませんでした（状態ファイルとデータベースが合っているか確かめてください）"
                 );
             }
             print_check(&r.check);
@@ -399,32 +395,46 @@ fn run(cli: Cli) -> Result<()> {
                 );
                 return Ok(());
             }
-            match storage::backup::restore(&cli.db, &file)? {
+            // 写しの隣の状態ファイルの記録（<写し>.state）は、置き換える前に読んで確かめる
+            // （読めない記録のためにデータベースだけ置き換わった状態にしないように）
+            let companion = storage::backup::state_companion(&file);
+            let state_id: Option<i64> = match &state_file {
+                Some(_) if companion.exists() => Some(
+                    std::fs::read_to_string(&companion)?
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("{} を読めません", companion.display()))?,
+                ),
+                _ => None,
+            };
+            // 状態ファイルを合わせ終わるまでデータベースのロックを持つ（その間にデモが古い状態ファイルで始まらないように）
+            let restored = storage::backup::restore(&cli.db, &file)?;
+            match &restored.kept {
                 Some(kept) => println!(
                     "復元しました。置き換える前のデータベース: {}",
                     kept.display()
                 ),
                 None => println!("復元しました（置き換える前のデータベースはありませんでした）"),
             }
-            // 状態ファイルを写しの時点に合わせる（写しの隣の <写し>.state）
             if let Some(p) = &state_file {
-                let state = daemon::StateFile::new(p);
-                let companion = storage::backup::state_companion(&file);
-                if companion.exists() {
-                    let id: i64 = std::fs::read_to_string(&companion)?
-                        .trim()
-                        .parse()
-                        .with_context(|| format!("{} を読めません", companion.display()))?;
-                    state.write(id)?;
-                    println!("状態ファイル {} を実行 {id} に合わせました", p.display());
-                } else {
-                    println!(
+                match state_id {
+                    Some(id) => {
+                        daemon::StateFile::new(p).write(id).with_context(|| {
+                            format!(
+                                "データベースは復元しましたが、状態ファイル {} を実行 {id} に合わせられませんでした。デモを始める前に合わせてください",
+                                p.display()
+                            )
+                        })?;
+                        println!("状態ファイル {} を実行 {id} に合わせました", p.display());
+                    }
+                    None => println!(
                         "写しの隣に状態ファイルの記録（{}）がないため、状態ファイル {} は変えていません。写しにある実行を report などで確かめ、続ける実行の ID を書くか、新しく始めるなら状態ファイルを消してから起動してください",
                         companion.display(),
                         p.display()
-                    );
+                    ),
                 }
             }
+            drop(restored);
         }
         Command::Db {
             action: DbAction::Init,
