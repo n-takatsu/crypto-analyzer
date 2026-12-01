@@ -262,3 +262,31 @@ fn book_query_tolerates_rounding_in_sell_quantity() {
     let got = got.expect("数量が足りる板の滑りを出す");
     assert!((got - expected).abs() < 1e-9, "{got} / {expected}");
 }
+
+/// 売りの数量が実際に足りない板は、誤差の許す幅に入るほど小さい不足でも、book-stats と同じく滑りを出さない。
+#[test]
+fn book_query_rejects_slightly_insufficient_sell_quantity() {
+    let db = Db::open_in_memory().unwrap();
+    base_run(&db);
+    // 目標 0.8 に対し板の合計 0.7999999995（以前の許す幅 1e-9 では足りるとしていた）
+    exec(
+        &db,
+        r#"INSERT INTO orders (order_id, run_id, ts, exchange, pair, side, order_type, status)
+             VALUES (1, 1, 0, 'ex', 'btc_jpy', 'sell', 'market', 'filled');
+           INSERT INTO book_snapshots (snapshot_id, exchange, pair, ts, bids_json, asks_json)
+             VALUES (1, 'ex', 'btc_jpy', 0, '[["10000","0.1"],["9000","0.6999999995"]]', '[["15000","1"]]');
+           INSERT INTO fills (order_id, run_id, ts, exchange, pair, side, price, qty, fee_jpy, fee_rate, liquidity, book_snapshot_id)
+             VALUES (1, 1, 0, 'ex', 'btc_jpy', 'sell', '1', '1', '0', '0', 'taker', 1);"#,
+    );
+    let st = report::book::book_stats(db.conn(), "ex", "btc_jpy", Decimal::from(10_000)).unwrap();
+    assert_eq!(st.insufficient_sell, 1);
+    let got: Option<f64> = db
+        .conn()
+        .query_row(
+            &query_text("14_book.sql"),
+            rusqlite::named_params! {":exchange": "ex", ":pair": "btc_jpy", ":notional": 10000},
+            |r| r.get("sell_slippage"),
+        )
+        .unwrap();
+    assert_eq!(got, None, "売りの数量が足りない板の滑りは空");
+}
