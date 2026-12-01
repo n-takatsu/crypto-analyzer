@@ -87,7 +87,13 @@ pub fn backup(
         ));
     }
     create_dir_all_synced(dir)?;
-    let name = format!("{}{}", backup_prefix(db_path), stamp());
+    // 名前には時刻とプロセス ID を入れる（同じミリ秒に別のプロセスが作っても、互いの写しを置き換えない）
+    let name = format!(
+        "{}{}-{}",
+        backup_prefix(db_path),
+        stamp(),
+        std::process::id()
+    );
     // 作っている間は保持の対象にならない名前（.partial）にし、確かめてから .bak に付け替える
     // （途中で止まった不完全な写しを世代に数えて、正常な写しを消さないように）
     let partial = dir.join(format!("{name}.partial"));
@@ -304,6 +310,16 @@ fn keep_file(src: &Path, dst: &Path) -> Result<()> {
     copied
 }
 
+/// SQLite がデータベースの隣に作るファイル。
+const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// パスの末尾（ファイル名）に接尾辞を足す（UTF-8 でない名前もそのまま保つ）。
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
 /// ファイルを消す（なければ何もしない）。
 fn remove_if_exists(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
@@ -319,13 +335,14 @@ fn remove_if_exists(path: &Path) -> Result<()> {
 /// - データベースを使うプロセス（デモ・バックテストなど）があれば拒否する（データベースのロック）。
 /// - 写しは SQLite で読んで（隣に `-wal` があればその内容も含めて）同じ場所の一時ファイルに
 ///   `VACUUM INTO` し、確かめてから使う。
-/// - 今のデータベースとその `-wal`・`-shm` は、中身を読まずに `<DB>.before-restore-<時刻>.bak`
-///   （`-wal`・`-shm` は `.bak-wal`・`.bak-shm`）として残す（ハードリンク。できなければ写す）。
-///   今のデータベースが壊れていても残せる。
+/// - 今のデータベースとその `-wal`・`-shm`・`-journal` は、中身を読まずに
+///   `<DB>.before-restore-<時刻>.bak`（隣のファイルは `.bak-wal`・`.bak-shm`・`.bak-journal`）として
+///   残す（ハードリンク。できなければ写す）。今のデータベースが壊れていても残せる。
 /// - 置き換えは一時ファイルの名前の付け替え 1 回で行うので、途中で止まってもデータベースの場所が
-///   空になることはない（今の `-wal` があれば、付け替えの直前に消す。それより前に止まれば、
+///   空になることはない（今の `-wal`・`-journal` があれば、付け替えの直前に消す。そこで止まれば、
 ///   残した組から戻せる）。
-/// - 置き換えた後に開けなければ、残した組で元に戻す。戻しきれなければ、その旨と残した場所を返す。
+/// - 置き換えた後に開けなければ、残した組を写して元に戻し、戻し終えてから残した組を消す。
+///   戻しきれなければ、その旨と残した組の場所を返す（残した組は消さない）。
 pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
     let check = verify(from)?;
     check_restorable(&check, from)?;
@@ -337,14 +354,15 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
         )
     })?;
     let stamp = stamp();
-    let name = file_name(&db_path);
     let dir = db_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let live = |ext: &str| db_path.with_file_name(format!("{name}{ext}"));
+    // 名前は元のファイル名（UTF-8 でなくてもそのまま）に接尾辞を足して作る
+    let live = |ext: &str| suffixed(&db_path, ext);
     // 1. 写しを SQLite で読み、同じ場所の一時ファイルに一貫した形で写して確かめる（ここで失敗しても何も変えない）
-    let tmp = db_path.with_file_name(format!("{name}.restoring-{stamp}.tmp"));
+    // 一時ファイルの名前は ASCII だけにする（VACUUM INTO には名前を文字列で渡すため）
+    let tmp = dir.join(format!(".restoring-{stamp}-{}.tmp", std::process::id()));
     create_private_file(&tmp)?;
     let prepared = (|| -> Result<()> {
         let src = Connection::open_with_flags(
@@ -353,6 +371,7 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
         )?;
         src.execute("VACUUM INTO ?1", [tmp.to_string_lossy().to_string()])?;
         drop(src);
+        // 一時ファイルそのものを確かめる（ディレクトリの名前が UTF-8 でなく別の場所に書かれた場合も、ここで止まる）
         let c = verify(&tmp)?;
         check_restorable(&c, from)?;
         std::fs::File::open(&tmp)?.sync_all()?;
@@ -362,12 +381,11 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    // 2. 今のデータベースと -wal・-shm を、組のまま別名で残す（今の場所には残したまま）
-    let kept = db_path.with_file_name(format!("{name}.before-restore-{stamp}.bak"));
-    let kept_of =
-        |ext: &str| kept.with_file_name(format!("{name}.before-restore-{stamp}.bak{ext}"));
-    let exts: Vec<&str> = ["", "-wal", "-shm"]
-        .into_iter()
+    // 2. 今のデータベースと -wal・-shm・-journal を、組のまま別名で残す（今の場所には残したまま）
+    let kept = suffixed(&db_path, &format!(".before-restore-{stamp}.bak"));
+    let kept_of = |ext: &str| suffixed(&kept, ext);
+    let exts: Vec<&str> = std::iter::once("")
+        .chain(SIDECARS)
         .filter(|ext| live(ext).exists())
         .collect();
     let mut linked: Vec<PathBuf> = Vec::new();
@@ -390,59 +408,59 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    // 元に戻す: 置き換えた分の -wal・-shm を消し、残した組を今の場所に戻す。
-    // 戻しきれなかったら、その内容を返す（残した組は消さない）
+    // 元に戻す: 置き換えた分の -wal・-shm・-journal を消し、残した組を今の場所に写して戻す。
+    // 残した組は、戻し終えて同期するまで消さない（戻しきれなければ、その場所を示せるように）
     let undo = || -> std::result::Result<(), String> {
         let mut errs = Vec::new();
-        for ext in ["-wal", "-shm"] {
+        for ext in SIDECARS {
             if let Err(e) = remove_if_exists(&live(ext)) {
                 errs.push(format!("{}: {e}", live(ext).display()));
             }
         }
-        // 本体を先に戻す（写しの本体に元の WAL が当たらないように。本体だけ戻った状態で止まっても、
-        // 残した組は消さないので戻せる）
-        for ext in &exts {
-            let r = if ext.is_empty() {
-                std::fs::rename(kept_of(ext), live(ext)).map_err(Error::from)
-            } else {
-                // ハードリンクできなければ写して、ファイルも同期する（keep_file）
-                keep_file(&kept_of(ext), &live(ext))
-            };
+        // 本体を先に戻す（写しの本体に元の WAL が当たらないように）。残した名前は使い切らず、
+        // 別の一時名に写してから付け替える
+        if exts.contains(&"") {
+            let back = suffixed(&db_path, &format!(".undo-{stamp}.tmp"));
+            let r = keep_file(&kept, &back)
+                .and_then(|()| std::fs::rename(&back, &db_path).map_err(Error::from));
             if let Err(e) = r {
+                let _ = std::fs::remove_file(&back);
+                errs.push(format!("{}: {e}", db_path.display()));
+            }
+        } else if let Err(e) = remove_if_exists(&db_path) {
+            errs.push(format!("{}: {e}", db_path.display()));
+        }
+        for ext in exts.iter().filter(|e| !e.is_empty()) {
+            if let Err(e) = keep_file(&kept_of(ext), &live(ext)) {
                 errs.push(format!("{}: {e}", live(ext).display()));
             }
-        }
-        if exts.is_empty()
-            && let Err(e) = remove_if_exists(&db_path)
-        {
-            errs.push(format!("{}: {e}", db_path.display()));
         }
         if let Err(e) = sync_dir(&dir) {
             errs.push(format!("{}: {e}", dir.display()));
         }
-        if errs.is_empty() {
-            // 元に戻せたので、残した -wal・-shm の別名は要らない（本体は付け替えて戻した）
-            for ext in &exts {
-                if !ext.is_empty() {
-                    let _ = std::fs::remove_file(kept_of(ext));
-                }
-            }
-            Ok(())
-        } else {
-            Err(errs.join("; "))
+        if !errs.is_empty() {
+            return Err(errs.join("; "));
         }
+        // 元に戻せたので、残した組は要らない
+        for ext in &exts {
+            let _ = std::fs::remove_file(kept_of(ext));
+        }
+        let _ = sync_dir(&dir);
+        Ok(())
     };
     let undo_message = |what: String, undo: std::result::Result<(), String>| match undo {
         Ok(()) => Error::Invalid(format!("{what}。元に戻しました")),
         Err(u) => Error::Invalid(format!(
-            "{what}。元に戻しきれませんでした（{u}）。置き換える前のデータベースは {} に残っています",
+            "{what}。元に戻しきれませんでした（{u}）。置き換える前のデータベースは {}（と同じ名前に -wal・-shm・-journal を付けたもの）に残っています",
             kept.display()
         )),
     };
-    // 3. 今の -wal・-shm を消してから（写しに古い WAL が当たらないように）、一時ファイルを付け替える
+    // 3. 今の -wal・-shm・-journal を消してから（写しに古い WAL・ジャーナルが当たらないように）、
+    //    一時ファイルを付け替える
     let replaced = (|| -> Result<()> {
-        remove_if_exists(&live("-wal"))?;
-        remove_if_exists(&live("-shm"))?;
+        for ext in SIDECARS {
+            remove_if_exists(&live(ext))?;
+        }
         std::fs::rename(&tmp, &db_path)?;
         sync_dir(&dir)
     })();
@@ -689,6 +707,55 @@ mod tests {
         assert!(Db::open(&path).is_ok());
         assert_eq!(verify(&path).unwrap().detail, "ok");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 今のデータベースの隣に残ったロールバックジャーナル（-journal）は、組として残し、写しには当てない。
+    #[test]
+    fn restore_keeps_a_hot_journal_away_from_the_backup() {
+        let d = temp_dir("restore-journal");
+        let path = d.join("m.db");
+        let bak = {
+            let db = Db::open(&path).unwrap();
+            insert_exchange(db.conn(), "old");
+            backup(&db, &path, &d, None, None).unwrap().path
+        };
+        std::fs::write(d.join("m.db-journal"), b"not a real journal").unwrap();
+        let kept = restore(&path, &bak).unwrap().kept.unwrap();
+        assert!(
+            !d.join("m.db-journal").exists(),
+            "今の場所のジャーナルは消す"
+        );
+        assert_eq!(
+            std::fs::read(suffixed(&kept, "-journal")).unwrap(),
+            b"not a real journal",
+            "組として残す"
+        );
+        assert!(has_exchange(&path, "old"));
+        assert_eq!(verify(&path).unwrap().detail, "ok");
+    }
+
+    /// UTF-8 でない名前のデータベースも、その名前のまま残して置き換える。
+    #[cfg(unix)]
+    #[test]
+    fn restore_keeps_a_db_whose_name_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = temp_dir("restore-nonutf8");
+        let path = d.join(std::ffi::OsStr::from_bytes(b"m\xff.db"));
+        let bak = {
+            let db = Db::open(&path).unwrap();
+            insert_exchange(db.conn(), "old");
+            backup(&db, &path, &d, None, None).unwrap().path
+        };
+        {
+            let db = Db::open(&path).unwrap();
+            insert_exchange(db.conn(), "new");
+        }
+        let kept = restore(&path, &bak)
+            .unwrap()
+            .kept
+            .expect("今のデータベースを残す");
+        assert!(has_exchange(&kept, "new"), "置き換える前の中身を残す");
+        assert!(has_exchange(&path, "old") && !has_exchange(&path, "new"));
     }
 
     /// リンク先がまだない DB へのシンボリックリンクで共有のロックを取った後にリンク先が

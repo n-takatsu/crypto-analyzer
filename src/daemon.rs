@@ -69,11 +69,10 @@ pub fn try_lock_shared(path: &Path) -> Result<Option<FileLock>> {
 }
 
 fn with_suffix(db: &Path, suffix: &str) -> PathBuf {
-    let name = db
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "db".into());
-    db.with_file_name(format!("{name}{suffix}"))
+    // 元の名前（UTF-8 でなくてもそのまま）に接尾辞を足す
+    let mut s = db.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
 }
 
 /// ロックの名前を決めるための、ファイルの正規の場所（シンボリックリンクや `..` の違いをそろえる）。

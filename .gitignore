@@ -26,6 +26,8 @@ secrets/
 *.partial
 *.bak-wal
 *.bak-shm
+*.bak-journal
+*.undo-*.tmp
 # バックアップの写しの置き場所（例）
 backup/
 *.sqlite

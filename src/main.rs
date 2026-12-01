@@ -226,7 +226,7 @@ enum DbAction {
     Init,
     /// データベースの一貫した写しを作る（デモが動いていてもよい。#31）
     Backup {
-        /// 写しを置くディレクトリ（ネットワークドライブでもよい）。名前は `<DB のファイル名>.backup-<時刻>.bak`
+        /// 写しを置くディレクトリ（ネットワークドライブでもよい）。名前は `<DB のファイル名>.backup-<時刻>-<プロセスID>.bak`
         #[arg(long)]
         to: PathBuf,
         /// 指定すると、このディレクトリの同じ DB の写しを新しい順にこの数だけ残し、古いものを消す（省略時は消さない）
@@ -395,6 +395,12 @@ fn run(cli: Cli) -> Result<()> {
                 );
                 return Ok(());
             }
+            // 状態ファイルを使っているデモ（状態ファイルのロックを持つ）があれば、置き換えない。
+            // ロックは状態ファイルを合わせ終わるまで持つ
+            let _state_lock = match &state_file {
+                Some(p) => Some(daemon::StateFile::new(p).lock()?),
+                None => None,
+            };
             // 写しの隣の状態ファイルの記録（<写し>.state）は、置き換える前に読んで確かめる
             // （読めない記録のためにデータベースだけ置き換わった状態にしないように）
             let companion = storage::backup::state_companion(&file);
