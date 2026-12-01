@@ -2528,3 +2528,38 @@ fn run_stopped_before_the_first_tick_is_abandoned() {
     assert_eq!(status, "aborted");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 状態の写しがなくても、判断を記録している実行（写しを保存しない版で記録したなど）は、
+/// 新しく始めずに止まる（保有を引き継がずに始めないように。#31）。
+#[test]
+fn run_with_decisions_but_no_checkpoint_is_not_replaced() {
+    use crypto_analyzer::daemon::{self, StateFile};
+    let dir = std::env::temp_dir().join(format!("ca-paper-nockpt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = fixture_with(Db::open(dir.join("p.db")).unwrap());
+    let state = StateFile::new(dir.join("paper.state"));
+    let mut s = resume_acc("20000");
+    let r = try_run_with(
+        &f,
+        &mut s,
+        Opts {
+            stop_after: Some(1),
+            ..Opts::new(vec![tick(1), tick(2)])
+        },
+    )
+    .unwrap();
+    state.write(r.run_id).unwrap();
+    // 写しを保存しない版で記録した実行を再現する
+    f.db.conn()
+        .execute("DELETE FROM run_checkpoints WHERE run_id = ?1", [r.run_id])
+        .unwrap();
+    let e = daemon::plan_start(f.db.conn(), &state).err().unwrap();
+    assert!(e.to_string().contains("状態の写しがありません"), "{e}");
+    assert_eq!(
+        state.read().unwrap(),
+        Some(r.run_id),
+        "状態ファイルは消さない"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

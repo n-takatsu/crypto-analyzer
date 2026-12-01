@@ -79,8 +79,28 @@ fn with_suffix(db: &Path, suffix: &str) -> PathBuf {
 /// ロックの名前を決めるための、ファイルの正規の場所（シンボリックリンクや `..` の違いをそろえる）。
 /// ファイルがあればそのものを、なければ親ディレクトリ（なければ作る）を正規化してファイル名を付ける。
 pub fn canonical_path(path: &Path) -> Result<PathBuf> {
+    canonical_path_inner(path, 0)
+}
+
+fn canonical_path_inner(path: &Path, depth: usize) -> Result<PathBuf> {
     if path.exists() {
         return Ok(std::fs::canonicalize(path)?);
+    }
+    // リンク先がまだないシンボリックリンクは、リンク先をたどって決める（後でリンク先が作られても
+    // 同じロックになるように）
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if depth >= 40 {
+            return Err(Error::Invalid(format!(
+                "シンボリックリンクをたどりきれません: {}",
+                path.display()
+            )));
+        }
+        let target = std::fs::read_link(path)?;
+        let target = match path.parent() {
+            Some(d) if target.is_relative() => d.join(target),
+            _ => target,
+        };
+        return canonical_path_inner(&target, depth + 1);
     }
     let parent = match path.parent().filter(|d| !d.as_os_str().is_empty()) {
         Some(d) => {
@@ -279,22 +299,34 @@ pub fn plan_start(conn: &Connection, state: &StateFile) -> Result<StartPlan> {
         return Ok(StartPlan::New);
     }
     let stale_running = status == "running";
-    // 状態の写しは最初の判断時刻の処理で初めて保存する。写しがなければ判断を 1 回もしていない
     let has_checkpoint: bool = conn.query_row(
         "SELECT COUNT(*) > 0 FROM run_checkpoints WHERE run_id = ?1",
         [run_id],
         |r| r.get(0),
     )?;
-    Ok(if has_checkpoint {
-        StartPlan::Resume {
+    if has_checkpoint {
+        return Ok(StartPlan::Resume {
             run_id,
             stale_running,
-        }
-    } else {
-        StartPlan::Abandon {
-            run_id,
-            stale_running,
-        }
+        });
+    }
+    // 写しがないのは、最初の判断時刻の前に止まった実行か、写しを保存しない版（#17 より前）で
+    // 判断した実行。判断・残高の記録が 1 つもないときだけ、判断していないとして新しく始める
+    let recorded: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM decisions WHERE run_id = ?1)
+             OR EXISTS (SELECT 1 FROM equity_snapshots WHERE run_id = ?1)",
+        [run_id],
+        |r| r.get(0),
+    )?;
+    if recorded {
+        return Err(Error::Invalid(format!(
+            "状態ファイル {} の実行 {run_id} は判断を記録していますが、再開に使う状態の写しがありません（写しを保存しない版で記録した実行の可能性があります）。続けられないため、新しく始めるなら状態ファイルを消してから起動してください",
+            state.path().display()
+        )));
+    }
+    Ok(StartPlan::Abandon {
+        run_id,
+        stale_running,
     })
 }
 
@@ -367,6 +399,29 @@ mod tests {
         assert!(
             StateFile::new(d.join("q.state")).lock().is_ok(),
             "別の状態ファイルは並べて動かせる"
+        );
+        // リンク先がまだないシンボリックリンクも、リンク先と同じロックになる
+        let future = d.join("future.db");
+        let dangling = d.join("dangling.db");
+        std::os::unix::fs::symlink("future.db", &dangling).unwrap();
+        assert_eq!(
+            canonical_path(&dangling).unwrap(),
+            canonical_path(&future).unwrap()
+        );
+        let _f = lock_run(&dangling, 2).unwrap();
+        std::fs::write(&future, "").unwrap();
+        assert!(
+            lock_run(&future, 2).is_err(),
+            "リンク先が作られた後も同じロック"
+        );
+        // 使っている間（共有のロック）は、リンク先の名前での占有のロックを取れない
+        let _shared = try_lock_shared(&db_lock_path(&canonical_path(&dangling).unwrap()))
+            .unwrap()
+            .unwrap();
+        assert!(
+            try_lock_exclusive(&db_lock_path(&canonical_path(&future).unwrap()))
+                .unwrap()
+                .is_none()
         );
         let _ = std::fs::remove_dir_all(&d);
     }
