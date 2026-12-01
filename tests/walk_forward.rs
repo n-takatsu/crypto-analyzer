@@ -460,6 +460,8 @@ fn config_round_trip_from_walk_forward_to_a_backtest_config() {
     assert_eq!(out.build_strategy().unwrap().params(), params);
     let mut s = out.build_strategy().unwrap();
     let cfg = out.to_run_config(None).unwrap();
+    // paper は split_role のある設定を拒む（main.rs）。書き出した設定には残らない
+    assert_eq!(cfg.split_role, None);
     run_backtest(&db, &catalog, s.as_mut(), &cfg).unwrap();
 
     // 条件の誤り
