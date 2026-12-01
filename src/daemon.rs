@@ -168,7 +168,7 @@ impl StateFile {
             .filter(|d| !d.as_os_str().is_empty())
             .map(Path::to_path_buf);
         if let Some(d) = &dir {
-            std::fs::create_dir_all(d)?;
+            create_dir_all_synced(d)?;
         }
         let tmp = with_suffix(&self.path, ".tmp");
         {
@@ -189,6 +189,27 @@ impl StateFile {
             Err(e) => Err(e.into()),
         }
     }
+}
+
+/// ディレクトリを（なければ上の階層ごと）作り、新しく作った各ディレクトリの親を同期する
+/// （停電で、作ったディレクトリごと失われないように）。
+pub fn create_dir_all_synced(dir: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(d) = cur.filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+        missing.push(d.to_path_buf());
+        cur = d.parent();
+    }
+    std::fs::create_dir_all(dir)?;
+    // 上の階層から順に、作ったディレクトリの親を同期する
+    for d in missing.iter().rev() {
+        let parent = d
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 /// ディレクトリの内容（名前の付け替え）をディスクに同期する（Unix。ほかでは何もしない）。
@@ -347,6 +368,16 @@ mod tests {
             StateFile::new(d.join("q.state")).lock().is_ok(),
             "別の状態ファイルは並べて動かせる"
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn creates_nested_directories() {
+        let d = temp_dir("mkdir");
+        let deep = d.join("a/b/c");
+        create_dir_all_synced(&deep).unwrap();
+        assert!(deep.is_dir());
+        create_dir_all_synced(&deep).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

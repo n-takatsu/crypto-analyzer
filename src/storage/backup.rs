@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 
 use super::{Db, SCHEMA_VERSION, create_private_file};
-use crate::daemon::{canonical_path, db_lock_path, sync_dir, try_lock_exclusive};
+use crate::daemon::{
+    canonical_path, create_dir_all_synced, db_lock_path, sync_dir, try_lock_exclusive,
+};
 use crate::{Error, Result};
 
 /// 写しの確認の結果。
@@ -52,15 +54,31 @@ fn backup_prefix(db_path: &Path) -> String {
     format!("{}.backup-", file_name(db_path))
 }
 
+/// 写しに添える、状態ファイル（`paper --state-file`）の実行 ID のファイル（`<写し>.state`）。
+pub fn state_companion(backup: &Path) -> PathBuf {
+    let mut s = backup.as_os_str().to_owned();
+    s.push(".state");
+    PathBuf::from(s)
+}
+
 /// データベースの一貫した写しを `dir` に作る。`keep` を指定すれば、同じ DB の写しを新しい順に
 /// その数だけ残して古いものを消す（このコマンドで作った名前の写しだけが対象）。
-pub fn backup(db: &Db, db_path: &Path, dir: &Path, keep: Option<usize>) -> Result<BackupResult> {
+///
+/// `state_id` は、写しを作る前に読んだ状態ファイルの実行 ID。写しの隣の `<写し>.state` に残す
+/// （写しを作る前に読むので、その実行は必ず写しに含まれる。復元のときに状態ファイルを合わせる）。
+pub fn backup(
+    db: &Db,
+    db_path: &Path,
+    dir: &Path,
+    keep: Option<usize>,
+    state_id: Option<i64>,
+) -> Result<BackupResult> {
     if keep == Some(0) {
         return Err(Error::Invalid(
             "--keep は 1 以上にしてください（今作った写しまで消さないため）".into(),
         ));
     }
-    std::fs::create_dir_all(dir)?;
+    create_dir_all_synced(dir)?;
     let name = format!("{}{}", backup_prefix(db_path), stamp());
     // 作っている間は保持の対象にならない名前（.partial）にし、確かめてから .bak に付け替える
     // （途中で止まった不完全な写しを世代に数えて、正常な写しを消さないように）
@@ -83,6 +101,12 @@ pub fn backup(db: &Db, db_path: &Path, dir: &Path, keep: Option<usize>) -> Resul
     }
     std::fs::File::open(&partial)?.sync_all()?;
     std::fs::rename(&partial, &path)?;
+    if let Some(id) = state_id {
+        let companion = state_companion(&path);
+        create_private_file(&companion)?;
+        std::fs::write(&companion, format!("{id}\n"))?;
+        std::fs::File::open(&companion)?.sync_all()?;
+    }
     sync_dir(dir)?;
     let mut removed = Vec::new();
     if let Some(keep) = keep {
@@ -101,6 +125,11 @@ pub fn backup(db: &Db, db_path: &Path, dir: &Path, keep: Option<usize>) -> Resul
         let excess = found.len().saturating_sub(keep);
         for p in found.into_iter().take(excess) {
             std::fs::remove_file(&p)?;
+            match std::fs::remove_file(state_companion(&p)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
             removed.push(p);
         }
     }
@@ -304,7 +333,7 @@ mod tests {
         let writer = Connection::open(&path).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         insert_exchange(&writer, "uncommitted");
-        let r = backup(&db, &path, &d.join("bk"), None).unwrap();
+        let r = backup(&db, &path, &d.join("bk"), None, None).unwrap();
         writer.execute_batch("ROLLBACK").unwrap();
         assert!(r.check.ok, "{:?}", r.check);
         assert_eq!(r.check.schema_version, Some(super::super::SCHEMA_VERSION));
@@ -332,21 +361,41 @@ mod tests {
         std::fs::write(bk.join("note.txt"), "x").unwrap();
         let mut made = Vec::new();
         for _ in 0..3 {
-            made.push(backup(&db, &path, &bk, None).unwrap().path);
+            made.push(backup(&db, &path, &bk, None, None).unwrap().path);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let r = backup(&db, &path, &bk, Some(2)).unwrap();
+        let r = backup(&db, &path, &bk, Some(2), None).unwrap();
         assert_eq!(r.removed, vec![made[0].clone(), made[1].clone()]);
         assert!(made[2].exists() && r.path.exists());
         assert!(bk.join("other.db.backup-20000101T000000000Z.bak").exists());
         assert!(bk.join("note.txt").exists());
-        assert!(backup(&db, &path, &bk, Some(0)).is_err());
+        assert!(backup(&db, &path, &bk, Some(0), None).is_err());
         // 途中で止まった写し（.partial）は世代に数えず、正常な写しを消さない
         std::fs::write(bk.join("m.db.backup-29990101T000000000Z.partial"), "x").unwrap();
-        let r2 = backup(&db, &path, &bk, Some(2)).unwrap();
+        let r2 = backup(&db, &path, &bk, Some(2), None).unwrap();
         assert_eq!(r2.removed, vec![made[2].clone()]);
         assert!(r.path.exists() && r2.path.exists());
         assert!(bk.join("m.db.backup-29990101T000000000Z.partial").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 状態ファイルの実行 ID を写しの隣に残し、古い写しを消すときは一緒に消す。
+    #[test]
+    fn state_companion_follows_the_backup() {
+        let d = temp_dir("companion");
+        let path = d.join("m.db");
+        let db = Db::open(&path).unwrap();
+        let bk = d.join("new/nested/bk");
+        let a = backup(&db, &path, &bk, None, Some(7)).unwrap().path;
+        assert_eq!(
+            std::fs::read_to_string(state_companion(&a)).unwrap().trim(),
+            "7"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let b = backup(&db, &path, &bk, Some(1), None).unwrap();
+        assert_eq!(b.removed, vec![a.clone()]);
+        assert!(!state_companion(&a).exists(), "消した写しの記録も消す");
+        assert!(!state_companion(&b.path).exists(), "指定しなければ残さない");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -397,7 +446,7 @@ mod tests {
         let bak = {
             let db = Db::open(&path).unwrap();
             insert_exchange(db.conn(), "good");
-            backup(&db, &path, &d, None).unwrap().path
+            backup(&db, &path, &d, None, None).unwrap().path
         };
         std::fs::write(&path, "broken database").unwrap();
         let kept = restore(&path, &bak).unwrap().unwrap();
@@ -412,7 +461,7 @@ mod tests {
         let d = temp_dir("verify");
         let path = d.join("m.db");
         let db = Db::open(&path).unwrap();
-        let r = backup(&db, &path, &d, None).unwrap();
+        let r = backup(&db, &path, &d, None, None).unwrap();
         // 中ほどのページを壊す
         let mut bytes = std::fs::read(&r.path).unwrap();
         let mid = bytes.len() / 2;
@@ -438,7 +487,7 @@ mod tests {
         let bak = {
             let db = Db::open(&path).unwrap();
             insert_exchange(db.conn(), "old");
-            backup(&db, &path, &d, None).unwrap().path
+            backup(&db, &path, &d, None, None).unwrap().path
         };
         {
             let db = Db::open(&path).unwrap();

@@ -9,4 +9,5 @@ User=crypto
 WorkingDirectory=/opt/crypto-analyzer
 ExecStart=/opt/crypto-analyzer/crypto-analyzer \
   --db /opt/crypto-analyzer/data/crypto-analyzer.db \
-  db backup --to /opt/crypto-analyzer/backup --keep 14
+  db backup --to /opt/crypto-analyzer/backup --keep 14 \
+  --state-file /opt/crypto-analyzer/data/paper.state

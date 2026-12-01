@@ -232,6 +232,10 @@ enum DbAction {
         /// 指定すると、このディレクトリの同じ DB の写しを新しい順にこの数だけ残し、古いものを消す（省略時は消さない）
         #[arg(long)]
         keep: Option<usize>,
+        /// デモの状態ファイル（paper --state-file）。写しを作る前に実行 ID を読み、写しの隣の <写し>.state に残す
+        /// （その実行は必ず写しに含まれる。復元のときに状態ファイルを合わせられる）
+        #[arg(long)]
+        state_file: Option<PathBuf>,
     },
     /// 写しが壊れていないか（integrity_check）と、スキーマのバージョンを確かめる
     CheckBackup {
@@ -244,6 +248,9 @@ enum DbAction {
         /// 実際に置き換える（省略時は、確認の結果と行う内容を示すだけ）
         #[arg(long)]
         yes: bool,
+        /// デモの状態ファイル（paper --state-file）。写しの隣に <写し>.state があれば、その実行 ID に合わせる
+        #[arg(long)]
+        state_file: Option<PathBuf>,
     },
 }
 
@@ -332,11 +339,24 @@ fn run(cli: Cli) -> Result<()> {
     };
     match cli.command {
         Command::Db {
-            action: DbAction::Backup { to, keep },
+            action:
+                DbAction::Backup {
+                    to,
+                    keep,
+                    state_file,
+                },
         } => {
             let db = Db::open(&cli.db)?;
-            let r = storage::backup::backup(&db, &cli.db, &to, keep)?;
+            // 状態ファイルは写しを作る前に読む（読んだ実行が必ず写しに含まれるように）
+            let state_id = match &state_file {
+                Some(p) => daemon::StateFile::new(p).read()?,
+                None => None,
+            };
+            let r = storage::backup::backup(&db, &cli.db, &to, keep, state_id)?;
             println!("写しを作りました: {}", r.path.display());
+            if let Some(id) = state_id {
+                println!("状態ファイルの実行 {id} を写しの隣に残しました");
+            }
             print_check(&r.check);
             for p in &r.removed {
                 println!("古い写しを消しました: {}", p.display());
@@ -355,7 +375,12 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Db {
-            action: DbAction::Restore { file, yes },
+            action:
+                DbAction::Restore {
+                    file,
+                    yes,
+                    state_file,
+                },
         } => {
             let c = storage::backup::verify(&file)?;
             print_check(&c);
@@ -375,6 +400,25 @@ fn run(cli: Cli) -> Result<()> {
                     kept.display()
                 ),
                 None => println!("復元しました（置き換える前のデータベースはありませんでした）"),
+            }
+            // 状態ファイルを写しの時点に合わせる（写しの隣の <写し>.state）
+            if let Some(p) = &state_file {
+                let state = daemon::StateFile::new(p);
+                let companion = storage::backup::state_companion(&file);
+                if companion.exists() {
+                    let id: i64 = std::fs::read_to_string(&companion)?
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("{} を読めません", companion.display()))?;
+                    state.write(id)?;
+                    println!("状態ファイル {} を実行 {id} に合わせました", p.display());
+                } else {
+                    println!(
+                        "写しの隣に状態ファイルの記録（{}）がないため、状態ファイル {} は変えていません。写しにある実行を report などで確かめ、続ける実行の ID を書くか、新しく始めるなら状態ファイルを消してから起動してください",
+                        companion.display(),
+                        p.display()
+                    );
+                }
             }
         }
         Command::Db {

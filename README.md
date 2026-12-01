@@ -119,21 +119,24 @@ sudo systemctl enable --now crypto-analyzer-paper.service
 sudo systemctl enable --now crypto-analyzer-backup.timer   # 毎日のバックアップ（14 世代を残す例）
 
 # バックアップ（デモが動いていてもよい。--keep を付けたときだけ古い写しを消す）
-target/release/crypto-analyzer db backup --to backup --keep 14
+#   --state-file を付けると、写しを作る前に状態ファイルの実行 ID を読んで写しの隣（<写し>.state）に残す
+#   （先に読むので、その実行は必ず写しに含まれる。復元のときに状態ファイルを合わせられる）
+target/release/crypto-analyzer db backup --to backup --keep 14 --state-file data/paper.state
 target/release/crypto-analyzer db check-backup backup/crypto-analyzer.db.backup-<時刻>.bak
 # Docker で動かしている場合（backup をボリュームとして足す）
-docker compose run --rm -v ./backup:/app/backup paper --db /app/data/crypto-analyzer.db db backup --to /app/backup --keep 14
+docker compose run --rm -v ./backup:/app/backup paper --db /app/data/crypto-analyzer.db db backup --to /app/backup --keep 14 --state-file /app/data/paper.state
 
 # 復元（デモなどデータベースを使うプロセスを止めてから。--yes なしでは確認だけ）
-target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-<時刻>.bak --yes
+#   --state-file を付けると、写しの隣の <写し>.state があれば状態ファイルをその実行 ID に合わせる
+target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-<時刻>.bak --yes --state-file data/paper.state
 ```
 
 - 写しは持ち主だけが読める権限で作ります。写しにも秘密情報は入りません（データベースに秘密情報を置かない方針）。作っている途中の写しは `.partial` の名前で、確かめてから `.bak` に付け替えます（`--keep` の世代には `.bak` だけを数えます）。
 - `--keep` は、同じ名前のデータベースの写しを同じ場所で数えます。データベースごとに別の置き場所を使ってください。
 - 復元は、写しが壊れていないことと、このプログラムで開けるスキーマのバージョンであることを確かめてから行います。置き換える前のデータベースは、`-wal`・`-shm` も含めて名前を付け替えて `<DB>.before-restore-<時刻>.bak`（`.bak-wal`・`.bak-shm`）に残します（今のデータベースが壊れていても残せます）。置き換えた後に開けなければ元に戻します。写しが古いスキーマなら、次に開いたときに移行します（#28）。
 - **復元と状態ファイル**: 状態ファイル（`--state-file`）はデータベースとは別のファイルです。復元した写しより後に始めた実行の ID が残っていると、その実行が写しにないため、次の起動は止まります（新しく始めません）。
-  - 同じ時点の状態ファイルの写しがあれば、それに戻してください（バックアップの際に状態ファイルも一緒に写しておくと確実です）。
-  - なければ、`report` などで写しにある実行と状態を確かめてから、続けたい実行の ID を状態ファイルに書くか（`echo <実行ID> > data/paper.state`）、新しく始めるなら状態ファイルを消してから起動してください。
+  - `db backup --state-file` で取った写しなら、`db restore --state-file` で状態ファイルを写しの時点の実行 ID に合わせます（ID は写しを作る前に読むので、その実行は必ず写しに含まれます。状態ファイルを別にコピーする方法では、コピーの後にデモが新しい実行を始めると、写しにない ID になることがあります）。
+  - 記録がなければ、`report` などで写しにある実行と状態を確かめてから、続けたい実行の ID を状態ファイルに書くか（`echo <実行ID> > data/paper.state`）、新しく始めるなら状態ファイルを消してから起動してください。
 - 定期的なバックアップは OS の機能（systemd のタイマー・cron）で動かします。
 
 ## 状態
