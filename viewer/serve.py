@@ -7,6 +7,8 @@
 - 起動している間は、データベースのロック（`<DB>.lock`）を共有で持つ。デモなどと同じロックで、
   `db restore` はこれを占有で取るので、閲覧ツールが動いている間は復元が「使用中」で止まり、
   復元の最中には閲覧ツールが起動しない（読みかけのデータベースを置き換えない）。
+- 前回の復元（`db restore`）が途中で止まっている（`<DB>.restore-pending` の印が残っている）間は
+  起動しない（置き換えの途中のデータベースを読まない、#34）。
 - ほかの人もログインするマシンでは、そのマシンの利用者なら誰でも画面から記録を読める
   （閲覧側にログインの仕組みはない）。一人で使うマシンで動かす。
 - 画面のクエリは viewer/queries/*.sql から作る。各ファイルの先頭の `-- title:` と `-- description:` が
@@ -104,6 +106,12 @@ def metadata(db: Path) -> dict:
     }
 
 
+def pending_restore(db: Path):
+    """前回の復元が途中で止まっていれば、その印（`<DB>.restore-pending`）の場所を返す（#34）。"""
+    marker = Path(os.fsdecode(os.fsencode(db) + b".restore-pending"))
+    return marker if marker.exists() else None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", required=True, type=Path, help="crypto-analyzer のデータベース（例: data/crypto-analyzer.db）")
@@ -118,6 +126,14 @@ def main() -> int:
     if hold_db_lock(db) is None:
         print(f"データベース {db} を復元中のため開けません（復元が終わってから起動してください）", file=sys.stderr)
         return 3
+    marker = pending_restore(db)
+    if marker is not None:
+        print(
+            f"前回の復元（db restore）が途中で止まっています（印: {marker}）。"
+            "crypto-analyzer で復元をやり直すか、README の手順で確かめて印を消してから起動してください",
+            file=sys.stderr,
+        )
+        return 5
     version = schema_version(db)
     if version is None or version < MIN_SCHEMA_VERSION:
         # 移行前のデータベースでは、画面のクエリが新しい列を見つけられない。書き込む移行は閲覧ツールでは行わない

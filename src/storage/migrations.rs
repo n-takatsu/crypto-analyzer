@@ -32,8 +32,7 @@ pub const MIGRATIONS: &[Migration] = &[
     },
 ];
 
-/// 移行の起点（v1）の凍結した写し。移行のテストだけに使う。
-#[cfg(test)]
+/// 移行の起点（v1）の凍結した写し。起動時の形の確認（必要なテーブル・列、#34）と移行のテストに使う。
 pub const V1_SQL: &str = include_str!("../../migrations/0001_v1.sql");
 
 /// 移行の後の形を確かめる処理。
@@ -139,13 +138,15 @@ fn apply_one(
                 m.version, m.name
             )));
         }
-        if let Some(verify) = verify {
-            verify(conn)?;
-        }
+        // 版を記録してから確かめる（確かめる側が、移行後の版として最新の形を確かめられるように、#34）。
+        // 満たさなければ記録ごと確定しない
         conn.execute(
             "INSERT INTO schema_version (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![m.version, chrono::Utc::now().timestamp_millis()],
         )?;
+        if let Some(verify) = verify {
+            verify(conn)?;
+        }
         conn.execute_batch("COMMIT")?;
         Ok(())
     })();

@@ -397,3 +397,34 @@ sys.stdin.read()
     backup::restore(&path, &bak).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 前回の復元が途中で止まっている（印が残っている）間は、閲覧ツールは起動しない（#34）。
+#[test]
+fn viewer_refuses_while_a_restore_is_pending() {
+    use crypto_analyzer::daemon::canonical_path;
+    use crypto_analyzer::storage::backup::pending_restore_path;
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("ca-viewer-pending-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.db");
+    drop(Db::open(&path).unwrap());
+    let marker = pending_restore_path(&canonical_path(&path).unwrap());
+    std::fs::write(&marker, "写し=x\n").unwrap();
+    let serve = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("viewer/serve.py");
+    let out = Command::new("python3")
+        .arg(&serve)
+        .arg("--db")
+        .arg(&path)
+        .output()
+        .expect("python3 を起動できません");
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("途中で止まっています"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

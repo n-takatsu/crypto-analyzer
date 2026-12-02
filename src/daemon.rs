@@ -170,14 +170,22 @@ pub fn lock_new_run(conn: &Connection, db: &Path, run_id: i64) -> Result<FileLoc
 }
 
 /// 続ける実行の ID を覚えるファイル（`paper --state-file`）。
+///
+/// ロック（[`StateFile::lock`]）を取ると、そのときに解決した実際の場所を固定し、以降の読み書き・削除は
+/// そこに対して行う（運用中にシンボリックリンクを付け替えても、ロックと書き込み先がずれないように、#34）。
+/// 複製（`clone`）は固定した場所を共有する。
 #[derive(Debug, Clone)]
 pub struct StateFile {
     path: PathBuf,
+    fixed: std::sync::Arc<std::sync::OnceLock<PathBuf>>,
 }
 
 impl StateFile {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        StateFile { path: path.into() }
+        StateFile {
+            path: path.into(),
+            fixed: Default::default(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -186,23 +194,39 @@ impl StateFile {
 
     /// 読み書きする実際の場所（シンボリックリンクならリンク先）。ロックの名前と同じ正規の場所から
     /// 決めるので、別名のリンクで指しても、読み書きとロックが同じファイルになる。
+    /// ロックを取った後は、そのときに固定した場所。
     fn target(&self) -> Result<PathBuf> {
-        canonical_path(&self.path)
+        match self.fixed.get() {
+            Some(p) => Ok(p.clone()),
+            None => canonical_path(&self.path),
+        }
     }
 
     /// 読む・消すときの実際の場所。ファイル（またはリンク）がなければ `None`（ディレクトリは作らない）。
+    /// 「ない」以外の理由（リンク先のディレクトリに権限がないなど）で調べられなければエラーにする
+    /// （読めない状態ファイルを「ない」と扱って、新しい実行を始めないように、#34）。
     fn existing_target(&self) -> Result<Option<PathBuf>> {
+        let not_found = |e: &std::io::Error| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            )
+        };
+        if let Some(p) = self.fixed.get() {
+            return match std::fs::metadata(p) {
+                Ok(_) => Ok(Some(p.clone())),
+                Err(e) if not_found(&e) => Ok(None),
+                Err(e) => Err(e.into()),
+            };
+        }
         match std::fs::symlink_metadata(&self.path) {
-            Ok(_) => {
-                if self.path.exists() {
-                    Ok(Some(std::fs::canonicalize(&self.path)?))
-                } else {
-                    // リンク先がまだないシンボリックリンク
-                    Ok(None)
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Ok(None),
+            Ok(_) => match std::fs::canonicalize(&self.path) {
+                Ok(p) => Ok(Some(p)),
+                // リンク先がまだないシンボリックリンク
+                Err(e) if not_found(&e) => Ok(None),
+                Err(e) => Err(e.into()),
+            },
+            Err(e) if not_found(&e) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
@@ -226,15 +250,28 @@ impl StateFile {
 
     /// 状態ファイルのロック（`<状態ファイル>.lock`）を取る。同じ状態ファイルで 2 つのプロセスが
     /// 起動しないように、起動時の判断の前に取り、終わるまで持つ。取れなければエラー。
+    ///
+    /// 取れたら、そのときに解決した実際の場所を固定する（以降の読み書き・削除はそこに対して行う）。
     pub fn lock(&self) -> Result<FileLock> {
-        let path = with_suffix(&canonical_path(&self.path)?, ".lock");
-        try_lock_exclusive(&path)?.ok_or_else(|| {
+        let target = self.target()?;
+        let path = with_suffix(&target, ".lock");
+        let lock = try_lock_exclusive(&path)?.ok_or_else(|| {
             Error::Invalid(format!(
                 "状態ファイル {} は別のプロセスが使っています（{} がロックされています）",
                 self.path.display(),
                 path.display()
             ))
-        })
+        })?;
+        // 複製が別のスレッドで先に別の場所に固定していたら、ロックと書き込み先がずれるので渡さない
+        let fixed = self.fixed.get_or_init(|| target.clone());
+        if *fixed != target {
+            return Err(Error::Invalid(format!(
+                "状態ファイル {} は別の場所（{}）に固定されています（ロックの間にリンクが付け替えられた可能性があります）",
+                self.path.display(),
+                fixed.display()
+            )));
+        }
+        Ok(lock)
     }
 
     /// 実行 ID を書く（一時ファイルに書いてディスクに同期してから置き換え、置き換えも同期する。
@@ -636,5 +673,59 @@ mod tests {
         assert_eq!(real.read().unwrap(), Some(7));
         alias.remove().unwrap();
         assert_eq!(real.read().unwrap(), None);
+    }
+
+    /// ロックを取った後にシンボリックリンクを付け替えても、読み書き・削除はロックを取ったときの
+    /// 場所に対して行う（ロックと書き込み先がずれない、#34）。複製も同じ場所を使う。
+    #[cfg(unix)]
+    #[test]
+    fn state_file_target_is_fixed_when_locked() {
+        let d = temp_dir("state-fixed");
+        std::fs::write(d.join("a.state"), "1\n").unwrap();
+        std::fs::write(d.join("b.state"), "2\n").unwrap();
+        std::os::unix::fs::symlink(d.join("a.state"), d.join("link.state")).unwrap();
+        let s = StateFile::new(d.join("link.state"));
+        let _held = s.lock().unwrap();
+        let copy = s.clone();
+        // 付け替える
+        std::fs::remove_file(d.join("link.state")).unwrap();
+        std::os::unix::fs::symlink(d.join("b.state"), d.join("link.state")).unwrap();
+        assert_eq!(s.read().unwrap(), Some(1));
+        copy.write(9).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.state")).unwrap().trim(),
+            "9"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("b.state")).unwrap().trim(),
+            "2"
+        );
+        s.remove().unwrap();
+        assert!(!d.join("a.state").exists());
+        assert!(d.join("b.state").exists());
+    }
+
+    /// 状態ファイルを調べられない（リンク先のディレクトリに権限がないなど）ときは「ない」と扱わず、
+    /// エラーにする（#34）。
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_state_file_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp_dir("state-perm");
+        let sub = d.join("locked");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("paper.state"), "3\n").unwrap();
+        std::os::unix::fs::symlink(sub.join("paper.state"), d.join("link.state")).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let s = StateFile::new(d.join("link.state"));
+        let r = s.read();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // root では権限に関わらず読めるので、そのときは確かめない
+        if std::fs::metadata(sub.join("paper.state")).is_ok()
+            && r.as_ref().is_ok_and(|v| v.is_some())
+        {
+            return;
+        }
+        assert!(r.is_err(), "{r:?}");
     }
 }
