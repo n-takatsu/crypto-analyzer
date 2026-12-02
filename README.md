@@ -24,16 +24,25 @@ cargo build --release
 # 1. データベースを作成
 target/release/crypto-analyzer db init
 
-# 2. 条件ファイルを取り込む（examples/catalog.bitbank.template.toml の「要確認」を公式情報で埋めてから）
+# 2. 条件ファイルを用意して取り込む（ローソク足の取得より先に、取引所・銘柄の登録が要る）
+#    ひな形をコピーし、「要確認」を公式情報で埋める。手数料は、まず現在の料率の 1 行だけでよい
+#    （過去の改定は、検証する期間が決まってから、その期間の分だけ足す。手順 4 を参照）
+cp examples/catalog.bitbank.template.toml catalog/bitbank.toml
 target/release/crypto-analyzer catalog import catalog/bitbank.toml
 
-# 3. ローソク足を取得（公開 API、キー不要）または CSV から取り込む
+# 3. ローソク足を取得（公開 API、キー不要）または CSV から取り込む。検証したい期間を決めて取得する
 target/release/crypto-analyzer fetch --pair btc_jpy --interval 1day --from 2023-01-01 --to 2025-01-01
 #    銘柄リスト main の ETH も判断の対象にするなら、eth_jpy も取得する（足のない銘柄は判断から外れる）
+#    設定例の比較基準 hold:ETH・equal_weight:main も ETH の足を使う
 target/release/crypto-analyzer fetch --pair eth_jpy --interval 1day --from 2023-01-01 --to 2025-01-01
 target/release/crypto-analyzer import-csv --exchange bitbank --pair btc_jpy --interval 1day btc_jpy.csv
 
-# 4. バックテストを実行（設定例: examples/run.hold_btc.example.toml）
+# 4. バックテストを実行
+#    設定例をコピーし（*.local.toml は .gitignore 済み）、[run] の from / to を、ローソク足を取得した期間の中にする
+#    その期間に有効な手数料が条件ファイルになければ「…時点で有効な手数料（fee_schedules）」が見つからないと止まる。
+#    そのときは、止まった時点の料率と改定日を公式のお知らせで確かめて catalog/bitbank.toml に行を足し、取り込み直す
+#    （行は新しい順に書き足してよく、effective_to は通常不要。取り込み直しても重複しない）
+cp examples/run.hold_btc.example.toml run.local.toml
 target/release/crypto-analyzer backtest --config run.local.toml
 
 # 4'. モメンタム・ローテーションのパラメータ総当たり（設定例: examples/grid.momentum.example.toml）
@@ -69,7 +78,8 @@ target/release/crypto-analyzer compare --run 1 --run 2 --haircut 0 --unprotected
 target/release/crypto-analyzer compare --scenario-peers-of 1
 
 # 7. 取引所だけを変えた実行を並べる（GMOコインの条件ファイル・ローソク足を用意してから）
-target/release/crypto-analyzer catalog import examples/catalog.gmocoin.template.toml   # 「要確認」を記入してから
+cp examples/catalog.gmocoin.template.toml catalog/gmocoin.toml   # 「要確認」を記入してから取り込む
+target/release/crypto-analyzer catalog import catalog/gmocoin.toml
 target/release/crypto-analyzer fetch --exchange gmocoin --pair btc_jpy --interval 1day --from 2024-01-01 --to 2025-01-01
 target/release/crypto-analyzer backtest --config examples/run.momentum.gmocoin.example.toml
 target/release/crypto-analyzer compare --peers-of 1 --out compare.csv
