@@ -15,7 +15,7 @@ use rusqlite::{Connection, OpenFlags};
 use super::{Db, SCHEMA_VERSION, create_private_file, file_path, try_create_private_file};
 use crate::daemon::{
     FileLock, StateFile, canonical_path, create_dir_all_synced, db_lock_path, lock_exclusive_wait,
-    sync_dir, try_lock_exclusive,
+    sync_dir, try_lock_db_exclusive,
 };
 use crate::{Error, Result};
 
@@ -553,6 +553,30 @@ fn prepare_copy(from: &Path, tmp: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 置き換えに使う一時ファイル（持ち主だけが読める権限で作る）に、今のデータベースのグループの
+/// 読み取りの権限を引き継ぐ（#43。閲覧専用のアカウントが、復元した後もグループで読めるように）。
+/// 一時ファイルと今のデータベースのグループが同じときだけ引き継ぐ（別のグループに読ませないように）。
+/// 引き継ぐのはグループの読み取りだけで、書き込み・ほかの人の権限は付けない。今のデータベースが
+/// なければ、持ち主だけのままにする。
+fn match_group_read(tmp: &Path, live: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let live_meta = match std::fs::metadata(live) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let tmp_meta = std::fs::metadata(tmp)?;
+        if live_meta.gid() == tmp_meta.gid() && live_meta.mode() & 0o040 != 0 {
+            std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o640))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (tmp, live);
+    Ok(())
+}
+
 /// 置き換えに使う一時ファイルの識別子を読み、記録（あれば）と照合する（[`restore_checked`]）。
 fn check_staged(tmp: &Path, expected: Option<ExpectedState<'_>>) -> Result<()> {
     let id = super::identity_of_file(tmp).map_err(|e| {
@@ -747,7 +771,7 @@ pub fn restore_checked(
     let check = verify(from)?;
     check_restorable(&check, from)?;
     let db_path = canonical_path(db_path)?;
-    let lock = try_lock_exclusive(&db_lock_path(&db_path))?.ok_or_else(|| {
+    let lock = try_lock_db_exclusive(&db_lock_path(&db_path))?.ok_or_else(|| {
         Error::Invalid(
             "データベースを使っているプロセス（デモ・バックテスト・閲覧ツールなど）があるため復元できません。止めてから行ってください"
                 .into(),
@@ -763,7 +787,9 @@ pub fn restore_checked(
     // 1. 写しを SQLite で読み、同じ場所の一時ファイルに一貫した形で写して確かめる（ここで失敗しても何も変えない）
     // 一時ファイルの名前は ASCII だけにする（VACUUM INTO には名前を文字列で渡すため）
     let tmp = dir.join(format!(".restoring-{stamp}-{}.tmp", std::process::id()));
-    let staged = prepare_copy(from, &tmp).and_then(|()| check_staged(&tmp, expected));
+    let staged = prepare_copy(from, &tmp)
+        .and_then(|()| check_staged(&tmp, expected))
+        .and_then(|()| match_group_read(&tmp, &db_path));
     if let Err(e) = staged {
         for ext in std::iter::once("").chain(SIDECARS) {
             let _ = std::fs::remove_file(suffixed(&tmp, ext));
@@ -1425,11 +1451,36 @@ mod tests {
         assert!(check_openable(&path, &broken).is_err());
         assert!(restore_checked(&path, &broken, Some(&state), exp(7, None)).is_err());
         no_change("識別子の行がない");
-        // 合っていれば復元する
+        // 合っていれば復元する。今のデータベースのグループの読み取りの権限は、復元した後も残す（#43）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
         restore_checked(&path, &bak, Some(&state), exp(7, Some(&copy_id)))
             .unwrap()
             .finish()
             .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640, "{mode:o}");
+            // 写し（VACUUM INTO で WAL でない形）を復元しても、データベースは WAL になる
+            let jm: String = Connection::open(&path)
+                .unwrap()
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(jm, "wal");
+            // 持ち主だけの権限のデータベースを復元すれば、持ち主だけのまま
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            restore_checked(&path, &bak, Some(&state), exp(7, Some(&copy_id)))
+                .unwrap()
+                .finish()
+                .unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
         assert_eq!(
             crate::storage::identity_of_file(&path).unwrap(),
             Some(copy_id)
@@ -1455,6 +1506,26 @@ mod tests {
             .finish()
             .unwrap();
         assert!(check_no_pending_restore(&path).is_ok());
+    }
+
+    /// バックアップの写し（VACUUM INTO で WAL でない形）を復元しても、データベースは WAL になる
+    /// （閲覧ツールの読み取りがデモの書き込みを待たせないように、#43 で見つけた）。
+    #[test]
+    fn restored_backup_is_in_wal_mode() {
+        let d = temp_dir("restore-wal");
+        let path = d.join("m.db");
+        let bak = backup(&Db::open(&path).unwrap(), &path, &d, None, None)
+            .unwrap()
+            .path;
+        let mode_of = |p: &Path| -> String {
+            Connection::open(p)
+                .unwrap()
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_ne!(mode_of(&bak), "wal", "写しは WAL でない（前提）");
+        restore(&path, &bak).unwrap().finish().unwrap();
+        assert_eq!(mode_of(&path), "wal");
     }
 
     /// 復元前の確認は、壊れていなくても必要なテーブルがない写しを拒否する（置き換える前に止める）。

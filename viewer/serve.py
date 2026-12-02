@@ -22,6 +22,7 @@
 """
 
 import argparse
+import errno
 import fcntl
 import sqlite3
 import json
@@ -76,7 +77,10 @@ def hold_db_lock(db: Path):
     path = os.fsencode(db) + b".lock"
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o640)
-    except PermissionError:
+    except OSError as e:
+        # 権限がない（EACCES・EPERM）だけでなく、読み取りだけのマウント（EROFS）でも読み取りだけで開く
+        if e.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
         fd = os.open(path, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)

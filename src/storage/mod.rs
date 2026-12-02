@@ -116,6 +116,7 @@ impl Db {
         }
         let conn = Connection::open_with_flags(file_path(path), open_flags())?;
         persist_wal(&conn)?;
+        ensure_wal(&conn)?;
         let mut db = Db { conn };
         db.init(Some(path), migrations::MIGRATIONS)?;
         Ok(db)
@@ -125,6 +126,8 @@ impl Db {
     /// 一時ファイルそのものが写しなので）。復元で、置き換える前に開けることを確かめるのに使う。
     pub(crate) fn open_copy(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(file_path(path), open_flags())?;
+        // 写し（VACUUM INTO）は WAL でない形で作られるので、復元で置き換える前に WAL にしておく
+        ensure_wal(&conn)?;
         let mut db = Db { conn };
         db.init(None, migrations::MIGRATIONS)?;
         Ok(db)
@@ -202,6 +205,20 @@ impl Db {
         }
         verify_tables(&self.conn)
     }
+}
+
+/// データベースを WAL モードにする（既に WAL なら何もしない）。新しく作るときは `schema.sql` で
+/// WAL にするが、`VACUUM INTO` で作った写し（バックアップ）は WAL でない形になる。そのため、写しを
+/// 復元したデータベースが WAL でないまま残り、閲覧ツールの読み取りがデモの書き込みを待たせることが
+/// あった（#43 で見つけた）。開くたびに確かめて WAL にする。
+fn ensure_wal(conn: &Connection) -> Result<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Error::Invalid(format!(
+            "データベースを WAL モードにできません（今のモード: {mode}）"
+        )));
+    }
+    Ok(())
 }
 
 /// 最後の接続を閉じても `-wal`・`-shm` を消さずに残す（`SQLITE_FCNTL_PERSIST_WAL`、#43）。
