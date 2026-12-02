@@ -115,10 +115,11 @@ impl Db {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open_with_flags(file_path(path), open_flags())?;
-        persist_wal(&conn)?;
-        ensure_wal(&conn)?;
         let mut db = Db { conn };
         db.init(Some(path), migrations::MIGRATIONS)?;
+        // スキーマを確かめてから（開けないデータベースの形を変えないように）、WAL にして -wal・-shm を残す
+        ensure_wal(&db.conn)?;
+        persist_wal(&db.conn)?;
         Ok(db)
     }
 
@@ -126,10 +127,10 @@ impl Db {
     /// 一時ファイルそのものが写しなので）。復元で、置き換える前に開けることを確かめるのに使う。
     pub(crate) fn open_copy(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(file_path(path), open_flags())?;
-        // 写し（VACUUM INTO）は WAL でない形で作られるので、復元で置き換える前に WAL にしておく
-        ensure_wal(&conn)?;
         let mut db = Db { conn };
         db.init(None, migrations::MIGRATIONS)?;
+        // 写し（VACUUM INTO）は WAL でない形で作られるので、復元で置き換える前に WAL にしておく
+        ensure_wal(&db.conn)?;
         Ok(db)
     }
 

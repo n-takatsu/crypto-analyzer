@@ -557,18 +557,25 @@ fn prepare_copy(from: &Path, tmp: &Path) -> Result<()> {
 /// 読み取りの権限を引き継ぐ（#43。閲覧専用のアカウントが、復元した後もグループで読めるように）。
 /// 一時ファイルと今のデータベースのグループが同じときだけ引き継ぐ（別のグループに読ませないように）。
 /// 引き継ぐのはグループの読み取りだけで、書き込み・ほかの人の権限は付けない。今のデータベースが
-/// なければ、持ち主だけのままにする。
+/// なければ、置き場が setgid（グループを決めている）ときだけグループに読ませ、そうでなければ持ち主
+/// だけのままにする。
 fn match_group_read(tmp: &Path, live: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let live_meta = match std::fs::metadata(live) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        let tmp_meta = std::fs::metadata(tmp)?;
+        let share = match std::fs::metadata(live) {
+            Ok(m) => m.gid() == tmp_meta.gid() && m.mode() & 0o040 != 0,
+            // 今のデータベースがなければ（初めての復元）、置き場が setgid でグループを決めているときだけ
+            // （README の閲覧専用のアカウントの置き場）、そのグループに読ませる
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let dir = live.parent().unwrap_or(Path::new("."));
+                let d = std::fs::metadata(dir)?;
+                d.mode() & 0o2000 != 0 && d.gid() == tmp_meta.gid()
+            }
             Err(e) => return Err(e.into()),
         };
-        let tmp_meta = std::fs::metadata(tmp)?;
-        if live_meta.gid() == tmp_meta.gid() && live_meta.mode() & 0o040 != 0 {
+        if share {
             std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o640))?;
         }
     }
@@ -1017,6 +1024,15 @@ pub fn restore_checked(
             format!("写しで置き換えたデータベースを開けません: {e}"),
             u,
         ));
+    }
+    // 5. 置き換える前のデータベースを残した組は、持ち主だけが読める権限にする（#43。閲覧のグループが、
+    //    もう閲覧ツールに出ない記録を読み続けないように）。ここでは今の場所はすでに置き換わっており、
+    //    残した組は今のファイルと別のファイル（ハードリンクの相手はもうない）なので、今のデータベースの
+    //    権限は変わらない。変えられなくても復元は終える（読めるのは置き換える前に読めた記録）
+    #[cfg(unix)]
+    for ext in &exts {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(kept_of(ext), std::fs::Permissions::from_mode(0o600));
     }
     Ok(Restored {
         kept: (!exts.is_empty()).then_some(kept),
@@ -1512,7 +1528,7 @@ mod tests {
     /// （閲覧ツールの読み取りがデモの書き込みを待たせないように、#43 で見つけた）。
     #[test]
     fn restored_backup_is_in_wal_mode() {
-        let d = temp_dir("restore-wal");
+        let d = temp_dir("restore-wal-mode");
         let path = d.join("m.db");
         let bak = backup(&Db::open(&path).unwrap(), &path, &d, None, None)
             .unwrap()
@@ -1524,8 +1540,29 @@ mod tests {
                 .unwrap()
         };
         assert_ne!(mode_of(&bak), "wal", "写しは WAL でない（前提）");
-        restore(&path, &bak).unwrap().finish().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let r = restore(&path, &bak).unwrap();
+        let kept = r.kept.clone().unwrap();
+        r.finish().unwrap();
         assert_eq!(mode_of(&path), "wal");
+        // 置き換える前の組は持ち主だけの権限にし、今のデータベースはグループが読めるまま（#43）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(perm(&kept), 0o600);
+            assert_eq!(perm(&path), 0o640);
+            for ext in ["-wal", "-shm"] {
+                let k = suffixed(&kept, ext);
+                if k.exists() {
+                    assert_eq!(perm(&k), 0o600, "{ext}");
+                }
+            }
+        }
     }
 
     /// 復元前の確認は、壊れていなくても必要なテーブルがない写しを拒否する（置き換える前に止める）。
