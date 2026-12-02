@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::daemon::{FileLock, run_lock_path, try_lock_exclusive};
 use crate::domain::Timestamp;
@@ -129,8 +129,13 @@ fn run_sizes(conn: &Connection) -> Result<HashMap<i64, (u64, u64)>> {
         .collect())
 }
 
-fn all_runs(conn: &Connection) -> Result<Vec<RunInfo>> {
-    let sizes = run_sizes(conn)?;
+/// すべての実行。`with_sizes` なら行数・大きさの目安も入れる（全テーブルを読むので重い）。
+fn all_runs(conn: &Connection, with_sizes: bool) -> Result<Vec<RunInfo>> {
+    let sizes = if with_sizes {
+        run_sizes(conn)?
+    } else {
+        HashMap::new()
+    };
     let mut stmt = conn.prepare(
         "SELECT run_id, mode, strategy, status, parent_run_id, started_at, note
          FROM runs ORDER BY run_id",
@@ -209,10 +214,12 @@ pub struct ListFilter {
 
 /// 実行の一覧と大きさ。
 pub fn list_runs(conn: &Connection, filter: &ListFilter) -> Result<Vec<ListRow>> {
-    let runs = all_runs(conn)?;
+    let runs = all_runs(conn, true)?;
     let children = children_map(&runs);
     let by_id: HashMap<i64, &RunInfo> = runs.iter().map(|r| (r.run_id, r)).collect();
-    if let Some(p) = filter.parent
+    // --all は --parent より優先する（--all のときは親を確かめない）
+    if !filter.all
+        && let Some(p) = filter.parent
         && !by_id.contains_key(&p)
     {
         return Err(Error::NotFound(format!("実行 {p}")));
@@ -321,9 +328,13 @@ impl DeletePlan {
 
 /// 指定した実行の記録を消す（`apply` が `false` なら、消す対象を示すだけで何も変えない）。
 ///
-/// 1 つのトランザクション（`BEGIN IMMEDIATE`）の中で、選び・確かめ・消す。`db_path` を渡すと、
-/// デモの実行の実行のロック（`<DB>.run-<ID>.lock`）を取って、別のプロセスで動いている（再開中を含む）
-/// デモを守る。取ったロックは消し終えるまで持つ。
+/// - 確認だけ（`apply = false`）は読み取りのトランザクションで行い、書き込みを止めない。行数に加えて
+///   大きさの目安も出す（全テーブルを読む）。
+/// - 消す（`apply = true`）ときは、1 つのトランザクション（`BEGIN IMMEDIATE`）の中で、選び・確かめ・
+///   消す。この間は書き込みを止めるので、全体の大きさの集計はせず、選んだ実行の行数だけを数える。
+///   消した実行は `deleted_runs` に残し、その ID を使い回さない（`recorder::insert_run`）。
+/// - `db_path` を渡すと、デモの実行の実行のロック（`<DB>.run-<ID>.lock`）を取って、別のプロセスで動いている
+///   （再開中を含む）デモを守る。取ったロックは確定（COMMIT）または取り消し（ROLLBACK）の後まで持つ。
 pub fn delete_runs(
     conn: &Connection,
     db_path: Option<&Path>,
@@ -336,23 +347,25 @@ pub fn delete_runs(
             "消す実行を指定してください（実行 ID、またはモード・状態・始めた時刻の条件）".into(),
         ));
     }
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let result = (|| {
-        let mut locks = Vec::new();
-        let plan = plan_inner(conn, db_path, sel, opts, &mut locks)?;
-        if apply && !plan.delete.is_empty() {
-            delete_inner(conn, &plan)?;
-        }
-        Ok(DeletePlan {
-            applied: apply && !plan.delete.is_empty(),
-            ..plan
-        })
-    })();
-    match &result {
-        Ok(p) if p.applied => conn.execute_batch("COMMIT")?,
-        _ => conn.execute_batch("ROLLBACK")?,
+    // ロックはトランザクションより長く持つ（先に宣言し、後で手放す）
+    let mut locks: Vec<FileLock> = Vec::new();
+    let behavior = if apply {
+        TransactionBehavior::Immediate
+    } else {
+        TransactionBehavior::Deferred
+    };
+    // 手放すと（確定しなかったとき・確定に失敗したときも）取り消す
+    let tx = Transaction::new_unchecked(conn, behavior)?;
+    let mut plan = plan_inner(&tx, db_path, sel, opts, !apply, &mut locks)?;
+    if apply && !plan.delete.is_empty() {
+        delete_inner(&tx, &plan)?;
+        tx.commit()?;
+        plan.applied = true;
+    } else {
+        drop(tx);
     }
-    result
+    drop(locks);
+    Ok(plan)
 }
 
 fn plan_inner(
@@ -360,9 +373,10 @@ fn plan_inner(
     db_path: Option<&Path>,
     sel: &Selection,
     opts: DeleteOptions,
+    with_sizes: bool,
     locks: &mut Vec<FileLock>,
 ) -> Result<DeletePlan> {
-    let runs = all_runs(conn)?;
+    let runs = all_runs(conn, with_sizes)?;
     let by_id: HashMap<i64, &RunInfo> = runs.iter().map(|r| (r.run_id, r)).collect();
     for id in &sel.runs {
         if !by_id.contains_key(id) {
@@ -485,6 +499,14 @@ fn fill_ids(conn: &Connection, ids: &BTreeSet<i64>) -> Result<()> {
 }
 
 fn delete_inner(conn: &Connection, plan: &DeletePlan) -> Result<()> {
+    // 消した実行を残す（ID を使い回さないように。recorder::insert_run）
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "INSERT OR REPLACE INTO deleted_runs (run_id, mode, strategy, parent_run_id, status, started_at, deleted_at)
+         SELECT run_id, mode, strategy, parent_run_id, status, started_at, ?1 FROM runs
+         WHERE run_id IN (SELECT run_id FROM temp.prune_runs)",
+        [now],
+    )?;
     for t in RUN_TABLES {
         conn.execute(
             &format!("DELETE FROM {t} WHERE run_id IN (SELECT run_id FROM temp.prune_runs)"),
@@ -506,19 +528,32 @@ fn delete_inner(conn: &Connection, plan: &DeletePlan) -> Result<()> {
     Ok(())
 }
 
+/// VACUUM の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VacuumResult {
+    pub before: DbSize,
+    pub after: DbSize,
+    /// WAL を本体に書き戻して切り詰められたか。`false` なら、ほかの接続が読み取り中などで
+    /// WAL ファイルが残っている（VACUUM 自体は済んでいる）。
+    pub wal_truncated: bool,
+}
+
 /// 空いたページを戻す（`VACUUM`）。呼び出し側で、データベースを使うほかのプロセスがいないこと
-/// （データベースのロックを占有で取れたこと）を確かめてから呼ぶ。前後の大きさを返す。
-pub fn vacuum(conn: &Connection) -> Result<(DbSize, DbSize)> {
+/// （データベースのロックを占有で取れたこと）を確かめてから呼ぶ。
+pub fn vacuum(conn: &Connection) -> Result<VacuumResult> {
     let before = db_size(conn)?;
     conn.execute_batch("VACUUM")?;
-    // WAL に残った分も本体に書き戻して、WAL ファイルを切り詰める
-    let _: Option<(i64, i64, i64)> = conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+    // WAL に残った分も本体に書き戻して、WAL ファイルを切り詰める。先頭の列が 1 なら、ほかの接続が
+    // 使っていて書き戻し・切り詰めが終わっていない（WAL でなければ行は返らない）
+    let busy: Option<i64> = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
         .optional()?;
     let after = db_size(conn)?;
-    Ok((before, after))
+    Ok(VacuumResult {
+        before,
+        after,
+        wal_truncated: busy != Some(1),
+    })
 }
 
 /// 大きさの表示（KB・MB・GB）。
@@ -538,15 +573,20 @@ pub fn human_bytes(b: u64) -> String {
 
 /// 一覧の表。
 pub fn list_table(conn: &Connection, filter: &ListFilter) -> Result<String> {
-    let rows = list_runs(conn, filter)?;
-    let size = db_size(conn)?;
+    // 一覧と大きさを同じ時点の値にする（読み取りのトランザクション。手放すと終わる）
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+    let rows = list_runs(&tx, filter)?;
+    let size = db_size(&tx)?;
+    drop(tx);
     let mut s = String::new();
     s.push_str(&format!(
         "データベースの大きさ: {}（うち空き {}。空きは db vacuum で戻せます）\n",
         human_bytes(size.total_bytes),
         human_bytes(size.free_bytes)
     ));
-    if !filter.all {
+    if filter.all {
+        s.push_str("すべての実行の一覧（行数・大きさは各実行自身の分。子孫の数だけ示す）\n");
+    } else {
         s.push_str(match filter.parent {
             Some(_) => "子の実行の一覧（子孫の分を含めた行数・大きさ）\n",
             None => "親を持たない実行の一覧（子孫の分を含めた行数・大きさ。子の実行は --parent <ID> か --all で並べます）\n",
@@ -568,8 +608,13 @@ pub fn list_table(conn: &Connection, filter: &ListFilter) -> Result<String> {
                 .unwrap_or_else(|| "-".into()),
             r.descendants,
             Timestamp(r.run.started_at).to_jst_string(),
-            r.total_rows,
-            human_bytes(r.total_bytes),
+            // --all は各実行自身の分、それ以外は子孫を含めた分
+            if filter.all { r.run.rows } else { r.total_rows },
+            human_bytes(if filter.all {
+                r.run.approx_bytes
+            } else {
+                r.total_bytes
+            }),
             r.run.note.as_deref().unwrap_or("")
         ));
     }
@@ -584,12 +629,17 @@ pub fn plan_text(p: &DeletePlan) -> String {
     if p.delete.is_empty() {
         s.push_str("消す実行はありません。\n");
     } else {
+        // 大きさの目安は確認のときだけ出す（消すときは書き込みを止める間に全体を数えない）
+        let size = if p.applied {
+            String::new()
+        } else {
+            format!("、大きさの目安 {}", human_bytes(p.approx_bytes()))
+        };
         s.push_str(&format!(
-            "{}実行 {} 件（記録 {} 行、大きさの目安 {}）:\n",
+            "{}実行 {} 件（記録 {} 行{size}）:\n",
             if p.applied { "消した" } else { "消す" },
             p.delete.len(),
             p.rows(),
-            human_bytes(p.approx_bytes())
         ));
         for r in &p.delete {
             s.push_str(&format!(
@@ -651,7 +701,7 @@ mod tests {
             .conn()
             .prepare(
                 "SELECT m.name FROM sqlite_master AS m, pragma_table_info(m.name) AS c
-                 WHERE m.type = 'table' AND c.name = 'run_id' AND m.name != 'runs'",
+                 WHERE m.type = 'table' AND c.name = 'run_id' AND m.name NOT IN ('runs', 'deleted_runs')",
             )
             .unwrap();
         let tables: BTreeSet<String> = stmt

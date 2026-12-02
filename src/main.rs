@@ -269,7 +269,7 @@ enum DbAction {
         state_file: Option<PathBuf>,
     },
     /// 空いたページを戻してファイルを小さくする（VACUUM）。データベースを使うほかのプロセス（デモなど）を
-    /// 止めてから行う。一時的に、データベースと同じくらいの空き容量が要る
+    /// 止めてから行う。一時的に、データベースのファイルの最大 2 倍ほどの空き容量が要る
     Vacuum,
     /// 写しが壊れていないか（integrity_check）と、スキーマのバージョンを確かめる
     CheckBackup {
@@ -471,8 +471,7 @@ fn run(cli: Cli) -> Result<()> {
                 },
             )?;
             let db = Db::open(&cli.db)?;
-            let (before, after) = storage::runs::vacuum(db.conn())?;
-            print_vacuum(before, after);
+            print_vacuum(&storage::runs::vacuum(db.conn())?);
         }
         Command::Runs {
             action:
@@ -555,11 +554,14 @@ fn run(cli: Cli) -> Result<()> {
                     "※ デモの実行を消しました。その実行 ID を書いた状態ファイル（paper --state-file）があれば、消してから起動してください。"
                 );
             }
-            if vacuum && yes {
+            // 消したときだけ VACUUM する（消すものがなければ作り直さない）
+            if vacuum && plan.applied {
                 match exclusive {
                     Some(_) => {
-                        let (before, after) = storage::runs::vacuum(db.conn())?;
-                        print_vacuum(before, after);
+                        let r = storage::runs::vacuum(db.conn()).context(
+                            "記録は消しました（確定済み）が、VACUUM は終わっていません。原因（空き容量など）を解消してから、runs delete ではなく db vacuum だけを行ってください",
+                        )?;
+                        print_vacuum(&r);
                     }
                     None => println!(
                         "※ データベースをほかのプロセスが使っているため、VACUUM は行いませんでした。止めてから db vacuum で容量を戻してください。"
@@ -934,7 +936,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 print!("{}", report::summary(db.conn(), r.run_id)?);
             } else {
-                let r = run_paper_set(&db, &catalog, &mut candidates, opts)?;
+                let r = run_paper_set(&db, &catalog, &mut candidates, opts, Some(&cli.db))?;
                 print_set_result(&r);
                 if r.all_failed() {
                     bail!(
@@ -1405,14 +1407,19 @@ fn publish_new_file(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> 
     result
 }
 
-fn print_vacuum(before: storage::runs::DbSize, after: storage::runs::DbSize) {
+fn print_vacuum(r: &storage::runs::VacuumResult) {
     use storage::runs::human_bytes;
     println!(
         "VACUUM しました: {} → {}（{} 減）",
-        human_bytes(before.total_bytes),
-        human_bytes(after.total_bytes),
-        human_bytes(before.total_bytes.saturating_sub(after.total_bytes))
+        human_bytes(r.before.total_bytes),
+        human_bytes(r.after.total_bytes),
+        human_bytes(r.before.total_bytes.saturating_sub(r.after.total_bytes))
     );
+    if !r.wal_truncated {
+        println!(
+            "※ ほかの接続が読み取り中などで、WAL ファイル（<DB>-wal）を切り詰められませんでした。容量の回収は終わっていません。データベースを使うものをすべて止めてから、もう一度 db vacuum を行ってください。"
+        );
+    }
 }
 
 fn proposal_header(

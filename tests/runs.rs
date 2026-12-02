@@ -436,7 +436,50 @@ fn selection_by_conditions() {
     };
     let plan = delete_runs(db.conn(), None, &bt, DeleteOptions::default(), false).unwrap();
     assert!(plan.kept.is_empty());
-    assert!(plan.delete.iter().all(|r| r.mode == "backtest"));
+    // 評価分析の親と子、単独の a・b がすべて選ばれ、デモ p は入らない
+    let mut expected: Vec<i64> = std::iter::once(wf)
+        .chain(children(&db, wf))
+        .chain([a, b])
+        .collect();
+    expected.sort();
+    assert_eq!(
+        plan.delete.iter().map(|r| r.run_id).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+/// 消した実行の ID は使い回さない（消した後に始めた実行は、消した ID より大きい ID になる）。
+/// 消した実行は deleted_runs に残る。
+#[test]
+fn deleted_run_ids_are_not_reused() {
+    let (db, catalog) = fill(Db::open_in_memory().unwrap());
+    let (_wf, _a, b, p) = record_runs(&db, &catalog);
+    let newest = p.max(b);
+    delete_runs(
+        db.conn(),
+        None,
+        &only(&[newest]),
+        DeleteOptions {
+            include_paper: true,
+            include_running: false,
+        },
+        true,
+    )
+    .unwrap();
+    let (mode, deleted_at): (String, i64) = db
+        .conn()
+        .query_row(
+            "SELECT mode, deleted_at FROM deleted_runs WHERE run_id = ?1",
+            [newest],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(!mode.is_empty() && deleted_at > 0);
+    let mut s = momentum(3, "0.02").build().unwrap();
+    let next = run_backtest(&db, &catalog, s.as_mut(), &config())
+        .unwrap()
+        .run_id;
+    assert_eq!(next, newest + 1, "消した ID {newest} を使い回さない");
 }
 
 /// 一覧は、親を持たない実行を子孫の分を合算して並べる。--parent で子、--all ですべて。
@@ -475,6 +518,42 @@ fn list_shows_sizes_with_descendants() {
     )
     .unwrap();
     assert_eq!(all.len(), 4 + kids.len());
+    // --all は --parent より優先する（ない親でもエラーにしない）
+    let all2 = list_runs(
+        db.conn(),
+        &ListFilter {
+            all: true,
+            parent: Some(999_999),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(all2.len(), all.len());
+    assert!(
+        list_runs(
+            db.conn(),
+            &ListFilter {
+                parent: Some(999_999),
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+    // --all の表は各実行自身の行数を示す（親の行は親自身の分）
+    let table = crypto_analyzer::storage::runs::list_table(
+        db.conn(),
+        &ListFilter {
+            all: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let parent_line = table
+        .lines()
+        .find(|l| l.starts_with(&format!("{wf} | ")))
+        .unwrap();
+    let cols: Vec<&str> = parent_line.split(" | ").collect();
+    assert_eq!(cols[7], w.run.rows.to_string(), "{parent_line}");
     let paper = list_runs(
         db.conn(),
         &ListFilter {
@@ -535,7 +614,9 @@ fn vacuum_returns_the_space() {
         true,
     )
     .unwrap();
-    let (before, after) = vacuum(db.conn()).unwrap();
+    let r = vacuum(db.conn()).unwrap();
+    assert!(r.wal_truncated);
+    let (before, after) = (r.before, r.after);
     assert!(before.free_bytes > 0);
     assert!(
         after.total_bytes < before.total_bytes,

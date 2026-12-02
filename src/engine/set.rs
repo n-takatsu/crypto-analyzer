@@ -323,11 +323,14 @@ impl BookSource for SharedBookHandle {
 ///
 /// 時刻源は 1 つで、判断時刻ごとに足を（全候補で共有して）取り直し、そろったら各候補の判断を
 /// 順に処理する。足がそろわなければ、その判断時刻は全候補で見送る。
+/// `db_path` を渡すと、親と開始した各候補の実行の実行のロック（`<DB>.run-<ID>.lock`）を取り、
+/// 終わるまで持つ（動いている間に `runs delete` などで消されないように、#32）。
 pub fn run_paper_set(
     db: &Db,
     catalog: &Catalog,
     candidates: &mut [Candidate],
     mut opts: PaperOptions<'_>,
+    db_path: Option<&std::path::Path>,
 ) -> Result<SetResult> {
     validate_candidates(candidates)?;
     for c in candidates.iter() {
@@ -357,6 +360,17 @@ pub fn run_paper_set(
     }
     let range_to = first.range.to;
     let parent = insert_parent(db, catalog, candidates, "paper")?;
+    // 実行のロック（親と、開始した候補）。この関数の終わりまで持つ
+    let mut run_locks = Vec::new();
+    if let Some(p) = db_path {
+        match crate::daemon::lock_run(p, parent) {
+            Ok(l) => run_locks.push(l),
+            Err(e) => {
+                recorder::finish_run(db.conn(), parent, "failed")?;
+                return Err(e);
+            }
+        }
+    }
     let cfgs: Vec<RunConfig> = candidates.iter().map(|c| child_cfg(c, parent)).collect();
     let labels: Vec<String> = candidates.iter().map(|c| c.label.clone()).collect();
 
@@ -423,7 +437,21 @@ pub fn run_paper_set(
     // 実行を登録する。登録できなかった候補は、実行を残さずに外す
     let mut active: Vec<bool> = vec![true; runners.len()];
     for (k, (i, r)) in runners.iter_mut().enumerate() {
-        match r.start(true) {
+        let started = r.start(true).and_then(|()| match db_path {
+            Some(p) => match crate::daemon::lock_run(p, r.run_id) {
+                Ok(l) => {
+                    run_locks.push(l);
+                    Ok(())
+                }
+                Err(e) => {
+                    // 登録した実行は、動かさないので failed にして残す
+                    recorder::finish_run(db.conn(), r.run_id, "failed")?;
+                    Err(e)
+                }
+            },
+            None => Ok(()),
+        });
+        match started {
             Ok(()) => results[*i].run_id = Some(r.run_id),
             Err(e) => {
                 results[*i].error = Some(e.to_string());
