@@ -146,7 +146,7 @@ def main() -> int:
         print(
             f"データベースのロック {os.fsdecode(os.fsencode(db) + b'.lock')} を開けません（{e.strerror}）。"
             "閲覧ツールのアカウントがロックのファイルを読めるか確かめてください。"
-            "ファイルがなければ crypto-analyzer で一度データベースを開くと作られます（README の「閲覧専用のアカウント」）",
+            "ファイルがなければ crypto-analyzer で一度データベースを開くと作られます（docs/viewer.md の「閲覧専用のアカウントで動かす」）",
             file=sys.stderr,
         )
         return 6
@@ -157,7 +157,7 @@ def main() -> int:
     if marker is not None:
         print(
             f"前回の復元（db restore）が途中で止まっています（印: {marker}）。"
-            "crypto-analyzer で復元をやり直すか、README の手順で確かめて印を消してから起動してください",
+            "crypto-analyzer で復元をやり直すか、docs/operations.md の「復元が途中で止まったとき」の手順で確かめて印を消してから起動してください",
             file=sys.stderr,
         )
         return 5

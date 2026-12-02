@@ -567,7 +567,7 @@ fn match_group_read(tmp: &Path, live: &Path) -> Result<()> {
         let share = match std::fs::metadata(live) {
             Ok(m) => m.gid() == tmp_meta.gid() && m.mode() & 0o040 != 0,
             // 今のデータベースがなければ（初めての復元）、置き場が setgid でグループを決めているときだけ
-            // （README の閲覧専用のアカウントの置き場）、そのグループに読ませる
+            // （docs/viewer.md の閲覧専用のアカウントの置き場）、そのグループに読ませる
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let dir = live.parent().unwrap_or(Path::new("."));
                 let d = std::fs::metadata(dir)?;
@@ -668,7 +668,7 @@ pub fn check_no_pending_restore(db_path: &Path) -> Result<()> {
     let marker = pending_restore_path(&canonical_path(db_path)?);
     match std::fs::read_to_string(&marker) {
         Ok(detail) => Err(Error::Invalid(format!(
-            "前回の復元（db restore）が途中で止まっています（印: {}）。同じ写しでもう一度 db restore --yes を行うか、README の「復元が途中で止まったとき」の手順でデータベースと状態ファイルを確かめてから印を消してください。印の内容: {}",
+            "前回の復元（db restore）が途中で止まっています（印: {}）。同じ写しでもう一度 db restore --yes を行うか、docs/operations.md の「復元が途中で止まったとき」の手順でデータベースと状態ファイルを確かめてから印を消してください。印の内容: {}",
             marker.display(),
             detail.trim().replace('\n', "、")
         ))),
