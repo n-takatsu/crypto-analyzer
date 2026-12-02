@@ -4,6 +4,7 @@
 //! tick ごとに DB を引かない。予定外の市場イベントを返す口は設けない（§13）。
 
 pub mod import;
+pub mod sync;
 
 use std::collections::HashMap;
 
@@ -150,6 +151,36 @@ struct WatchMember {
     removed_at: Option<Timestamp>,
 }
 
+/// 手数料を確かめられていない期間（`fee_unverified_periods`、#47）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnverifiedFeePeriod {
+    pub exchange: ExchangeId,
+    pub pair: String,
+    /// 公開 API の値が登録済みの行と違った（`changed`）なら true。しきい値より長く確かめて
+    /// いなかっただけ（`unchecked`）なら false。
+    pub changed: bool,
+    /// 期間 `[from, to)`。`to` は今回確かめた時刻。
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub detected_at: Timestamp,
+    /// `changed` のときの、登録済みの値と公開 API の値（maker, taker）。
+    pub old: Option<(Decimal, Decimal)>,
+    pub new: Option<(Decimal, Decimal)>,
+    /// `changed` の期間の中に適用開始のある行が足され、改定日を補ったとみなせるか。
+    pub resolved: bool,
+}
+
+impl UnverifiedFeePeriod {
+    /// この期間のせいでバックテストを止めるか（改定日を補っていない `changed`）。
+    pub fn blocks(&self) -> bool {
+        self.changed && !self.resolved
+    }
+
+    fn overlaps(&self, from: Timestamp, to: Timestamp) -> bool {
+        self.from < to && from < self.to
+    }
+}
+
 /// 条件の読み取り口。
 /// 市場イベント（`market_events`）のうち、売買ルールに使う項目。
 #[derive(Debug, Clone, PartialEq)]
@@ -212,10 +243,75 @@ pub struct Catalog {
     events: HashMap<(ExchangeId, String), Vec<InstrumentEvent>>,
     yield_programs: Vec<Period<YieldProgram>>,
     watchlists: HashMap<String, (i64, Vec<WatchMember>)>,
+    unverified_fees: Vec<UnverifiedFeePeriod>,
 }
 
 fn opt_dec(s: Option<String>) -> Result<Option<Decimal>> {
     s.as_deref().map(parse_dec).transpose()
+}
+
+/// 手数料の行のうち、ペア `pair` に当たるもの（ペア個別の指定と、取引所の全ペアへの指定）。
+fn fee_rows_for<'a>(
+    rows: &'a [Period<FeeRow>],
+    pair: &'a str,
+) -> impl Iterator<Item = &'a Period<FeeRow>> {
+    rows.iter()
+        .filter(move |p| p.value.pair.as_deref().is_none_or(|q| q == pair))
+}
+
+/// 確かめられていない期間を読み、`changed` の期間が補われたか（期間の中に適用開始のある行があるか）を決める。
+fn load_unverified_fees(
+    conn: &Connection,
+    fees: &HashMap<ExchangeId, Vec<Period<FeeRow>>>,
+) -> Result<Vec<UnverifiedFeePeriod>> {
+    let mut stmt = conn.prepare(
+        "SELECT exchange, pair, kind, period_from, period_to, detected_at,
+                old_maker_rate, old_taker_rate, new_maker_rate, new_taker_rate
+         FROM fee_unverified_periods ORDER BY exchange, pair, period_from, period_id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            [
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ],
+        ))
+    })?;
+    let pair_of = |a: Option<String>, b: Option<String>| -> Result<Option<(Decimal, Decimal)>> {
+        Ok(match (opt_dec(a)?, opt_dec(b)?) {
+            (Some(m), Some(t)) => Some((m, t)),
+            _ => None,
+        })
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        let (exchange, pair, kind, from, to, detected, [om, ot, nm, nt]) = row?;
+        let (from, to) = (Timestamp(from), Timestamp(to));
+        let changed = kind == "changed";
+        let resolved = changed
+            && fee_rows_for(fees.get(&exchange).map(Vec::as_slice).unwrap_or(&[]), &pair)
+                .any(|p| from < p.from && p.from < to);
+        out.push(UnverifiedFeePeriod {
+            exchange,
+            pair,
+            changed,
+            from,
+            to,
+            detected_at: Timestamp(detected),
+            old: pair_of(om, ot)?,
+            new: pair_of(nm, nt)?,
+            resolved,
+        });
+    }
+    Ok(out)
 }
 
 impl Catalog {
@@ -276,6 +372,7 @@ impl Catalog {
                 },
             });
         }
+        c.unverified_fees = load_unverified_fees(conn, &c.fees)?;
 
         let mut stmt = conn.prepare(
             "SELECT withdrawal_fee_id, exchange, asset, effective_from, effective_to, fee_qty
@@ -446,7 +543,32 @@ impl Catalog {
     }
 
     /// 時刻 t に有効な売買手数料。ペア個別の指定を優先する。見つからなければエラー（0 とみなさない）。
+    ///
+    /// 公開 API で改定を見つけたが改定日が分からない期間（#47）にかかる時刻は、登録済みの行があっても
+    /// エラーにする（その期間のどこかで料率が変わっており、どちらの値かを決められないため）。
     pub fn fee_at(&self, exchange: &str, pair: &str, t: Timestamp) -> Result<FeeRate> {
+        if let Some(u) = self.unverified_fees.iter().find(|u| {
+            u.blocks() && u.exchange == exchange && u.pair == pair && u.from <= t && t < u.to
+        }) {
+            return Err(Error::Invalid(format!(
+                "{exchange} {pair} の手数料は、{}〜{} のどこかで{}変わっています（公開 API で {} に見つけました）。\
+                 改定日を公式のお知らせで確かめ、その日からの行を条件ファイルに足して取り込んでください\
+                 （確かめられていない期間は `catalog gaps` で一覧できます）",
+                u.from.to_jst_string(),
+                u.to.to_jst_string(),
+                match (u.old, u.new) {
+                    (Some((om, ot)), Some((nm, nt))) => format!(
+                        " maker {} / taker {} から maker {} / taker {} に",
+                        crate::domain::fmt_dec(om),
+                        crate::domain::fmt_dec(ot),
+                        crate::domain::fmt_dec(nm),
+                        crate::domain::fmt_dec(nt)
+                    ),
+                    _ => String::new(),
+                },
+                u.detected_at.to_jst_string()
+            )));
+        }
         let rows = self.fees.get(exchange).map(Vec::as_slice).unwrap_or(&[]);
         let pick = |want_pair: Option<&str>| {
             rows.iter()
@@ -464,6 +586,57 @@ impl Catalog {
             taker: row.value.taker,
             schedule_id: Some(row.value.id),
         })
+    }
+
+    /// `[from, to)` のうち、`exchange` `pair` に有効な手数料の行がない期間（#47）。古い順。
+    pub fn missing_fee_periods(
+        &self,
+        exchange: &str,
+        pair: &str,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Vec<(Timestamp, Timestamp)> {
+        let rows = self.fees.get(exchange).map(Vec::as_slice).unwrap_or(&[]);
+        let mut spans: Vec<(Timestamp, Timestamp)> = fee_rows_for(rows, pair)
+            .map(|p| (p.from, p.to.unwrap_or(Timestamp(i64::MAX))))
+            .collect();
+        spans.sort();
+        let mut out = Vec::new();
+        let mut cur = from;
+        for (a, b) in spans {
+            if cur >= to {
+                break;
+            }
+            if b <= cur {
+                continue;
+            }
+            if a > cur {
+                out.push((cur, a.min(to)));
+            }
+            cur = cur.max(b);
+        }
+        if cur < to {
+            out.push((cur, to));
+        }
+        out
+    }
+
+    /// `[from, to)` と重なる、手数料を確かめられていない期間（#47）。`exchange` `pair` が `None` なら絞らない。
+    pub fn unverified_fee_periods(
+        &self,
+        exchange: Option<&str>,
+        pair: Option<&str>,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Vec<&UnverifiedFeePeriod> {
+        self.unverified_fees
+            .iter()
+            .filter(|u| {
+                exchange.is_none_or(|e| u.exchange == e)
+                    && pair.is_none_or(|p| u.pair == p)
+                    && u.overlaps(from, to)
+            })
+            .collect()
     }
 
     /// 時刻 t に有効な送金手数料（数量）と、その `withdrawal_fees` の ID。

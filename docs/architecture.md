@@ -195,6 +195,7 @@ flowchart TD
 
 - 約定ごとに、使った `fee_schedule_id` を `fills` に残す。後から「どの料率で計算されたか」をたどれる。
 - 料率は公式情報で確認した値を `fee_schedules` に登録する。コードに既定値を埋め込まない。
+- 現在の料率は、取引所の公開 API から取得して登録・照合できる（§4.4、#47）。過去の改定履歴は API で取れないため、条件ファイルで補う。
 
 ### 4.3 Catalog（時点ごとの条件参照）
 
@@ -222,6 +223,21 @@ pub enum ListingStatus {
 - 実行開始時に必要な期間分をメモリに読み込み、tick ごとに DB を引かない。
 - 有効な手数料が見つからない時刻があればエラーにする（黙って 0 として扱わない）。
 - 予定外のイベント（`unscheduled`）を返す口は `Catalog` に設けない。売買判断の経路から構造的に参照できないようにする（§13）。
+- 公開 API で改定を見つけたが改定日が分からない期間（§4.4）にかかる時刻も、`fee_at` はエラーにする（その期間のどこかで料率が変わっており、どちらの値かを決められないため）。
+
+### 4.4 公開 API からの条件の取得と照合（#47）
+
+条件ファイルを手で用意しなくても、ローソク足の取得とバックテストを始められるようにする。過去の改定履歴は API で取れないので、足りない期間と確かめられていない期間を示して、人が補う。
+
+- **取得元**（API キー不要）: bitbank `GET https://api.bitbank.cc/v1/spot/pairs`（`quote_asset = jpy` のペア。`unit_amount` を最小注文数量、`amount_digits`・`price_digits` から数量・価格の刻み、`maker_fee_rate_quote`・`taker_fee_rate_quote` を手数料にする。手数料が base 建てのペアは手数料を取らない、§8.3）、GMOコイン `GET https://api.coin.z.com/public/v1/symbols`（`BTC` など現物の銘柄だけ。`BTC_JPY` などはレバレッジ取引なので使わない）。
+- **`catalog sync`**: 取引所・銘柄・売買ペアを登録し（取引所の名前など、手で登録した値は変えない。最小注文数量と刻みは API の値で更新する）、手数料を照合する。手数料の行は、ペアごとに今回確かめた時刻から始まる行として足す。`--since <日時>` を付けると、手数料の行がまだないペアについて、その日時から有効な行として登録する（利用者が「この日時から変わっていない」とみなす場合。その間は `unchecked` の期間として記録する）。
+- **照合**（`catalog sync` と、デモの起動時の最初の判断の前）: その時点で有効な登録済みの行（ペア個別の指定を優先）と、API の値を比べる。
+  - 一致すれば、`fee_checks` に（取引所, ペア）ごとの最後に確かめた時刻と、一致した行を記録する。同じ行を前に確かめてから、しきい値（既定 24 時間。`--unchecked-hours`）より長く空いていれば、その期間を `unchecked` として記録する（その間に改定されて元の値に戻った場合は検出できないため。バックテストは止めない）。
+  - 違えば、今回確かめた時刻から始まる行を足す（デモはそのまま新しい値で続ける）。前に確かめた時刻（その行を確かめていなければ、行の適用開始）から今回までを `changed` として記録する。
+  - `fee_checks`・`fee_unverified_periods` は `fee_schedules` と別のテーブルにする。確かめた時刻が変わるたびに、再開時の条件の比較（`runs.conditions_digest`、§6.1）が変わらないようにするため。新しい行を足したときは、条件が変わったものとして再開の履歴に残る。
+  - デモの起動時の照合は、登録済みのペアだけを対象にし、取得に失敗しても警告して続ける（次に確かめたときに、その間を記録する）。`paper --no-fee-check` で行わない。動き続けているデモは、起動し直すまで照合しない。
+- **改定日の補い**: `changed` の期間の中に適用開始のある行（ペア個別か取引所全体）を条件ファイルで足すと、補ったとみなし、その期間で `fee_at` を止めなくなる。
+- **足りない期間の確認**: `catalog gaps` は、登録済みのペアごとに、手数料の行がない期間（既定ではそのペアの最も古いローソク足から現在まで）と、確かめられていない期間を一覧にする。`backtest` は、実行の前に、実行の期間と実行で読む銘柄の売買ペアについて同じものを警告として並べる（`engine::fee_warnings`）。
 
 ---
 
@@ -1050,6 +1066,8 @@ source_url = "https://..."
 |---|---|---|
 | `db init` | スキーマ適用 | #3 |
 | `catalog import <file>` | 手入力の条件ファイルを取り込み | #3 |
+| `catalog sync --exchange [--pair ...] [--since] [--watchlist --asset ...] [--unchecked-hours]` | 公開 API から売買ペア・現在の手数料を取得して登録・照合（§4.4） | #47 |
+| `catalog gaps [--exchange] [--pair] [--from] [--to]` | 手数料の行がない期間と、確かめられていない期間の一覧（§4.4） | #47 |
 | `fetch --exchange --pair --interval --from --to` | 公開 API からローソク足を取得・保存 | #3 |
 | `import-csv --exchange --pair --interval <file>` | CSV からローソク足を取り込み | #3 |
 | `backtest --strategy --params --watchlist --exchange [--fee-exchange]` | 1 回のバックテスト（ストレスシナリオは設定ファイルの `[scenario]`、#15） | #3 / #4 / #15 |
@@ -1059,7 +1077,7 @@ source_url = "https://..."
 | `compare --run <id> --run <id> [--peers-of <id>] [--rule-peers-of <id>] [--scenario-peers-of <id>] [--out <csv>] [--haircut] [--unprotected-haircut]` | 複数の実行を並べて比較（取引所・手数料体系の比較、利確分の移し先の比較、予定イベント・異常な値動きのルールの有無の比較、ストレスシナリオの有無の比較、取引所破綻を仮定した評価額） | #5 / #6 / #14 / #15 |
 | `export --run <id> --table <名前>` | CSV 出力 | #3 |
 | `runs list [--parent <id>] [--all] [--mode] [--status]` / `runs delete ... [--yes] [--vacuum]` / `db vacuum` | 実行の記録の一覧と大きさ、指定した実行の記録の削除、容量を戻す（§10.3） | #32 |
-| `paper --config <file> [--until] [--max-ticks] [--settle-secs] [--retries] [--retry-secs] [--snapshot-levels]` | デモ運用（§6.1） | #12 |
+| `paper --config <file> [--until] [--max-ticks] [--settle-secs] [--retries] [--retry-secs] [--snapshot-levels] [--no-fee-check] [--unchecked-hours]` | デモ運用（§6.1）。起動時に公開 API で手数料を照合する（§4.4、#47） | #12 / #47 |
 | `book-stats --exchange --pair [--notional]` | 記録した板の集計（半スプレッド率・滑り率） | #12 |
 | `backtest --config a.toml --config b.toml ...` / `paper --config ... --config ...` | 複数パターンを並べて実行（§6.2） | #19 |
 | `risk [--run <id> ...] [--children-of <id>] [--window-days N] [--as-of 時刻] [--bucket-by 指標] [--levels a,b] [--sort 順] [--exclude-gaps] [--min-days N] [--out csv]` | 損益とリスクで並べる（リスク区分は利用者の閾値。デモの中断した区間を除いた指標と実績の下限、§6.5） | #19 / #20 |

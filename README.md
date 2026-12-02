@@ -33,15 +33,16 @@ cargo build --release
 target/release/crypto-analyzer db init
 ```
 
-### 3. 条件ファイルを取り込む
+### 3. 取引所の条件を登録する
 
-- ローソク足を取得するより先に、取引所と銘柄を登録します。
-- ひな形をコピーし、「要確認」の箇所を公式情報で埋めてから取り込みます。
-- 手数料は、まず現在の料率の 1 行だけで構いません。過去の改定は、検証する期間が決まってから、その期間の分だけ足します（手順 5 を参照）。
+- ローソク足を取得するより先に、取引所と売買ペアを登録します。
+- `catalog sync` で、取引所の公開 API から売買ペア・最小注文数量・現在の手数料を取得して登録します。API キーは要りません。
+- 公開 API で分かるのは現在の手数料だけです。過去の期間を検証するには、`--since` で「この日から手数料は変わっていない」とみなす日を指定します。指定した日から今までは「確かめていない期間」として記録され、バックテストの前に知らせます。改定の履歴を正確に入れるときは、条件ファイルで足します（[使い方](docs/usage.md#手数料の履歴を補う)）。
+- `--watchlist` と `--asset` で、検証する銘柄のリストを作ります。どの銘柄を入れるかは利用者が決めます。
 
 ```bash
-cp examples/catalog.bitbank.template.toml catalog/bitbank.toml
-target/release/crypto-analyzer catalog import catalog/bitbank.toml
+target/release/crypto-analyzer catalog sync --exchange bitbank --pair btc_jpy --pair eth_jpy \
+  --since 2023-01-01 --watchlist main --asset BTC --asset ETH
 ```
 
 ### 4. ローソク足を取得する
@@ -63,7 +64,7 @@ target/release/crypto-analyzer import-csv --exchange bitbank --pair btc_jpy --in
 ### 5. バックテストを実行する
 
 - 設定例をコピーし（`*.local.toml` は `.gitignore` 済み）、`[run]` の `from`・`to` を、ローソク足を取得した期間の中にします。
-- その期間に有効な手数料が条件ファイルになければ、「…時点で有効な手数料（fee_schedules）」が見つからないというエラーで止まります。止まった時点の料率と改定日を公式のお知らせで確かめ、`catalog/bitbank.toml` に行を足して取り込み直します。行は新しい順に書き足してよく、`effective_to` は通常要りません。取り込み直しても重複しません。
+- 実行の前に、手数料の行がない期間と、確かめていない期間があれば警告します。行がない期間の手数料を使うと、「…時点で有効な手数料（fee_schedules）」が見つからないというエラーで止まります。その場合は [手数料の履歴を補う](docs/usage.md#手数料の履歴を補う) の手順で行を足します。
 
 ```bash
 cp examples/run.hold_btc.example.toml run.local.toml
