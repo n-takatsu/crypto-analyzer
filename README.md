@@ -135,35 +135,60 @@ target/release/crypto-analyzer report --run <実行ID>   # 段階ごとの成績
 - **ロックを取らないプロセスに注意**: 復元と、デモ・閲覧ツールなどとの行き違いは、データベースのロック（`<DB>.lock`）で防ぎます。ロックを取らないプロセス（#31 より前の版の crypto-analyzer、`sqlite3` コマンドや DB Browser for SQLite など SQLite を直接使うツール、ファイルを写すだけのツール）はこの仕組みに入らないため、プログラムからは防げません。版を混ぜて動かさず、ほかのツールで書き込まないでください。読むだけなら閲覧ツールを使い、写しは `cp` ではなく `db backup` で作ります（`-wal` に残った分まで一貫して写すため）。`sqlite3` コマンドで中を確かめるときは、デモを止めるか、写しに対して `-readonly` を付けて開いてください。
 - **データベースの置き場所**: 動かす機械のローカルのディスク（直接つないだ外付けドライブを含む）に置きます。SMB・NFS などのネットワークドライブには置かないでください（SQLite のロックと WAL がネットワーク越しでは正しく動かず、壊れることがあります）。ネットワークドライブはバックアップの置き場所に使えます。
 
-```sh
-# 常駐（Docker）: ./config/run.toml に実行設定を置き、条件ファイルの取り込み・足の取得を済ませてから
+#### 常駐（Docker）
+
+`./config/run.toml` に実行設定を置き、条件ファイルの取り込みと足の取得を済ませてから動かします。
+
+- コンテナは、ホストの自分のユーザー（`APP_UID`・`APP_GID`）で動かし、`./data`・`./logs`・`./backup` に書けるようにします。bind mount ではホスト側の権限がそのまま使われるためです。
+- `APP_UID`・`APP_GID` を指定しなければ UID 10001 で動きます。その場合は `sudo chown -R 10001:10001 data logs backup` で、そのユーザーに書かせます。
+- `restart: unless-stopped` なので、再起動しても同じ実行を続けます。止めるときは `docker compose stop` を使います（中断の合図で `aborted` にして終えます）。
+
+```bash
 mkdir -p data config logs backup
-# コンテナはホストの自分のユーザー（APP_UID・APP_GID）で動かし、./data・./logs・./backup に書けるようにする
-# （bind mount ではホスト側の権限がそのまま使われる。指定しなければ UID 10001 で動くので、その場合は
-#   sudo chown -R 10001:10001 data logs backup でそのユーザーに書かせる）
 export APP_UID=$(id -u) APP_GID=$(id -g)
 GIT_HASH=$(git rev-parse --short=12 HEAD) docker compose build
 docker compose run --rm paper --db /app/data/crypto-analyzer.db db init
-docker compose up -d            # 再起動（restart: unless-stopped）しても同じ実行を続ける
-docker compose logs -f paper    # 止めるときは docker compose stop（中断の合図で aborted にして終える）
+docker compose up -d
+docker compose logs -f paper
+```
 
-# 常駐（systemd）: deploy/systemd/ の例のパス・ユーザーを書き換えて /etc/systemd/system/ に置く
+#### 常駐（systemd）
+
+`deploy/systemd/` の例のパスとユーザーを書き換えて、`/etc/systemd/system/` に置きます。タイマーは毎日バックアップを取り、14 世代を残す例です。
+
+```bash
 sudo systemctl enable --now crypto-analyzer-paper.service
-sudo systemctl enable --now crypto-analyzer-backup.timer   # 毎日のバックアップ（14 世代を残す例）
+sudo systemctl enable --now crypto-analyzer-backup.timer
+```
 
-# バックアップ（デモが動いていてもよい。--keep を付けたときだけ古い写しを消す）
-#   --state-file を付けると、状態ファイルの実行 ID を写しの前後で読み、写しの隣（<写し>.state）に残す
-#   （前後で同じ ID で、その実行が写しにデモの実行として含まれるときだけ残す。そうでなければ警告を出して
-#   残さない。復元のときに状態ファイルを合わせられる）
+#### バックアップ
+
+- デモが動いていても取れます。
+- `--keep` を付けたときだけ、古い写しを消します。
+- `--state-file` を付けると、状態ファイルの実行 ID を写しの前後で読み、写しの隣（`<写し>.state`）に残します。前後で同じ ID で、その実行が写しにデモの実行として含まれるときだけ残し、そうでなければ警告を出して残しません。復元のときに、状態ファイルをこれに合わせられます。
+
+```bash
 target/release/crypto-analyzer db backup --to backup --keep 14 --state-file data/paper.state
 target/release/crypto-analyzer db check-backup backup/crypto-analyzer.db.backup-n<番号>-<時刻>-<プロセスID>.bak
-# Docker で動かしている場合（backup をボリュームとして足す）
-docker compose run --rm -v ./backup:/app/backup paper --db /app/data/crypto-analyzer.db db backup --to /app/backup --keep 14 --state-file /app/data/paper.state
+```
 
-# 復元（デモなどデータベースを使うプロセスを止めてから。--yes なしでは確認だけ）
-#   --state-file を付けると、写しの隣の <写し>.state があれば状態ファイルをその実行 ID に合わせる
+Docker で動かしている場合は、`backup` をボリュームとして足します。
+
+```bash
+docker compose run --rm -v ./backup:/app/backup paper --db /app/data/crypto-analyzer.db db backup --to /app/backup --keep 14 --state-file /app/data/paper.state
+```
+
+#### 復元
+
+- デモなど、データベースを使うプロセスを止めてから行います。
+- `--yes` を付けなければ、確認だけで何も変えません。
+- `--state-file` を付けると、写しの隣に `<写し>.state` があれば、状態ファイルをその実行 ID に合わせます。
+
+```bash
 target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-n<番号>-<時刻>-<プロセスID>.bak --yes --state-file data/paper.state
 ```
+
+#### 注意点
 
 - 写しは持ち主だけが読める権限で作ります。写しにも秘密情報は入りません（データベースに秘密情報を置かない方針）。作っている途中の写しは `.partial` の名前で、確かめてから `.bak` に付け替えます（`--keep` の世代には `.bak` だけを数えます）。
 - `--keep` は、置き場所にある `<DB のファイル名>.backup-` で始まる写しのうち、同じデータベース（識別子、#42）のものを、作った順の番号（名前の `n<番号>`）で数えて消します（時計が戻っても順がずれません。番号のない古い写しは番号付きより古いものとして数えます。番号のない写しが番号付きより後の時刻にあるとき、また置き場所を一覧できずに番号の代わりに `u-` を付けて作った写しがあるときは、順を決められないので消さずに警告します。不要な写しは手で消してください）。同じファイル名の別の DB（`a/trades.db` と `b/trades.db` など）の写しは、識別子が違うので消しません。ただし識別子のない古い写し（スキーマ v4 より前の版が作ったもの）は区別できず、この DB の写しとして数えるので、同じファイル名の別の DB の古い写しが同じ置き場所にあると `--keep` で消すことがあります。データベースごとに別の置き場所を使うのが安全です。識別子を読めない写し（開けないなど）があれば、どの DB のものか分からないので消さずに警告します。
