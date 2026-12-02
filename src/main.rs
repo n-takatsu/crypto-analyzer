@@ -468,6 +468,9 @@ fn run(cli: Cli) -> Result<()> {
             for p in &r.removed {
                 println!("古い写しを消しました: {}", p.display());
             }
+            if let Some(why) = &r.prune_skipped {
+                tracing::warn!("{why}");
+            }
             if !r.check.ok {
                 bail!("作った写しの確認で問題が見つかりました");
             }
@@ -655,7 +658,12 @@ fn run(cli: Cli) -> Result<()> {
                 None => None,
             };
             // 状態ファイルを合わせ終わるまでデータベースのロックを持つ（その間にデモが古い状態ファイルで始まらないように）
-            let restored = storage::backup::restore(&cli.db, &file)?;
+            let state_path = state_file
+                .as_deref()
+                .map(daemon::canonical_path)
+                .transpose()?;
+            let restored =
+                storage::backup::restore_with_state(&cli.db, &file, state_path.as_deref())?;
             match &restored.kept {
                 Some(kept) => println!(
                     "復元しました。置き換える前のデータベース: {}",

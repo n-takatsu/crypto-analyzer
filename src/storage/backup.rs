@@ -37,6 +37,8 @@ pub struct BackupResult {
     pub check: Check,
     /// `keep` で消した古い写し。
     pub removed: Vec<PathBuf>,
+    /// `keep` で古い写しを消さなかった理由（作った順を決められないとき、#34）。
+    pub prune_skipped: Option<String>,
     /// 写しの隣（`<写し>.state`）に残した状態ファイルの実行 ID。
     pub state_recorded: Option<i64>,
     /// 状態ファイルの実行 ID を残さなかった理由（写しにデモの実行として見つからない・
@@ -172,6 +174,7 @@ pub fn backup(
     }
     sync_dir(dir)?;
     let mut removed = Vec::new();
+    let mut prune_skipped = None;
     if let Some(keep) = keep {
         let prefix = backup_prefix(db_path);
         let mut found: Vec<PathBuf> = std::fs::read_dir(dir)?
@@ -187,8 +190,39 @@ pub fn backup(
         // 同じ番号なら `.bak` を除いた名前で比べる（同じ名前を避けた `<名前>-1.bak` が後）。
         // 今作った写しは消さない
         found.retain(|p| p != &path);
+        // 番号のない写し（#34 より前の版、または置き場所を一覧できずに番号なしで作ったもの）が、
+        // 番号付きの写しのうち最も古いものより後の時刻なら、作った順を決められないので消さない
+        // （新しい写しを古い世代として消さないように）
+        let stamp_of = |p: &Path, numbered: bool| -> Option<String> {
+            let n = p.file_name()?.to_string_lossy().to_string();
+            let rest = n.strip_prefix(&prefix)?;
+            let rest = if numbered { rest.get(14..)? } else { rest };
+            rest.get(..19).map(str::to_string)
+        };
+        let oldest_numbered = found
+            .iter()
+            .filter(|p| backup_order_key(p, &prefix).0 > 0)
+            .filter_map(|p| stamp_of(p, true))
+            .min();
+        let ambiguous = oldest_numbered.and_then(|oldest| {
+            found
+                .iter()
+                .filter(|p| backup_order_key(p, &prefix).0 == 0)
+                .find(|p| stamp_of(p, false).is_none_or(|t| t >= oldest))
+        });
+        if let Some(newer) = ambiguous {
+            prune_skipped = Some(format!(
+                "番号のない写し {} が番号付きの写しより後に作られているため、作った順を決められず、--keep で古い写しを消しませんでした。不要な写しを手で消すか、番号のない写しを別の場所へ移してください",
+                newer.display()
+            ));
+            found.clear();
+        }
         found.sort_by_key(|p| backup_order_key(p, &prefix));
-        let excess = (found.len() + 1).saturating_sub(keep);
+        let excess = if prune_skipped.is_some() {
+            0
+        } else {
+            (found.len() + 1).saturating_sub(keep)
+        };
         for p in found.into_iter().take(excess) {
             std::fs::remove_file(&p)?;
             match std::fs::remove_file(state_companion(&p)) {
@@ -203,6 +237,7 @@ pub fn backup(
         path,
         check,
         removed,
+        prune_skipped,
         state_recorded,
         state_skipped,
     })
@@ -603,6 +638,13 @@ fn remove_if_exists(path: &Path) -> Result<()> {
 /// - 置き換えた後に開けなければ、残した組を写して元に戻し、戻し終えてから残した組を消す。
 ///   戻しきれなければ、その旨と残した組の場所を返す（残した組は消さない）。
 pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
+    restore_with_state(db_path, from, None)
+}
+
+/// [`restore`] と同じ。`state` は、この復元の後に合わせる状態ファイルの正規の場所（印に記録する）。
+/// 前の復元の印が状態ファイルを記録していれば、同じ状態ファイルでのやり直しでなければ拒否する
+/// （別の呼び出しが、前の復元の状態ファイルの更新を済ませないまま印を消さないように、#34）。
+pub fn restore_with_state(db_path: &Path, from: &Path, state: Option<&Path>) -> Result<Restored> {
     let check = verify(from)?;
     check_restorable(&check, from)?;
     let db_path = canonical_path(db_path)?;
@@ -725,14 +767,36 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
             return Err(e.into());
         }
     };
+    let state_line = state.map(|p| format!("状態ファイル={}", p.display()));
+    if let Some(prev) = &previous {
+        let required: Vec<&str> = prev
+            .lines()
+            .filter(|l| l.starts_with("状態ファイル="))
+            .collect();
+        if let Some(req) = required.first()
+            && state_line.as_deref() != Some(*req)
+        {
+            for p in &linked {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::Invalid(format!(
+                "前回の復元は状態ファイルを合わせる途中で止まっています（{req}）。同じ --state-file を付けてやり直してください"
+            )));
+        }
+    }
     let pending_tmp = suffixed(&pending, &format!(".{stamp}.tmp"));
     let marked = (|| -> Result<()> {
         create_private_file(&pending_tmp)?;
-        let entry = format!(
+        let mut entry = format!(
             "写し={}\n置き換える前のデータベース={}\n始めた時刻={stamp}\n",
             from.display(),
             kept.display()
         );
+        if let Some(l) = &state_line {
+            entry.push_str(l);
+            entry.push('\n');
+        }
         let body = match &previous {
             Some(p) => format!("{}\nやり直し:\n{entry}", p.trim_end()),
             None => entry,
@@ -744,6 +808,16 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
     })();
     if let Err(e) = marked {
         let _ = std::fs::remove_file(&pending_tmp);
+        // 付け替えた後に失敗したかもしれないので、印を始める前の状態に戻す（なかったなら消し、
+        // あったなら前の内容に戻す。今のデータベースはまだ置き換えていない）
+        match &previous {
+            None => {
+                let _ = std::fs::remove_file(&pending);
+            }
+            Some(p) => {
+                let _ = std::fs::write(&pending, p);
+            }
+        }
         for p in &linked {
             let _ = std::fs::remove_file(p);
         }
@@ -1106,6 +1180,53 @@ mod tests {
         // 別の DB（名前が違う）の番号は数えない
         std::fs::write(d.join("other.db.backup-n000000000099-x-1.bak"), "").unwrap();
         assert_eq!(next_seq(&d, Path::new("/x/m.db")).unwrap(), 12);
+    }
+
+    /// 番号のない写しが番号付きの写しより後の時刻にあれば、作った順を決められないので --keep で
+    /// 消さない（#34）。番号のない写しがすべて番号付きより前なら、古いものとして消す。
+    #[test]
+    fn keep_does_not_prune_when_order_is_ambiguous() {
+        let d = temp_dir("keep-ambiguous");
+        let path = d.join("m.db");
+        let db = Db::open(&path).unwrap();
+        let bk = d.join("bk");
+        std::fs::create_dir_all(&bk).unwrap();
+        // 番号のない古い写し（番号付きより前の時刻）
+        std::fs::write(bk.join("m.db.backup-20000101T000000000Z-1.bak"), "").unwrap();
+        let a = backup(&db, &path, &bk, Some(2), None).unwrap();
+        assert!(a.prune_skipped.is_none());
+        let b = backup(&db, &path, &bk, Some(2), None).unwrap();
+        assert!(b.prune_skipped.is_none());
+        assert_eq!(b.removed.len(), 1, "番号のない古い写しを消す");
+        // 番号付きより後の時刻の番号のない写し（一覧できずに番号なしで作った、古い版が作ったなど）
+        let newer = bk.join("m.db.backup-29991231T000000000Z-1.bak");
+        std::fs::write(&newer, "").unwrap();
+        let c = backup(&db, &path, &bk, Some(2), None).unwrap();
+        assert!(c.prune_skipped.is_some());
+        assert!(c.removed.is_empty());
+        assert!(newer.exists() && a.path.exists() && b.path.exists());
+        drop(db);
+    }
+
+    /// 前の復元の印が状態ファイルを記録していれば、同じ状態ファイルでのやり直しでなければ拒否する（#34）。
+    #[test]
+    fn retry_must_use_the_same_state_file() {
+        let d = temp_dir("restore-state");
+        let path = d.join("m.db");
+        drop(Db::open(&path).unwrap());
+        let bak = d.join("copy.bak");
+        drop(Db::open(&bak).unwrap());
+        let state = d.join("paper.state");
+        drop(restore_with_state(&path, &bak, Some(&state)).unwrap());
+        let e = restore(&path, &bak).err().unwrap().to_string();
+        assert!(e.contains("同じ --state-file"), "{e}");
+        let other = d.join("other.state");
+        assert!(restore_with_state(&path, &bak, Some(&other)).is_err());
+        restore_with_state(&path, &bak, Some(&state))
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert!(check_no_pending_restore(&path).is_ok());
     }
 
     /// 復元前の確認は、壊れていなくても必要なテーブルがない写しを拒否する（置き換える前に止める）。
