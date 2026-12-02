@@ -6,6 +6,7 @@ pub mod gaps;
 pub mod phases;
 pub mod risk;
 pub mod tax;
+pub mod walk_forward;
 
 use std::io::Write;
 

@@ -1,0 +1,46 @@
+# 評価分析（ウォークフォワード、#20）の例。
+#
+#   crypto-analyzer evaluate --config examples/walk_forward.momentum.example.toml --out wf.csv \
+#       --write-config run.proposed.local.toml
+#
+# 期間をずらしながら、探索用の期間で [grid] の全組み合わせを実行して評価の基準で係数を選び、直後の確認用の
+# 期間の成績を見る。最後に、期間の終わりまでの直近の探索用の期間で選んだ係数を、現時点の推定として示す。
+# 推定は過去のデータからの計算で、将来の成績を保証せず、推奨値でもない。値は例。
+# 組み合わせを増やすほど、探索用の期間で偶然よく見える係数が選ばれやすくなる（過剰適合）。
+
+[run]
+exchange = "bitbank"
+interval = "1day"
+from = "2022-01-01"        # evaluate では [walk_forward] の期間を使う（--write-config で書き出す設定にはそのまま残る）
+to = "2025-01-01"
+watchlist = "main"
+initial_jpy = "50000"
+benchmarks = ["hold:ETH", "cash"]
+
+[strategy]
+name = "momentum_rotation"
+lookback = 14
+switch_threshold = "0.10"
+min_return = "0"
+cost_aware = true
+
+[grid]
+lookback = [7, 14, 30]
+switch_threshold = ["0.05", "0.10", "0.20"]
+
+[walk_forward]
+# from = "2022-01-01"      # 省略すると、BTC と銘柄リストの足がそろう最大の期間
+# to = "2025-01-01"
+train_days = 365           # 探索用の期間（日）
+test_days = 90             # 確認用の期間（日）
+# step_days = 90           # 窓をずらす幅（日）。既定は test_days
+criterion = "return_per_drawdown"   # return（損益率が最大）か return_per_drawdown（損益率 ÷ 最大ドローダウンが最大）
+# max_drawdown = "0.30"    # 最大ドローダウンがこの比率以下の組み合わせからだけ選ぶ
+
+[fees]
+mode = "historical"
+
+[exec_model]
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"

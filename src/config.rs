@@ -48,6 +48,25 @@ pub struct RunFile {
     pub phases: Vec<PhaseSection>,
     /// ストレスシナリオ（#15、docs/architecture.md §9.6。バックテストのみ）
     pub scenario: Option<ScenarioSection>,
+    /// 評価分析（ウォークフォワード、#20）。`evaluate` コマンドでのみ使う（候補は `[grid]`）
+    pub walk_forward: Option<WalkForwardSection>,
+}
+
+/// 評価分析（#20）の条件。評価の基準は利用者が決める。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalkForwardSection {
+    /// 評価する期間（JST の日付か RFC 3339）。省略すると、BTC と銘柄リストの足がそろう最大の期間
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// 探索用・確認用の期間の長さと、窓をずらす幅（日）。ずらす幅の既定は確認用の期間の長さ
+    pub train_days: i64,
+    pub test_days: i64,
+    pub step_days: Option<i64>,
+    /// 評価の基準: `return`（損益率が最大）か `return_per_drawdown`（損益率 ÷ 最大ドローダウンが最大）
+    pub criterion: String,
+    /// 選ぶ条件: 最大ドローダウンがこの比率以下（省略すると条件なし）
+    pub max_drawdown: Option<String>,
 }
 
 /// ストレスシナリオ（#15）。損失率は利用者が決める仮定の値（比率。10 進文字列）。
@@ -714,6 +733,69 @@ impl RunFile {
         })
     }
 
+    /// `evaluate` コマンド用: 評価分析の条件。期間を省略したときは `default_range` で求める
+    /// （BTC と銘柄リストの足がそろう最大の期間）。
+    pub fn walk_forward_spec(
+        &self,
+        default_range: impl FnOnce() -> Result<TimeRange>,
+    ) -> Result<crate::engine::walk_forward::WalkForwardSpec> {
+        let w = self
+            .walk_forward
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("[walk_forward] がありません".into()))?;
+        if !self.phases.is_empty() {
+            return Err(Error::Unsupported(
+                "段階の切替（[[phases]]）は評価分析に使えません".into(),
+            ));
+        }
+        let combos = match self.strategy.name.as_str() {
+            "momentum_rotation" => self.momentum_grid()?,
+            "mean_reversion" => self.mean_reversion_grid()?,
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "評価分析は momentum_rotation と mean_reversion に対応しています（{other}）"
+                )));
+            }
+        };
+        // 同じ値を重ねて書いた組み合わせは 1 つにまとめる（先に出た順を保つ）
+        let mut unique: Vec<StrategyParams> = Vec::with_capacity(combos.len());
+        for c in combos {
+            if !unique.contains(&c) {
+                unique.push(c);
+            }
+        }
+        let combos = unique;
+        let range = match (&w.from, &w.to) {
+            (Some(f), Some(t)) => TimeRange::new(Timestamp::parse(f)?, Timestamp::parse(t)?)?,
+            (None, None) => default_range()?,
+            (f, t) => {
+                // 片方だけなら、もう片方を最大の期間から補う
+                let d = default_range()?;
+                TimeRange::new(
+                    f.as_deref()
+                        .map(Timestamp::parse)
+                        .transpose()?
+                        .unwrap_or(d.from),
+                    t.as_deref()
+                        .map(Timestamp::parse)
+                        .transpose()?
+                        .unwrap_or(d.to),
+                )?
+            }
+        };
+        let spec = crate::engine::walk_forward::WalkForwardSpec {
+            combos,
+            range,
+            train_days: w.train_days,
+            test_days: w.test_days,
+            step_days: w.step_days.unwrap_or(w.test_days),
+            criterion: crate::engine::walk_forward::Criterion::parse(&w.criterion)?,
+            max_drawdown: w.max_drawdown.as_deref().map(parse_dec).transpose()?,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
     fn grid_section(&self) -> Result<&GridSection> {
         self.grid
             .as_ref()
@@ -818,6 +900,59 @@ impl RunFile {
         }
         Ok(combos)
     }
+}
+
+/// 評価分析の提案から実行設定ファイルを書き出す（#20）。元の設定ファイル `source` の `[strategy]` の
+/// 係数を `params`（`runs.params_json` と同じ形）で置き換え、`[grid]`・`[split]`・`[walk_forward]` を除く。
+/// 先頭に `header`（反映の記録）を注釈として付ける。書き出した内容が設定として読め、同じ係数の戦略に
+/// なることを確かめてから返す。
+pub fn proposed_config(source: &str, params: &serde_json::Value, header: &str) -> Result<String> {
+    let mut table: toml::Table = toml::from_str(source)
+        .map_err(|e| Error::Invalid(format!("元の設定ファイルを読めません: {e}")))?;
+    let strategy = table
+        .get_mut("strategy")
+        .and_then(|v| v.as_table_mut())
+        .ok_or_else(|| Error::Invalid("元の設定ファイルに [strategy] がありません".into()))?;
+    let obj = params
+        .as_object()
+        .ok_or_else(|| Error::Invalid(format!("係数が読めません: {params}")))?;
+    for (k, v) in obj {
+        let tv = match v {
+            serde_json::Value::String(x) => toml::Value::String(x.clone()),
+            serde_json::Value::Bool(b) => toml::Value::Boolean(*b),
+            serde_json::Value::Number(n) => toml::Value::Integer(
+                n.as_i64()
+                    .ok_or_else(|| Error::Invalid(format!("係数 {k} が整数ではありません: {n}")))?,
+            ),
+            other => {
+                return Err(Error::Invalid(format!(
+                    "係数 {k} の値を設定に書けません: {other}"
+                )));
+            }
+        };
+        strategy.insert(k.clone(), tv);
+    }
+    for k in ["grid", "split", "walk_forward"] {
+        table.remove(k);
+    }
+    // 探索用・確認用の役割は評価分析のためのもの。書き出した設定は backtest でも paper でも読めるようにする
+    if let Some(toml::Value::Table(run)) = table.get_mut("run") {
+        run.remove("split_role");
+    }
+    let body = toml::to_string(&table)
+        .map_err(|e| Error::Invalid(format!("設定ファイルを書けません: {e}")))?;
+    let header: String = header.lines().map(|l| format!("# {l}\n")).collect();
+    let text = format!("{header}\n{body}");
+    // 書き出した設定がそのまま読め、同じ係数の戦略になることを確かめる
+    let file = RunFile::parse(&text)?;
+    file.to_run_config(None)?;
+    let built = file.build_strategy()?.params();
+    if built != *params {
+        return Err(Error::Invalid(format!(
+            "書き出した設定の係数 {built} が提案 {params} と一致しません"
+        )));
+    }
+    Ok(text)
 }
 
 /// パラメータ総当たりの内容。
