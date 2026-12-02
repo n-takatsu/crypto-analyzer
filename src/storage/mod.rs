@@ -3,6 +3,7 @@
 pub mod backup;
 pub mod candles;
 pub mod migrations;
+pub mod runs;
 
 use std::path::Path;
 

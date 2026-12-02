@@ -935,7 +935,19 @@ pub struct Position {
 - 別の取引所の手数料体系を当てる比較（`runs.fee_exchange`）では、手数料の参照先（`fills.fee_schedule_id`）だけが別の取引所になり、約定そのものは実行の取引所で記録する。
 - 年別の税務集計（`v_tax_yearly_moving_avg`）は、実行・取引所・銘柄・年で集計する。
 
-### 10.3 閲覧（Datasette、#16）
+### 10.3 実行の記録の整理（#32）
+
+- `runs list [--parent <id>] [--all] [--mode] [--status]` で、実行と記録の行数・おおよその大きさを並べる。既定では親を持たない実行を、子孫（総当たり・評価分析・複数パターンの比較の子）の分を合算して示す。大きさは、テーブルごとの大きさ（`dbstat`）を行数で按分した目安。
+- `runs delete [--run <id> ...] [--mode] [--status] [--started-before] [--started-after] [--include-paper] [--include-running] [--yes] [--vacuum]` で、指定した実行の記録を消す。
+  - 選び方: `--run` を指定すればその実行、指定しなければ条件に合うすべての実行（条件は AND。`--run` と一緒なら、さらに絞り込む）。何も指定しなければ拒む。選んだ実行の子孫もまとめて対象にする（外部キーの整合のため、子を残して親だけを消さない）。
+  - 消すのは `runs` と、`run_id` を持つテーブル（`storage::runs::RUN_TABLES`。参照する側から順に消す）の行だけ。ローソク足・取引所の条件・銘柄リスト・市場イベントなどの共有のデータは消さない。`run_id` を持つテーブルがすべて一覧に入っていることをテストで確かめる（スキーマにテーブルを足したときの消し漏れを防ぐ）。
+  - 1 つのトランザクション（`BEGIN IMMEDIATE`）で、選び・確かめ・消す。`--yes` がなければ、消す実行・テーブルごとの行数・消さない実行と理由を示すだけで、何も変えない。
+  - 守る実行: 本番（`live`）は消さない（税務記録の元）。デモ（`paper`）は `--include-paper`、`running` は `--include-running` を付けたときだけ消す。デモは実行のロック（§6.1）を取れたときだけ消し、消し終えるまで持つ（別のプロセスで動いている・再開中のデモは消さない）。守る実行がある親の実行も消さない。一部の子だけを消すときは、残る親を示す（親の結果は消した分が欠けて表示される）。
+  - 消したデモの実行 ID を書いた状態ファイル（`paper --state-file`）は、次の起動で「データベースにない」と止まるので、消しておく。
+- 消しただけではファイルは小さくならない（空いたページが残る）。`db vacuum`（または `runs delete --vacuum`）で戻す。VACUUM はデータベースのロック（§6.1）を占有で取れたとき（データベースを使うほかのプロセスがいないとき）だけ行う。`runs delete --vacuum` で取れなければ、消すだけにして知らせる。VACUUM は一時的にデータベースと同じくらいの空き容量を使う。閲覧ツール（Datasette）はロックに参加しないので、VACUUM の前に止める。
+- 自動で古い実行を消すことはしない（利用者が指定したときだけ消す）。
+
+### 10.4 閲覧（Datasette、#16）
 
 - 記録は Datasette で読む。起動は `viewer/serve.py` から行う。
   - 待ち受けは `127.0.0.1` だけにする。データベースは読み取り専用の接続で開き、SELECT 以外の SQL は受け付けない。
@@ -1023,6 +1035,7 @@ source_url = "https://..."
 | `report --run <id>` | 実行要約と比較基準との差、イベント期間の切り分けを表示。総当たりの親の実行なら組み合わせの一覧、評価分析の親なら評価の結果 | #3 / #4 / #20 |
 | `compare --run <id> --run <id> [--peers-of <id>] [--rule-peers-of <id>] [--scenario-peers-of <id>] [--out <csv>] [--haircut] [--unprotected-haircut]` | 複数の実行を並べて比較（取引所・手数料体系の比較、利確分の移し先の比較、予定イベント・異常な値動きのルールの有無の比較、ストレスシナリオの有無の比較、取引所破綻を仮定した評価額） | #5 / #6 / #14 / #15 |
 | `export --run <id> --table <名前>` | CSV 出力 | #3 |
+| `runs list [--parent <id>] [--all] [--mode] [--status]` / `runs delete ... [--yes] [--vacuum]` / `db vacuum` | 実行の記録の一覧と大きさ、指定した実行の記録の削除、容量を戻す（§10.3） | #32 |
 | `paper --config <file> [--until] [--max-ticks] [--settle-secs] [--retries] [--retry-secs] [--snapshot-levels]` | デモ運用（§6.1） | #12 |
 | `book-stats --exchange --pair [--notional]` | 記録した板の集計（半スプレッド率・滑り率） | #12 |
 | `backtest --config a.toml --config b.toml ...` / `paper --config ... --config ...` | 複数パターンを並べて実行（§6.2） | #19 |
