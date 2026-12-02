@@ -700,6 +700,14 @@ fn run(cli: Cli) -> Result<()> {
                 ),
                 None => println!("復元しました（置き換える前のデータベースはありませんでした）"),
             }
+            // 置き換える前の組を持ち主だけの権限にできなかったら知らせる（閲覧のグループが読めるまま、#43）
+            for (p, why) in &restored.not_private {
+                eprintln!(
+                    "※ 置き換える前の組 {} を持ち主だけが読める権限にできませんでした（{why}）。閲覧のグループが読めるままなので、`chmod 600 {}` で直すか、確かめ終えたら消してください",
+                    p.display(),
+                    p.display()
+                );
+            }
             if let (Some(p), Some(st)) = (&state_file, &state) {
                 match state_id {
                     Some(id) => {

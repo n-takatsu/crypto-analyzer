@@ -631,6 +631,9 @@ pub fn check_openable(db_path: &Path, from: &Path) -> Result<()> {
 pub struct Restored {
     /// 置き換える前のデータベースを残した場所（なければ `None`）。
     pub kept: Option<PathBuf>,
+    /// 置き換える前の組のうち、持ち主だけの権限（0600）にできなかったファイルと理由（#43）。
+    /// 復元そのものは終えているので、呼び出し側が知らせて、手で直してもらう。
+    pub not_private: Vec<(PathBuf, String)>,
     /// データベースのロック（占有）。状態ファイルを合わせ終わるまで持っておき、その間に
     /// デモなどが古い状態ファイルで始まらないようにする。
     pub lock: FileLock,
@@ -1028,13 +1031,20 @@ pub fn restore_checked(
     // 5. 置き換える前のデータベースを残した組は、持ち主だけが読める権限にする（#43。閲覧のグループが、
     //    もう閲覧ツールに出ない記録を読み続けないように）。ここでは今の場所はすでに置き換わっており、
     //    残した組は今のファイルと別のファイル（ハードリンクの相手はもうない）なので、今のデータベースの
-    //    権限は変わらない。変えられなくても復元は終える（読めるのは置き換える前に読めた記録）
+    //    権限は変わらない。変えられなくても復元は終え（読めるのは置き換える前に読めた記録。印と
+    //    状態ファイルの整合を崩さないため）、変えられなかったファイルを返して知らせる
+    #[allow(unused_mut)]
+    let mut not_private = Vec::new();
     #[cfg(unix)]
     for ext in &exts {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(kept_of(ext), std::fs::Permissions::from_mode(0o600));
+        let k = kept_of(ext);
+        if let Err(e) = std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o600)) {
+            not_private.push((k, e.to_string()));
+        }
     }
     Ok(Restored {
+        not_private,
         kept: (!exts.is_empty()).then_some(kept),
         lock,
         pending,
@@ -1545,8 +1555,11 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         }
+        // -journal も残した組に入ることを確かめるため、空のジャーナル（SQLite は無視する）を置く
+        std::fs::write(suffixed(&path, "-journal"), b"").unwrap();
         let r = restore(&path, &bak).unwrap();
         let kept = r.kept.clone().unwrap();
+        assert!(r.not_private.is_empty(), "{:?}", r.not_private);
         r.finish().unwrap();
         assert_eq!(mode_of(&path), "wal");
         // 置き換える前の組は持ち主だけの権限にし、今のデータベースはグループが読めるまま（#43）
@@ -1556,11 +1569,11 @@ mod tests {
             let perm = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(perm(&kept), 0o600);
             assert_eq!(perm(&path), 0o640);
-            for ext in ["-wal", "-shm"] {
+            // 今のデータベースは -wal・-shm を残している（#43）ので、残した組にも必ずある
+            for ext in ["-wal", "-shm", "-journal"] {
                 let k = suffixed(&kept, ext);
-                if k.exists() {
-                    assert_eq!(perm(&k), 0o600, "{ext}");
-                }
+                assert!(k.exists(), "{ext} が残した組にない");
+                assert_eq!(perm(&k), 0o600, "{ext}");
             }
         }
     }
