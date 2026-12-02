@@ -48,14 +48,18 @@ pub struct RunRecord<'a> {
     pub note: Option<&'a str>,
 }
 
+/// 実行を登録し、実行 ID を返す。ID は、今ある実行と消した実行（`deleted_runs`、#32）の最大の ID の次
+/// （消した実行の ID を使い回さない）。
 pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
     conn.execute(
-        "INSERT INTO runs (mode, exchange, watchlist_id, strategy, params_json, fee_mode, fee_exchange,
+        "INSERT INTO runs (run_id, mode, exchange, watchlist_id, strategy, params_json, fee_mode, fee_exchange,
                            fee_override_json, exec_model_json, sweep_json, initial_jpy, code_version,
                            data_from, data_to, split_role, parent_run_id, started_at, status, note, yield_json,
                            event_rule_json, anomaly_rule_json, interval, market_events_digest, tax_json,
                            conditions_digest, scenario_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18, ?19,
+         VALUES ((SELECT MAX(COALESCE((SELECT MAX(run_id) FROM runs), 0),
+                             COALESCE((SELECT MAX(run_id) FROM deleted_runs), 0)) + 1),
+                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18, ?19,
                  ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         params![
             r.mode,

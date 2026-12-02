@@ -235,6 +235,11 @@ enum Command {
         #[arg(long)]
         min_days: Option<usize>,
     },
+    /// 実行の記録の一覧と大きさ・不要な実行の記録の削除（#32）
+    Runs {
+        #[command(subcommand)]
+        action: RunsAction,
+    },
     /// 実行結果を CSV で出力する
     Export {
         #[arg(long)]
@@ -263,6 +268,9 @@ enum DbAction {
         #[arg(long)]
         state_file: Option<PathBuf>,
     },
+    /// 空いたページを戻してファイルを小さくする（VACUUM）。データベースを使うほかのプロセス（デモなど）を
+    /// 止めてから行う。一時的に、データベースのファイルの最大 2 倍ほどの空き容量が要る
+    Vacuum,
     /// 写しが壊れていないか（integrity_check）と、スキーマのバージョンを確かめる
     CheckBackup {
         file: PathBuf,
@@ -277,6 +285,60 @@ enum DbAction {
         /// デモの状態ファイル（paper --state-file）。写しの隣に <写し>.state があれば、その実行 ID に合わせる
         #[arg(long)]
         state_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RunsAction {
+    /// 実行の一覧と、記録の行数・おおよその大きさ（既定では親を持たない実行を、子孫の分を合算して並べる）
+    List {
+        /// この親の実行に紐づく子の実行を並べる
+        #[arg(long)]
+        parent: Option<i64>,
+        /// すべての実行を 1 行ずつ並べる
+        #[arg(long)]
+        all: bool,
+        /// モード（backtest・paper・live）で絞り込む
+        #[arg(long)]
+        mode: Option<String>,
+        /// 状態（running・finished・failed・aborted）で絞り込む
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// 指定した実行の記録を消す。既定では消す対象を示すだけで、--yes を付けたときだけ消す
+    ///
+    /// 親の実行（総当たり・評価分析・複数パターンの比較）を指定すると、紐づく子の実行もまとめて消す。
+    /// ローソク足・取引所の条件などの共有のデータは消さない。本番の実行は消さない。
+    /// デモ（paper）の実行は --include-paper、running の実行は --include-running を付けたときだけ消す
+    /// （別のプロセスで動いているデモは消さない）。
+    Delete {
+        /// 消す実行（複数指定）。省略すると、条件（--mode・--status・--started-before・--started-after）に合うすべての実行
+        #[arg(long = "run")]
+        runs: Vec<i64>,
+        /// モード（backtest・paper）で絞り込む
+        #[arg(long)]
+        mode: Option<String>,
+        /// 状態（finished・failed・aborted・running）で絞り込む
+        #[arg(long)]
+        status: Option<String>,
+        /// この時刻より前に始めた実行（YYYY-MM-DD は JST の 0 時、または RFC 3339）
+        #[arg(long)]
+        started_before: Option<String>,
+        /// この時刻以降に始めた実行（YYYY-MM-DD は JST の 0 時、または RFC 3339）
+        #[arg(long)]
+        started_after: Option<String>,
+        /// デモ（paper）の実行も消す（再開できなくなり、税の見込みの元の記録もなくなる）
+        #[arg(long)]
+        include_paper: bool,
+        /// running の実行も消す（動いているバックテストは失敗する。別のプロセスで動いているデモは消さない）
+        #[arg(long)]
+        include_running: bool,
+        /// 実際に消す（省略時は、消す対象を示すだけ）
+        #[arg(long)]
+        yes: bool,
+        /// 消した後に VACUUM で容量を戻す（データベースを使うほかのプロセスがいるときは行わない）
+        #[arg(long)]
+        vacuum: bool,
     },
 }
 
@@ -354,7 +416,11 @@ fn run(cli: Cli) -> Result<()> {
     // データベースを使う間は共有のロックを持つ（復元は占有で取り、使っているプロセスがあれば拒否する。#31）
     let _db_lock = match &cli.command {
         Command::Db {
-            action: DbAction::Restore { .. } | DbAction::CheckBackup { .. },
+            action: DbAction::Restore { .. } | DbAction::CheckBackup { .. } | DbAction::Vacuum,
+        } => None,
+        // VACUUM するときは、ほかのプロセスがいないことを確かめるため占有で取る（下で取る）
+        Command::Runs {
+            action: RunsAction::Delete { vacuum: true, .. },
         } => None,
         _ => Some(
             daemon::try_lock_shared(&daemon::db_lock_path(&daemon::canonical_path(&cli.db)?))?
@@ -390,6 +456,121 @@ fn run(cli: Cli) -> Result<()> {
             }
             if !r.check.ok {
                 bail!("作った写しの確認で問題が見つかりました");
+            }
+        }
+        Command::Db {
+            action: DbAction::Vacuum,
+        } => {
+            let path = daemon::canonical_path(&cli.db)?;
+            let _lock = daemon::try_lock_exclusive(&daemon::db_lock_path(&path))?.with_context(
+                || {
+                    format!(
+                        "データベース {} をほかのプロセス（デモ・バックアップなど）が使っているため、VACUUM できません。止めてから行ってください",
+                        cli.db.display()
+                    )
+                },
+            )?;
+            let db = Db::open(&cli.db)?;
+            print_vacuum(&storage::runs::vacuum(db.conn())?);
+        }
+        Command::Runs {
+            action:
+                RunsAction::List {
+                    parent,
+                    all,
+                    mode,
+                    status,
+                },
+        } => {
+            let db = Db::open(&cli.db)?;
+            print!(
+                "{}",
+                storage::runs::list_table(
+                    db.conn(),
+                    &storage::runs::ListFilter {
+                        parent,
+                        all,
+                        mode,
+                        status,
+                    }
+                )?
+            );
+        }
+        Command::Runs {
+            action:
+                RunsAction::Delete {
+                    runs,
+                    mode,
+                    status,
+                    started_before,
+                    started_after,
+                    include_paper,
+                    include_running,
+                    yes,
+                    vacuum,
+                },
+        } => {
+            let path = daemon::canonical_path(&cli.db)?;
+            let lock_path = daemon::db_lock_path(&path);
+            // VACUUM するなら占有のロックを試す。取れなければ（ほかのプロセスが使っている）消すだけにする
+            let exclusive = if vacuum && yes {
+                daemon::try_lock_exclusive(&lock_path)?
+            } else {
+                None
+            };
+            let _shared = match (&exclusive, vacuum) {
+                (None, true) => Some(daemon::try_lock_shared(&lock_path)?.with_context(|| {
+                    format!("データベース {} を復元中のため使えません", cli.db.display())
+                })?),
+                _ => None,
+            };
+            let parse = |s: Option<String>| -> Result<Option<i64>> {
+                Ok(s.as_deref()
+                    .map(Timestamp::parse)
+                    .transpose()?
+                    .map(|t| t.ms()))
+            };
+            let sel = storage::runs::Selection {
+                runs,
+                mode,
+                status,
+                started_before: parse(started_before)?,
+                started_after: parse(started_after)?,
+            };
+            let db = Db::open(&cli.db)?;
+            let plan = storage::runs::delete_runs(
+                db.conn(),
+                Some(&path),
+                &sel,
+                storage::runs::DeleteOptions {
+                    include_paper,
+                    include_running,
+                },
+                yes,
+            )?;
+            print!("{}", storage::runs::plan_text(&plan));
+            if plan.applied && plan.delete.iter().any(|r| r.mode == "paper") {
+                println!(
+                    "※ デモの実行を消しました。その実行 ID を書いた状態ファイル（paper --state-file）があれば、消してから起動してください。"
+                );
+            }
+            // 消したときだけ VACUUM する（消すものがなければ作り直さない）
+            if vacuum && plan.applied {
+                match exclusive {
+                    Some(_) => {
+                        let r = storage::runs::vacuum(db.conn()).context(
+                            "記録は消しました（確定済み）が、VACUUM は終わっていません。原因（空き容量など）を解消してから、runs delete ではなく db vacuum だけを行ってください",
+                        )?;
+                        print_vacuum(&r);
+                    }
+                    None => println!(
+                        "※ データベースをほかのプロセスが使っているため、VACUUM は行いませんでした。止めてから db vacuum で容量を戻してください。"
+                    ),
+                }
+            } else if plan.applied {
+                println!(
+                    "※ ファイルの大きさは、db vacuum（または --vacuum）で空いたページを戻すまで変わりません。"
+                );
             }
         }
         Command::Db {
@@ -706,16 +887,20 @@ fn run(cli: Cli) -> Result<()> {
                 snapshot_levels,
                 on_started: (candidates.len() == 1).then(|| {
                     let (db_path, state, lock) = (cli.db.clone(), state.clone(), run_lock.clone());
+                    let conn = db.conn();
                     Box::new(move |run_id: i64| -> crypto_analyzer::Result<()> {
-                        // 新しく始めた実行は、ここで実行のロックを取る（再開では先に取っている）
+                        // 新しく始めた実行は、ここで実行のロックを取る（再開では先に取っている）。
+                        // 登録からロックまでの間に消されていないことも確かめる（#32）
                         if lock.borrow().is_none() {
-                            *lock.borrow_mut() = Some(daemon::lock_run(&db_path, run_id)?);
+                            *lock.borrow_mut() =
+                                Some(daemon::lock_new_run(conn, &db_path, run_id)?);
                         }
                         if let Some(s) = &state {
                             s.write(run_id)?;
                         }
                         Ok(())
-                    }) as Box<dyn FnMut(i64) -> crypto_analyzer::Result<()>>
+                    })
+                        as Box<dyn FnMut(i64) -> crypto_analyzer::Result<()> + '_>
                 }),
             };
             if candidates.len() == 1 {
@@ -755,7 +940,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 print!("{}", report::summary(db.conn(), r.run_id)?);
             } else {
-                let r = run_paper_set(&db, &catalog, &mut candidates, opts)?;
+                let r = run_paper_set(&db, &catalog, &mut candidates, opts, Some(&cli.db))?;
                 print_set_result(&r);
                 if r.all_failed() {
                     bail!(
@@ -1224,6 +1409,21 @@ fn publish_new_file(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> 
     // 自分で作った一時ファイルだけを消す
     let _ = std::fs::remove_file(&tmp);
     result
+}
+
+fn print_vacuum(r: &storage::runs::VacuumResult) {
+    use storage::runs::human_bytes;
+    println!(
+        "VACUUM しました: {} → {}（{} 減）",
+        human_bytes(r.before.total_bytes),
+        human_bytes(r.after.total_bytes),
+        human_bytes(r.before.total_bytes.saturating_sub(r.after.total_bytes))
+    );
+    if !r.wal_truncated {
+        println!(
+            "※ ほかの接続が読み取り中などで、WAL ファイル（<DB>-wal）を切り詰められませんでした。容量の回収は終わっていません。データベースを使うものをすべて止めてから、もう一度 db vacuum を行ってください。"
+        );
+    }
 }
 
 fn proposal_header(

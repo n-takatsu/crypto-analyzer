@@ -3,6 +3,7 @@
 pub mod backup;
 pub mod candles;
 pub mod migrations;
+pub mod runs;
 
 use std::path::Path;
 
@@ -13,7 +14,7 @@ use crate::{Error, Result};
 /// 新規作成用のスキーマ（`schema.sql`。常に最新のスキーマ全体）。
 pub const SCHEMA_SQL: &str = include_str!("../../schema.sql");
 /// このコードが想定するスキーマのバージョン（`schema.sql` が記録するバージョン。移行の最後のバージョン）。
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// このバージョンのコードが必要とするテーブル。初期化後に存在を確認する。
 const REQUIRED_TABLES: &[&str] = &[
@@ -253,7 +254,22 @@ pub(crate) fn try_create_private_file(path: &Path) -> std::io::Result<()> {
 /// このコードが必要とする形（最新のスキーマ）か確かめる。
 fn verify_tables(conn: &Connection) -> Result<()> {
     // 最新のスキーマで加えた分の確認は、スキーマを変えたときにここへ足す
-    verify_v1(conn)
+    verify_v1(conn)?;
+    // v3（#32）: 消した実行の記録（実行 ID を使い回さないために insert_run が読む）。
+    // v3 以降と記録されたデータベースで確かめる（移行のテストは v1 の形に偽の移行を当てるので）
+    let version: Option<i64> =
+        conn.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))?;
+    let deleted: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'deleted_runs'",
+        [],
+        |r| r.get(0),
+    )?;
+    if version.is_some_and(|v| v >= 3) && !deleted {
+        return Err(Error::Invalid(
+            "スキーマが不完全です。欠けているテーブル: deleted_runs".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// 移行の起点（v1、#17 の時点の形）か確かめる。これより古い v1 は移行できないので作り直しを求める。

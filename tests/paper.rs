@@ -146,6 +146,10 @@ struct FakeBooks {
     probe: Rc<RefCell<Option<rusqlite::Connection>>>,
     /// 取得中に DB の書き込みロックが取られていた回数。
     locked: Rc<Cell<usize>>,
+    /// 実行のロックを確かめる DB のファイル（#32）。取得のたびに、running のデモの実行のロックを試す。
+    lock_db: Rc<RefCell<Option<std::path::PathBuf>>>,
+    /// (確かめた実行の数, ロックが取れてしまった（守られていない）実行の数)
+    unlocked: Rc<Cell<(usize, usize)>>,
     /// この回数目の取得で中断の合図を立てる。
     stop_on_book: Option<(usize, Arc<AtomicBool>)>,
 }
@@ -165,6 +169,30 @@ impl BookSource for FakeBooks {
             && c.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_err()
         {
             self.locked.set(self.locked.get() + 1);
+        }
+        if let Some(db) = self.lock_db.borrow().as_ref() {
+            let conn = rusqlite::Connection::open(db).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT run_id FROM runs WHERE mode = 'paper' AND status = 'running'")
+                .unwrap();
+            let ids: Vec<i64> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let canonical = crypto_analyzer::daemon::canonical_path(db).unwrap();
+            let (mut checked, mut free) = self.unlocked.get();
+            for id in ids {
+                checked += 1;
+                let path = crypto_analyzer::daemon::run_lock_path(&canonical, id);
+                if crypto_analyzer::daemon::try_lock_exclusive(&path)
+                    .unwrap()
+                    .is_some()
+                {
+                    free += 1;
+                }
+            }
+            self.unlocked.set((checked, free));
         }
         if self.fail.get() {
             return Err(Error::Fetch(format!("{pair} の板の取得の失敗（テスト）")));
@@ -259,6 +287,8 @@ struct Fixture {
     fetches: Rc<Cell<usize>>,
     probe: Rc<RefCell<Option<rusqlite::Connection>>>,
     locked: Rc<Cell<usize>>,
+    lock_db: Rc<RefCell<Option<std::path::PathBuf>>>,
+    unlocked: Rc<Cell<(usize, usize)>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -282,6 +312,8 @@ fn fixture_with(db: Db) -> Fixture {
         fetches: Rc::new(Cell::new(0)),
         probe: Rc::new(RefCell::new(None)),
         locked: Rc::new(Cell::new(0)),
+        lock_db: Rc::new(RefCell::new(None)),
+        unlocked: Rc::new(Cell::new((0, 0))),
         stop: Arc::new(AtomicBool::new(false)),
     }
 }
@@ -407,6 +439,8 @@ fn try_run_inner(
         fail: f.fail_books.clone(),
         probe: f.probe.clone(),
         locked: f.locked.clone(),
+        lock_db: f.lock_db.clone(),
+        unlocked: f.unlocked.clone(),
         stop_on_book: o.stop_on_book.map(|n| (n, f.stop.clone())),
     };
     let base = config();
@@ -1183,6 +1217,8 @@ fn run_set(
         fail: f.fail_books.clone(),
         probe: f.probe.clone(),
         locked: f.locked.clone(),
+        lock_db: f.lock_db.clone(),
+        unlocked: f.unlocked.clone(),
         stop_on_book: None,
     };
     crypto_analyzer::engine::set::run_paper_set(
@@ -1201,6 +1237,7 @@ fn run_set(
             snapshot_levels: 5,
             on_started: None,
         },
+        f.lock_db.borrow().as_deref(),
     )
     .unwrap()
 }
@@ -1252,6 +1289,40 @@ fn candidate_with(
     };
     c.cfg.exec_model.default.half_spread_rate = dec(half_spread);
     c
+}
+
+/// 複数候補のデモは、動いている間、親と各候補の実行のロックを持つ（runs delete で消されないように、#32）。
+#[test]
+fn paper_set_holds_run_locks_while_running() {
+    let dir = std::env::temp_dir().join(format!("ca-paper-set-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("t.sqlite");
+    let f = fixture_with(Db::open(&path).unwrap());
+    *f.lock_db.borrow_mut() = Some(path.clone());
+    let mut cs = vec![
+        candidate("hold", Box::new(HoldStrategy::new("BTC"))),
+        candidate("eth", Box::new(HoldStrategy::new("ETH"))),
+    ];
+    let r = run_set(&f, &mut cs, vec![tick(1), tick(2)]);
+    assert!(r.candidates.iter().all(|c| c.run_id.is_some()));
+    let (checked, free) = f.unlocked.get();
+    // 板の取得のたびに、running の親と候補（3 件）のロックを試し、どれも取れない
+    assert!(checked >= 3, "{checked}");
+    assert_eq!(free, 0);
+    // 終わった後は外れている
+    let canonical = crypto_analyzer::daemon::canonical_path(&path).unwrap();
+    for id in std::iter::once(r.parent_run_id).chain(r.candidates.iter().filter_map(|c| c.run_id)) {
+        let p = crypto_analyzer::daemon::run_lock_path(&canonical, id);
+        assert!(
+            crypto_analyzer::daemon::try_lock_exclusive(&p)
+                .unwrap()
+                .is_some()
+        );
+    }
+    *f.lock_db.borrow_mut() = None;
+    drop(f);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
