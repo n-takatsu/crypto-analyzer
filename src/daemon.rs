@@ -174,10 +174,36 @@ pub fn lock_new_run(conn: &Connection, db: &Path, run_id: i64) -> Result<FileLoc
 /// ロック（[`StateFile::lock`]）を取ると、そのときに解決した実際の場所を固定し、以降の読み書き・削除は
 /// そこに対して行う（運用中にシンボリックリンクを付け替えても、ロックと書き込み先がずれないように、#34）。
 /// 複製（`clone`）は固定した場所を共有する。
+///
+/// データベースの識別子（[`StateFile::for_db`]、#42）を結び付けると、書くときに実行 ID と一緒に
+/// `db=<識別子>` を記録し、読むときに記録された識別子が違えば（別のデータベースの実行を指していれば）
+/// エラーにする。識別子のない（#42 より前の書式の）状態ファイルは、実行 ID だけを読む。
 #[derive(Debug, Clone)]
 pub struct StateFile {
     path: PathBuf,
     fixed: std::sync::Arc<std::sync::OnceLock<PathBuf>>,
+    db_id: Option<String>,
+}
+
+/// 状態ファイル・`<写し>.state` の中身（1 行目が実行 ID、`db=<識別子>` の行があればデータベースの識別子）。
+pub fn parse_state(text: &str) -> Option<(i64, Option<String>)> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let id = lines.next()?.parse::<i64>().ok()?;
+    let mut db = None;
+    for l in lines {
+        if let Some(v) = l.strip_prefix("db=") {
+            db = Some(v.to_string());
+        }
+    }
+    Some((id, db))
+}
+
+/// 状態ファイル・`<写し>.state` に書く中身。
+pub fn format_state(run_id: i64, db_id: Option<&str>) -> String {
+    match db_id {
+        Some(d) => format!("{run_id}\ndb={d}\n"),
+        None => format!("{run_id}\n"),
+    }
 }
 
 impl StateFile {
@@ -185,7 +211,19 @@ impl StateFile {
         StateFile {
             path: path.into(),
             fixed: Default::default(),
+            db_id: None,
         }
+    }
+
+    /// このデータベース（識別子）の状態ファイルとして扱う（#42）。
+    pub fn for_db(mut self, db_id: impl Into<String>) -> Self {
+        self.db_id = Some(db_id.into());
+        self
+    }
+
+    /// 結び付けたデータベースの識別子。
+    pub fn db_id(&self) -> Option<&str> {
+        self.db_id.as_deref()
     }
 
     pub fn path(&self) -> &Path {
@@ -231,13 +269,30 @@ impl StateFile {
         }
     }
 
-    /// 覚えている実行 ID。ファイルがなければ `None`。
+    /// 覚えている実行 ID。ファイルがなければ `None`。データベースの識別子を結び付けていて、
+    /// 記録された識別子が違えば（別のデータベースの実行を指していれば）エラー（#42）。
     pub fn read(&self) -> Result<Option<i64>> {
+        let Some((id, recorded)) = self.read_entry()? else {
+            return Ok(None);
+        };
+        if let (Some(mine), Some(theirs)) = (&self.db_id, &recorded)
+            && mine != theirs
+        {
+            return Err(Error::Invalid(format!(
+                "状態ファイル {} は別のデータベース（識別子 {theirs}）の実行 {id} を指しています。このデータベースの識別子は {mine} です（--db と --state-file の組み合わせを確かめてください）",
+                self.path.display()
+            )));
+        }
+        Ok(Some(id))
+    }
+
+    /// 覚えている実行 ID と、記録されたデータベースの識別子（なければ `None`）。ファイルがなければ `None`。
+    pub fn read_entry(&self) -> Result<Option<(i64, Option<String>)>> {
         let Some(target) = self.existing_target()? else {
             return Ok(None);
         };
         match std::fs::read_to_string(target) {
-            Ok(s) => s.trim().parse::<i64>().map(Some).map_err(|_| {
+            Ok(s) => parse_state(&s).map(Some).ok_or_else(|| {
                 Error::Invalid(format!(
                     "状態ファイル {} の内容（実行 ID）を読めません",
                     self.path.display()
@@ -309,7 +364,7 @@ impl StateFile {
             }
         };
         let written = (|| -> Result<()> {
-            f.write_all(format!("{run_id}\n").as_bytes())?;
+            f.write_all(format_state(run_id, self.db_id.as_deref()).as_bytes())?;
             f.sync_all()?;
             drop(f);
             std::fs::rename(&tmp, &target)?;
@@ -673,6 +728,30 @@ mod tests {
         assert_eq!(real.read().unwrap(), Some(7));
         alias.remove().unwrap();
         assert_eq!(real.read().unwrap(), None);
+    }
+
+    /// データベースの識別子を結び付けた状態ファイルは、識別子と一緒に書き、別のデータベースの記録を
+    /// 読むとエラーにする。識別子のない（#42 より前の）書式は実行 ID だけを読む（#42）。
+    #[test]
+    fn state_file_is_bound_to_a_database() {
+        let d = temp_dir("state-db");
+        let a = StateFile::new(d.join("p.state")).for_db("aaa");
+        a.write(5).unwrap();
+        assert_eq!(
+            parse_state(&std::fs::read_to_string(d.join("p.state")).unwrap()),
+            Some((5, Some("aaa".into())))
+        );
+        assert_eq!(a.read().unwrap(), Some(5));
+        let b = StateFile::new(d.join("p.state")).for_db("bbb");
+        let e = b.read().unwrap_err().to_string();
+        assert!(e.contains("別のデータベース"), "{e}");
+        // 結び付けなければ実行 ID だけを読む
+        assert_eq!(StateFile::new(d.join("p.state")).read().unwrap(), Some(5));
+        // 識別子のない書式は、どのデータベースでも読める（書き直すと識別子が付く）
+        std::fs::write(d.join("p.state"), "6\n").unwrap();
+        assert_eq!(b.read().unwrap(), Some(6));
+        b.write(6).unwrap();
+        assert!(a.read().is_err());
     }
 
     /// ロックを取った後にシンボリックリンクを付け替えても、読み書き・削除はロックを取ったときの

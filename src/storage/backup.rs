@@ -119,10 +119,13 @@ pub fn backup(
         ),
         (Err(e), Some(_)) => return Err(e),
     };
-    let state_before = match state {
-        Some(st) => st.read()?,
-        None => None,
+    // 状態ファイルが別のデータベースの実行を指していれば（#42）、写しは作り、記録は残さずに知らせる
+    let (state_before, state_mismatch) = match state.map(|st| st.read()) {
+        Some(Ok(v)) => (v, None),
+        Some(Err(e)) => (None, Some(e.to_string())),
+        None => (None, None),
     };
+    let db_id = db.identity()?;
     // 作っている間は保持の対象にならない名前（.partial）にし、確かめてから .bak に付け替える
     // （途中で止まった不完全な写しを世代に数えて、正常な写しを消さないように）。同じ名前の
     // .partial があれば（同じミリ秒・同じプロセス ID の別の作業）、次の名前にする
@@ -154,8 +157,10 @@ pub fn backup(
             Some(st) => st.read().map_err(|e| e.to_string()),
             None => Ok(None),
         };
-        let (state_recorded, state_skipped) =
-            judge_state(state_before, state_after, |id| has_paper_run(&partial, id))?;
+        let (state_recorded, state_skipped) = match &state_mismatch {
+            Some(why) => (None, Some(why.clone())),
+            None => judge_state(state_before, state_after, |id| has_paper_run(&partial, id))?,
+        };
         std::fs::File::open(&partial)?.sync_all()?;
         let path = publish(&partial, dir, &name)?;
         Ok((check, state_recorded, state_skipped, path))
@@ -170,7 +175,8 @@ pub fn backup(
         let tmp = suffixed(&companion, ".tmp");
         remove_if_exists(&tmp)?;
         create_private_file(&tmp)?;
-        std::fs::write(&tmp, format!("{id}\n"))?;
+        // データベースの識別子も記録する（復元するとき、写しと記録の組み合わせを確かめる、#42）
+        std::fs::write(&tmp, crate::daemon::format_state(id, Some(&db_id)))?;
         std::fs::File::open(&tmp)?.sync_all()?;
         std::fs::rename(&tmp, &companion)?;
     }
@@ -192,6 +198,9 @@ pub fn backup(
         // 同じ番号なら `.bak` を除いた名前で比べる（同じ名前を避けた `<名前>-1.bak` が後）。
         // 今作った写しは消さない
         found.retain(|p| p != &path);
+        // 別のデータベース（識別子が違う）の写しは、同じファイル名でも数えず、消さない（#42）。
+        // 識別子のない写し（v4 より前の版が作ったもの）は、これまでどおりこの DB の写しとして数える
+        found.retain(|p| super::identity_of_file(p).is_none_or(|i| i == db_id));
         // 番号のない写し（#34 より前の版、または置き場所を一覧できずに番号なしで作ったもの）が、
         // 番号付きの写しのうち最も古いものより後の時刻なら、作った順を決められないので消さない
         // （新しい写しを古い世代として消さないように）
@@ -1052,9 +1061,10 @@ mod tests {
             (Some(7), None)
         );
         let a = r.path;
+        // 実行 ID とデータベースの識別子を記録する（#42）
         assert_eq!(
-            std::fs::read_to_string(state_companion(&a)).unwrap().trim(),
-            "7"
+            crate::daemon::parse_state(&std::fs::read_to_string(state_companion(&a)).unwrap()),
+            Some((7, Some(db.identity().unwrap())))
         );
         assert!(
             !suffixed(&state_companion(&a), ".tmp").exists(),
@@ -1226,6 +1236,37 @@ mod tests {
         assert!(e.removed.is_empty());
         assert!(fallback.exists());
         drop(db);
+    }
+
+    /// --keep は、同じファイル名でも別のデータベース（識別子が違う）の写しを数えず、消さない。
+    /// 状態ファイルが別のデータベースの実行を指していれば、写しは作り、記録は残さずに知らせる（#42）。
+    #[test]
+    fn keep_and_state_records_are_per_database() {
+        let d = temp_dir("keep-ident");
+        let bk = d.join("bk");
+        std::fs::create_dir_all(&bk).unwrap();
+        // 同じファイル名の 2 つのデータベース
+        let pa = d.join("a").join("m.db");
+        let pb = d.join("b").join("m.db");
+        let a = Db::open(&pa).unwrap();
+        let b = Db::open(&pb).unwrap();
+        let b1 = backup(&b, &pb, &bk, None, None).unwrap().path;
+        let b2 = backup(&b, &pb, &bk, None, None).unwrap().path;
+        backup(&a, &pa, &bk, Some(1), None).unwrap();
+        let r = backup(&a, &pa, &bk, Some(1), None).unwrap();
+        assert_eq!(r.removed.len(), 1, "a の古い写しだけを消す");
+        assert!(b1.exists() && b2.exists(), "b の写しは消さない");
+        // 状態ファイルが別のデータベース（b）の実行を指していれば、記録を残さない
+        let st_path = d.join("p.state");
+        StateFile::new(&st_path)
+            .for_db(b.identity().unwrap())
+            .write(1)
+            .unwrap();
+        let st = StateFile::new(&st_path).for_db(a.identity().unwrap());
+        let c = backup(&a, &pa, &bk, None, Some(&st)).unwrap();
+        assert_eq!(c.state_recorded, None);
+        assert!(c.state_skipped.unwrap().contains("別のデータベース"));
+        assert!(!state_companion(&c.path).exists());
     }
 
     /// 前の復元の印が状態ファイルを記録していれば、同じ状態ファイルでのやり直しでなければ拒否する（#34）。
