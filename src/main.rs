@@ -423,7 +423,7 @@ fn run(cli: Cli) -> Result<()> {
         storage::backup::check_no_pending_restore(&cli.db)?;
     }
     // データベースを使う間は共有のロックを持つ（復元は占有で取り、使っているプロセスがあれば拒否する。#31）
-    let _db_lock = match &cli.command {
+    let db_lock = match &cli.command {
         Command::Db {
             action: DbAction::Restore { .. } | DbAction::CheckBackup { .. } | DbAction::Vacuum,
         } => None,
@@ -438,6 +438,11 @@ fn run(cli: Cli) -> Result<()> {
                 })?,
         ),
     };
+    // ロックを取った後にも確かめる（確かめてからロックを取るまでの間に、復元が始まって途中で止まった
+    // 場合に備えて。ロックを持つ間は復元が印を作れないので、この後は変わらない、#34）
+    if db_lock.is_some() {
+        storage::backup::check_no_pending_restore(&cli.db)?;
+    }
     match cli.command {
         Command::Db {
             action:
@@ -479,6 +484,7 @@ fn run(cli: Cli) -> Result<()> {
                     )
                 },
             )?;
+            storage::backup::check_no_pending_restore(&cli.db)?;
             let db = Db::open(&cli.db)?;
             print_vacuum(&storage::runs::vacuum(db.conn())?);
         }
@@ -533,6 +539,8 @@ fn run(cli: Cli) -> Result<()> {
                 })?),
                 _ => None,
             };
+            // ロックを取った後に、前の復元が途中で止まっていないことを確かめる（#34）
+            storage::backup::check_no_pending_restore(&cli.db)?;
             let parse = |s: Option<String>| -> Result<Option<i64>> {
                 Ok(s.as_deref()
                     .map(Timestamp::parse)

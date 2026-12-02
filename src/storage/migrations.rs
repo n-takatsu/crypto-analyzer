@@ -138,13 +138,15 @@ fn apply_one(
                 m.version, m.name
             )));
         }
-        if let Some(verify) = verify {
-            verify(conn)?;
-        }
+        // 版を記録してから確かめる（確かめる側が、移行後の版として最新の形を確かめられるように、#34）。
+        // 満たさなければ記録ごと確定しない
         conn.execute(
             "INSERT INTO schema_version (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![m.version, chrono::Utc::now().timestamp_millis()],
         )?;
+        if let Some(verify) = verify {
+            verify(conn)?;
+        }
         conn.execute_batch("COMMIT")?;
         Ok(())
     })();

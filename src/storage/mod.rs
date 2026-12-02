@@ -60,6 +60,16 @@ fn check_shape(
     let mut missing_tables = Vec::new();
     let mut missing_columns = Vec::new();
     for (t, cols) in shape {
+        // テーブルであること（同じ名前のビューでは足りない）
+        let is_table: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [t],
+            |r| r.get(0),
+        )?;
+        if !is_table {
+            missing_tables.push(t.clone());
+            continue;
+        }
         let have: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info(?1)")?
             .query_map([t], |r| r.get(0))?
@@ -281,9 +291,12 @@ fn backup_before_migration(
     })();
     let _ = std::fs::remove_file(&partial);
     made?;
-    if let Some(dir) = backup.parent().filter(|d| !d.as_os_str().is_empty()) {
-        crate::daemon::sync_dir(dir)?;
-    }
+    // 名前を残すためにディレクトリも同期する（親が空の名前なら今のディレクトリ）
+    let dir = backup
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    crate::daemon::sync_dir(dir)?;
     Ok(backup)
 }
 
@@ -519,6 +532,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 同じ名前のビューはテーブルの代わりにならない（#34）。
+    #[test]
+    fn a_view_in_place_of_a_table_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("ca-test-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("v.db");
+        Db::open(&path).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE run_gaps;
+                 CREATE VIEW run_gaps AS SELECT 1 AS gap_id, 1 AS run_id, 0 AS gap_from,
+                   0 AS gap_to, 1 AS missed, '[]' AS notes_json;",
+            )
+            .unwrap();
+        }
+        let e = Db::open(&path).err().unwrap().to_string();
+        assert!(e.contains("欠けているテーブル: run_gaps"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 移行は版を記録してから確定の前に最新の形を確かめる（#34）。足すはずのテーブルが別の形で
+    /// 先にあって移行 SQL（IF NOT EXISTS）が作り直さなければ、確定せずに前の版のまま止める。
+    #[test]
+    fn migration_is_verified_against_the_latest_shape_before_commit() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_sql(&conn, V1_SQL).unwrap();
+        migrations::migrate(&conn, 1, &MIGRATIONS[..1], &verify_v1).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), Some(2));
+        conn.execute_batch("CREATE TABLE deleted_runs (run_id INTEGER PRIMARY KEY)")
+            .unwrap();
+        let e = migrations::migrate(&conn, 2, MIGRATIONS, &verify_tables)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("deleted_runs."), "{e}");
+        assert_eq!(schema_version(&conn).unwrap(), Some(2));
+    }
+
     use migrations::{MIGRATIONS, Migration, V1_SQL, shape};
 
     /// 形の比較に加え、テーブル・ビューの定義に現れる文字列の定数（CHECK の候補など）も比べる。
@@ -751,8 +802,8 @@ mod tests {
         let dv: i64 = c
             .query_row("PRAGMA data_version", [], |r| r.get(0))
             .unwrap();
-        migrations::migrate_after_snapshot(&c, 1, &[FAKE_V2, v3], &verify_tables, Some(dv))
-            .unwrap();
+        // 偽の v3 は最新の形を作らないので、ここでは v1 の形だけを確かめる（確かめたいのは書き込みの検出）
+        migrations::migrate_after_snapshot(&c, 1, &[FAKE_V2, v3], &verify_v1, Some(dv)).unwrap();
         assert_eq!(schema_version(&c).unwrap(), Some(3));
         drop(c);
         let _ = std::fs::remove_dir_all(&dir2);

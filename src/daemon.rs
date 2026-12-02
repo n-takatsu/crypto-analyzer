@@ -262,7 +262,15 @@ impl StateFile {
                 path.display()
             ))
         })?;
-        let _ = self.fixed.set(target);
+        // 複製が別のスレッドで先に別の場所に固定していたら、ロックと書き込み先がずれるので渡さない
+        let fixed = self.fixed.get_or_init(|| target.clone());
+        if *fixed != target {
+            return Err(Error::Invalid(format!(
+                "状態ファイル {} は別の場所（{}）に固定されています（ロックの間にリンクが付け替えられた可能性があります）",
+                self.path.display(),
+                fixed.display()
+            )));
+        }
         Ok(lock)
     }
 

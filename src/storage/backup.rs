@@ -98,13 +98,23 @@ pub fn backup(
     // 今ある写しの最大の番号の次にする（--keep は番号で作った順を決める。時計が戻っても、同じミリ秒に
     // 別のプロセスが作っても、順がずれない、#34）。時刻とプロセス ID は人が見分けるためと、ロックを
     // 使えない場所で同じ番号になっても互いの写しを置き換えないため
-    let base = format!(
-        "{}n{:012}-{}-{}",
-        backup_prefix(db_path),
-        next_seq(dir, db_path)?,
-        stamp(),
-        std::process::id()
-    );
+    // 置き場所を一覧できない場所では、--keep がなければ番号なしの名前で作る（一覧できなくても
+    // 作れていた写しを作れなくしないように。--keep は一覧が要るので止める）
+    let base = match (next_seq(dir, db_path), keep) {
+        (Ok(seq), _) => format!(
+            "{}n{seq:012}-{}-{}",
+            backup_prefix(db_path),
+            stamp(),
+            std::process::id()
+        ),
+        (Err(_), None) => format!(
+            "{}{}-{}",
+            backup_prefix(db_path),
+            stamp(),
+            std::process::id()
+        ),
+        (Err(e), Some(_)) => return Err(e),
+    };
     let state_before = match state {
         Some(st) => st.read()?,
         None => None,
@@ -177,7 +187,7 @@ pub fn backup(
         // 同じ番号なら `.bak` を除いた名前で比べる（同じ名前を避けた `<名前>-1.bak` が後）。
         // 今作った写しは消さない
         found.retain(|p| p != &path);
-        found.sort_by_key(|p| backup_order_key(p));
+        found.sort_by_key(|p| backup_order_key(p, &prefix));
         let excess = (found.len() + 1).saturating_sub(keep);
         for p in found.into_iter().take(excess) {
             std::fs::remove_file(&p)?;
@@ -246,16 +256,14 @@ fn next_seq(dir: &Path, db_path: &Path) -> Result<u64> {
 
 /// 写しを作った順に並べるための鍵（作った順の番号、`.bak` を除いた名前）。番号のない古い名前は
 /// 番号 0（番号付きより前）として名前の時刻の順。`<名前>-1.bak` は `<名前>.bak` の後。
-fn backup_order_key(path: &Path) -> (u64, String) {
+/// `prefix` は `<DB のファイル名>.backup-`（DB のファイル名に `.backup-` が入っていても、番号を正しく読む）。
+fn backup_order_key(path: &Path, prefix: &str) -> (u64, String) {
     let n = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     let n = n.strip_suffix(".bak").map(str::to_string).unwrap_or(n);
-    let seq = n
-        .find(".backup-")
-        .and_then(|i| backup_seq(&n, &n[..i + ".backup-".len()]))
-        .unwrap_or(0);
+    let seq = backup_seq(&n, prefix).unwrap_or(0);
     (seq, n)
 }
 
@@ -702,23 +710,40 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
     };
     // 印を作ってから置き換える（途中で止まったことを、次に使うプロセスが分かるように、#34）。
     // 前の復元の印が残っていれば（やり直し）書き直す
+    // 前の復元の印が残っていれば（やり直し）、その内容（最初に残した組の場所など）を消さずに残し、
+    // やり直しの分を書き足す。印は一時ファイルに書いて同期してから付け替える（書き換えの途中で
+    // 印がなくなる時間を作らない）。やり直しの途中で失敗しても、前の印は消さない（#34）
     let pending = pending_restore_path(&db_path);
+    let previous = match std::fs::read_to_string(&pending) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            for p in &linked {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    };
+    let pending_tmp = suffixed(&pending, &format!(".{stamp}.tmp"));
     let marked = (|| -> Result<()> {
-        remove_if_exists(&pending)?;
-        create_private_file(&pending)?;
-        std::fs::write(
-            &pending,
-            format!(
-                "写し={}\n置き換える前のデータベース={}\n始めた時刻={stamp}\n",
-                from.display(),
-                kept.display()
-            ),
-        )?;
-        std::fs::File::open(&pending)?.sync_all()?;
+        create_private_file(&pending_tmp)?;
+        let entry = format!(
+            "写し={}\n置き換える前のデータベース={}\n始めた時刻={stamp}\n",
+            from.display(),
+            kept.display()
+        );
+        let body = match &previous {
+            Some(p) => format!("{}\nやり直し:\n{entry}", p.trim_end()),
+            None => entry,
+        };
+        std::fs::write(&pending_tmp, body)?;
+        std::fs::File::open(&pending_tmp)?.sync_all()?;
+        std::fs::rename(&pending_tmp, &pending)?;
         sync_dir(&dir)
     })();
     if let Err(e) = marked {
-        let _ = std::fs::remove_file(&pending);
+        let _ = std::fs::remove_file(&pending_tmp);
         for p in &linked {
             let _ = std::fs::remove_file(p);
         }
@@ -728,9 +753,10 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
             pending.display()
         )));
     }
-    // 元に戻せたら印を消す（戻しきれなければ残す）
+    // 元に戻せたら印を消す（戻しきれなければ残す）。やり直しのときは消さない（戻したのは今回
+    // 見つけた状態までで、前の復元が残した不整合は解消していないため）
     let clear_pending = |u: &std::result::Result<(), String>| {
-        if u.is_ok() {
+        if u.is_ok() && previous.is_none() {
             let _ = std::fs::remove_file(&pending);
             let _ = sync_dir(&dir);
         }
@@ -1034,8 +1060,11 @@ mod tests {
             .iter()
             .map(|n| d.join(format!("m.db.backup-{n}.bak")))
             .collect();
-        names.sort_by_key(|p| backup_order_key(p));
-        let names: Vec<String> = names.iter().map(|p| backup_order_key(p).1).collect();
+        names.sort_by_key(|p| backup_order_key(p, "m.db.backup-"));
+        let names: Vec<String> = names
+            .iter()
+            .map(|p| backup_order_key(p, "m.db.backup-").1)
+            .collect();
         assert_eq!(
             names,
             [
@@ -1060,9 +1089,15 @@ mod tests {
             name("n000000000001-20260102T000000000Z-1"),
             name("n000000000010-20250101T000000000Z-1"),
         ];
-        names.sort_by_key(|p| backup_order_key(p));
-        let order: Vec<u64> = names.iter().map(|p| backup_order_key(p).0).collect();
+        names.sort_by_key(|p| backup_order_key(p, "m.db.backup-"));
+        let order: Vec<u64> = names
+            .iter()
+            .map(|p| backup_order_key(p, "m.db.backup-").0)
+            .collect();
         assert_eq!(order, [0, 1, 2, 10]);
+        // DB のファイル名に .backup- が入っていても番号を読む
+        let odd = Path::new("x.backup-y.db.backup-n000000000003-t-1.bak");
+        assert_eq!(backup_order_key(odd, "x.backup-y.db.backup-").0, 3);
         // 次の番号は、置き場所の最大の番号の次（作りかけ .partial も数える）
         for p in &names {
             std::fs::write(p, "").unwrap();
@@ -1284,6 +1319,18 @@ mod tests {
         let bad = d.join("bad.bak");
         std::fs::write(&bad, "not a database").unwrap();
         assert!(restore(&path, &bad).is_err());
+        assert!(!marker.exists());
+        // やり直しは前の印の内容（最初に残した組の場所）を残して書き足す。やり直しが失敗しても
+        // 前の印は消さない
+        drop(restore(&path, &bak).unwrap());
+        let first = std::fs::read_to_string(&marker).unwrap();
+        assert!(restore(&path, &bad).is_err());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), first);
+        let r = restore(&path, &bak).unwrap();
+        let both = std::fs::read_to_string(&marker).unwrap();
+        assert!(both.starts_with(first.trim_end()), "{both}");
+        assert!(both.contains("やり直し"), "{both}");
+        r.finish().unwrap();
         assert!(!marker.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
