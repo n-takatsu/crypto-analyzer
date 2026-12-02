@@ -363,7 +363,7 @@ pub fn run_paper_set(
     // 実行のロック（親と、開始した候補）。この関数の終わりまで持つ
     let mut run_locks = Vec::new();
     if let Some(p) = db_path {
-        match crate::daemon::lock_run(p, parent) {
+        match crate::daemon::lock_new_run(db.conn(), p, parent) {
             Ok(l) => run_locks.push(l),
             Err(e) => {
                 recorder::finish_run(db.conn(), parent, "failed")?;
@@ -438,7 +438,7 @@ pub fn run_paper_set(
     let mut active: Vec<bool> = vec![true; runners.len()];
     for (k, (i, r)) in runners.iter_mut().enumerate() {
         let started = r.start(true).and_then(|()| match db_path {
-            Some(p) => match crate::daemon::lock_run(p, r.run_id) {
+            Some(p) => match crate::daemon::lock_new_run(db.conn(), p, r.run_id) {
                 Ok(l) => {
                     run_locks.push(l);
                     Ok(())

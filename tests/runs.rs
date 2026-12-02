@@ -626,3 +626,54 @@ fn vacuum_returns_the_space() {
     drop(db);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+/// 登録からロックを取るまでの間に消されたデモは、ロックを取った後の確認で止まる（#32）。
+/// 消されていなければ（running のまま残っていれば）ロックを取って続けられる。
+#[test]
+fn a_run_deleted_before_its_lock_is_detected() {
+    let path = temp_db("newlock");
+    let (db, catalog) = fill(Db::open(&path).unwrap());
+    let (_wf, _a, b, p) = record_runs(&db, &catalog);
+    let canonical = daemon::canonical_path(&path).unwrap();
+    // 登録した直後（running）に見立てる
+    db.conn()
+        .execute(
+            "UPDATE runs SET status = 'running' WHERE run_id IN (?1, ?2)",
+            [p, b],
+        )
+        .unwrap();
+    db.conn()
+        .execute("UPDATE runs SET mode = 'paper' WHERE run_id = ?1", [b])
+        .unwrap();
+    // p は、ロックを取る前に runs delete で消される
+    delete_runs(
+        db.conn(),
+        Some(&canonical),
+        &only(&[p]),
+        DeleteOptions {
+            include_paper: true,
+            include_running: true,
+        },
+        true,
+    )
+    .unwrap();
+    let e = daemon::lock_new_run(db.conn(), &path, p).unwrap_err();
+    assert!(e.to_string().contains("消されていました"), "{e}");
+    // b は残っているので、ロックを取れる。取った後は runs delete で消せない
+    let _lock = daemon::lock_new_run(db.conn(), &path, b).unwrap();
+    let plan = delete_runs(
+        db.conn(),
+        Some(&canonical),
+        &only(&[b]),
+        DeleteOptions {
+            include_paper: true,
+            include_running: true,
+        },
+        true,
+    )
+    .unwrap();
+    assert!(plan.delete.is_empty());
+    drop(_lock);
+    drop(db);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

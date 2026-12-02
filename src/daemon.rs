@@ -146,6 +146,29 @@ pub fn lock_run(db: &Path, run_id: i64) -> Result<FileLock> {
     })
 }
 
+/// 登録したばかりの実行のロックを取り、その実行がまだ `running` で残っていることを確かめる（#32）。
+///
+/// 実行の登録（COMMIT）からロックを取るまでの間に、`runs delete` がその実行を消していることがある。
+/// `runs delete` は実行のロックを取れたときだけ消し、消し終えるまで持つので、ロックを取った後に
+/// 実行が残っていれば、それ以降は消されない。残っていなければ（消された）エラーにする。
+pub fn lock_new_run(conn: &Connection, db: &Path, run_id: i64) -> Result<FileLock> {
+    let lock = lock_run(db, run_id)?;
+    let status: Option<String> = conn
+        .query_row("SELECT status FROM runs WHERE run_id = ?1", [run_id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    match status.as_deref() {
+        Some("running") => Ok(lock),
+        Some(s) => Err(Error::Invalid(format!(
+            "実行 {run_id} は始めた直後に {s} になっていました（ほかの操作と重なったため、続けません）"
+        ))),
+        None => Err(Error::Invalid(format!(
+            "実行 {run_id} は始めた直後に消されていました（runs delete と重なったため、続けません）"
+        ))),
+    }
+}
+
 /// 続ける実行の ID を覚えるファイル（`paper --state-file`）。
 #[derive(Debug, Clone)]
 pub struct StateFile {

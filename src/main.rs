@@ -887,16 +887,20 @@ fn run(cli: Cli) -> Result<()> {
                 snapshot_levels,
                 on_started: (candidates.len() == 1).then(|| {
                     let (db_path, state, lock) = (cli.db.clone(), state.clone(), run_lock.clone());
+                    let conn = db.conn();
                     Box::new(move |run_id: i64| -> crypto_analyzer::Result<()> {
-                        // 新しく始めた実行は、ここで実行のロックを取る（再開では先に取っている）
+                        // 新しく始めた実行は、ここで実行のロックを取る（再開では先に取っている）。
+                        // 登録からロックまでの間に消されていないことも確かめる（#32）
                         if lock.borrow().is_none() {
-                            *lock.borrow_mut() = Some(daemon::lock_run(&db_path, run_id)?);
+                            *lock.borrow_mut() =
+                                Some(daemon::lock_new_run(conn, &db_path, run_id)?);
                         }
                         if let Some(s) = &state {
                             s.write(run_id)?;
                         }
                         Ok(())
-                    }) as Box<dyn FnMut(i64) -> crypto_analyzer::Result<()>>
+                    })
+                        as Box<dyn FnMut(i64) -> crypto_analyzer::Result<()> + '_>
                 }),
             };
             if candidates.len() == 1 {
