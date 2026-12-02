@@ -109,8 +109,10 @@ pub fn backup(
             stamp(),
             std::process::id()
         ),
+        // 番号を決められなかった写しは `u-` を付けて、#34 より前の番号のない写しと区別する
+        // （作った順が分からないので、--keep はこれがある間は古い写しを消さない）
         (Err(_), None) => format!(
-            "{}{}-{}",
+            "{}u-{}-{}",
             backup_prefix(db_path),
             stamp(),
             std::process::id()
@@ -204,11 +206,21 @@ pub fn backup(
             .filter(|p| backup_order_key(p, &prefix).0 > 0)
             .filter_map(|p| stamp_of(p, true))
             .min();
-        let ambiguous = oldest_numbered.and_then(|oldest| {
-            found
-                .iter()
-                .filter(|p| backup_order_key(p, &prefix).0 == 0)
-                .find(|p| stamp_of(p, false).is_none_or(|t| t >= oldest))
+        // 番号を決められずに作った写し（`u-`）は、時計が戻った後に作られたこともあるので、
+        // 時刻に関わらず順を決められないものとして扱う
+        let unordered = found.iter().find(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .and_then(|n| n.strip_prefix(&prefix).map(|r| r.starts_with("u-")))
+                .unwrap_or(false)
+        });
+        let ambiguous = unordered.or_else(|| {
+            oldest_numbered.and_then(|oldest| {
+                found
+                    .iter()
+                    .filter(|p| backup_order_key(p, &prefix).0 == 0)
+                    .find(|p| stamp_of(p, false).is_none_or(|t| t >= oldest))
+            })
         });
         if let Some(newer) = ambiguous {
             prune_skipped = Some(format!(
@@ -1205,6 +1217,14 @@ mod tests {
         assert!(c.prune_skipped.is_some());
         assert!(c.removed.is_empty());
         assert!(newer.exists() && a.path.exists() && b.path.exists());
+        // 番号を決められずに作った写し（u-）は、時刻が番号付きより前（時計が戻った後）でも消さない
+        std::fs::remove_file(&newer).unwrap();
+        let fallback = bk.join("m.db.backup-u-20000102T000000000Z-1.bak");
+        std::fs::write(&fallback, "").unwrap();
+        let e = backup(&db, &path, &bk, Some(2), None).unwrap();
+        assert!(e.prune_skipped.is_some(), "{:?}", e.removed);
+        assert!(e.removed.is_empty());
+        assert!(fallback.exists());
         drop(db);
     }
 
