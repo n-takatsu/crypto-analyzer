@@ -258,10 +258,16 @@ http://127.0.0.1:8001/crypto-analyzer/vs_benchmark?run_id=3#g.mark=line&g.x_colu
 sudo groupadd --system crypto-view
 sudo useradd --system --gid crypto-view --no-create-home --shell /usr/sbin/nologin crypto-viewer
 # データの置き場: 持ち主は取引のアカウント、グループは閲覧用。setgid（2）で、新しいファイルも同じグループになる
+# （置き場の親 /opt/crypto-analyzer は root のもので、取引のアカウントが書き込めないこと）
 sudo chgrp crypto-view /opt/crypto-analyzer/data
 sudo chmod 2750 /opt/crypto-analyzer/data
-# 今あるデータベースとその -wal・-shm・ロックだけ、グループに読み取りを許す（ほかのファイルは変えない）
-sudo sh -c 'cd /opt/crypto-analyzer/data && for f in crypto-analyzer.db crypto-analyzer.db-wal crypto-analyzer.db-shm crypto-analyzer.db.lock; do [ -e "$f" ] && chgrp crypto-view "$f" && chmod 640 "$f"; done'
+# 取引のアカウントも閲覧のグループに入れる（自分のファイルのグループを crypto-view に変えられるように）
+sudo usermod -aG crypto-view crypto
+# 今あるデータベースとその -wal・-shm・ロックだけ、グループに読み取りを許す（ほかのファイルは変えない）。
+# root ではなく取引のアカウントで行う。置き場は取引のアカウントが書けるので、root で行うと、シンボリック
+# リンクに置き換えられたファイルの先（root のファイルなど）の権限まで変えてしまう。取引のアカウントは
+# 自分のファイルしか変えられないので、そうしたリンクの先は変わらない（エラーになる）
+sudo -u crypto sh -c 'cd /opt/crypto-analyzer/data && for f in crypto-analyzer.db crypto-analyzer.db-wal crypto-analyzer.db-shm crypto-analyzer.db.lock; do [ -e "$f" ] && chgrp crypto-view "$f" && chmod 640 "$f"; done'
 # 閲覧ツール（viewer/ と viewer/.venv）は閲覧専用のアカウントが読めるようにする（書き込みは許さない）
 sudo chmod -R o+rX /opt/crypto-analyzer/viewer
 ```
@@ -269,7 +275,7 @@ sudo chmod -R o+rX /opt/crypto-analyzer/viewer
 - デモ・バックアップのユニットの例は `UMask=0027` で動き、新しく作るファイルをグループに読み取りだけ許します。手で crypto-analyzer を動かすときも、取引のアカウントで `umask 027` にしてから動かします（`sudo -u crypto sh -c 'umask 027; ...'`）。root など別のアカウントで動かすと、閲覧専用のアカウントが読めないファイルができることがあります。
 - 前の版から上げた場合、`<DB>.lock` が持ち主だけ（0600）の権限で残っていれば、上の `chmod` でグループが読めるようにします。`-wal`・`-shm` がなければ、この版でデモを起動する（または `db init` などでデータベースを一度開く）と作られて残ります。
 - グループに読み取りを許すのは、データベースとその `-wal`・`-shm`・`<DB>.lock` だけです。実行のロック・状態ファイルのロックは持ち主だけの権限で作ります（グループの人がロックを取って、デモの開始や再開を妨げないように）。
-- `db restore` は、今のデータベースのグループの読み取りの権限を、復元したデータベースに引き継ぎます（グループが同じときだけ）。復元の後も、閲覧ツールはそのまま読めます。置き換える前のデータベースを残した組（`<DB>.before-restore-<時刻>.bak` と `.bak-wal`・`.bak-shm`・`.bak-journal`）は、復元を終えると持ち主だけが読める権限にします（閲覧のグループが、もう画面に出ない記録を読み続けないように）。権限を変えられなかったファイルがあれば、復元は終えたうえで、そのファイルと直し方（`chmod 600`）を表示します。残した組で手で元に戻したときは、戻したデータベースと `-wal`・`-shm` を上の `chgrp`・`chmod` でグループが読めるようにしてください。初めての復元（今のデータベースがない）では、置き場が setgid ならそのグループに読ませます。グループが違うなどで持ち主だけの権限になったデータベースは、閲覧ツールが終了コード 7 で止まります。上の `chgrp`・`chmod` で直してください（復元をやり直しても権限は変わりません）。
+- `db restore` は、今のデータベースのグループの読み取りの権限を、復元したデータベースに引き継ぎます（グループが同じときだけ）。復元の後も、閲覧ツールはそのまま読めます。置き換える前のデータベースを残した組（`<DB>.before-restore-<時刻>.bak` と `.bak-wal`・`.bak-shm`・`.bak-journal`）は、復元を終えると持ち主だけが読める権限にします（閲覧のグループが、もう画面に出ない記録を読み続けないように）。権限を変えられなかったファイルがあれば、復元は終えたうえで、そのファイルと直し方（`chmod 600`）を表示します。残した組で手で元に戻したときは、戻したデータベースと `-wal`・`-shm` を上の `sudo -u crypto sh -c '...'` でグループが読めるようにしてください。やり直しで復元を終えたときは、前の（途中で止まった）復元が残した組も持ち主だけの権限にします。初めての復元（今のデータベースがない）では、置き場が setgid ならそのグループに読ませます。グループが違うなどで持ち主だけの権限になったデータベースは、閲覧ツールが終了コード 7 で止まります。上の `sudo -u crypto sh -c '...'` で直してください（復元をやり直しても権限は変わりません）。
 
 確かめる（デモを動かしたまま）:
 

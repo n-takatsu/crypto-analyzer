@@ -797,9 +797,7 @@ pub fn restore_checked(
     // 1. 写しを SQLite で読み、同じ場所の一時ファイルに一貫した形で写して確かめる（ここで失敗しても何も変えない）
     // 一時ファイルの名前は ASCII だけにする（VACUUM INTO には名前を文字列で渡すため）
     let tmp = dir.join(format!(".restoring-{stamp}-{}.tmp", std::process::id()));
-    let staged = prepare_copy(from, &tmp)
-        .and_then(|()| check_staged(&tmp, expected))
-        .and_then(|()| match_group_read(&tmp, &db_path));
+    let staged = prepare_copy(from, &tmp).and_then(|()| check_staged(&tmp, expected));
     if let Err(e) = staged {
         for ext in std::iter::once("").chain(SIDECARS) {
             let _ = std::fs::remove_file(suffixed(&tmp, ext));
@@ -981,6 +979,9 @@ pub fn restore_checked(
                 removed.push(ext);
             }
         }
+        // グループの読み取りの権限は、印を書いた後、付け替える直前に引き継ぐ（置き換えに至らない写しを、
+        // 閲覧のグループに読ませないように、#43）
+        match_group_read(&tmp, &db_path)?;
         std::fs::rename(&tmp, &db_path)?;
         Ok(())
     })();
@@ -1033,14 +1034,31 @@ pub fn restore_checked(
     //    残した組は今のファイルと別のファイル（ハードリンクの相手はもうない）なので、今のデータベースの
     //    権限は変わらない。変えられなくても復元は終え（読めるのは置き換える前に読めた記録。印と
     //    状態ファイルの整合を崩さないため）、変えられなかったファイルを返して知らせる
+    //    やり直しのときは、前の復元が残した組（印に書いてある）も同じようにする
     #[allow(unused_mut)]
     let mut not_private = Vec::new();
     #[cfg(unix)]
-    for ext in &exts {
+    {
         use std::os::unix::fs::PermissionsExt;
-        let k = kept_of(ext);
-        if let Err(e) = std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o600)) {
-            not_private.push((k, e.to_string()));
+        let mut targets: Vec<PathBuf> = exts.iter().map(|ext| kept_of(ext)).collect();
+        for earlier in previous
+            .iter()
+            .flat_map(|p| p.lines())
+            .filter_map(|l| l.strip_prefix("置き換える前のデータベース="))
+            .map(PathBuf::from)
+            .filter(|k| k != &kept)
+        {
+            for ext in std::iter::once("").chain(SIDECARS) {
+                let k = suffixed(&earlier, ext);
+                if k.exists() && !targets.contains(&k) {
+                    targets.push(k);
+                }
+            }
+        }
+        for k in targets {
+            if let Err(e) = std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o600)) {
+                not_private.push((k, e.to_string()));
+            }
         }
     }
     Ok(Restored {
@@ -1511,6 +1529,46 @@ mod tests {
             crate::storage::identity_of_file(&path).unwrap(),
             Some(copy_id)
         );
+    }
+
+    /// やり直しで復元を終えたときは、前の（途中で止まった）復元が残した組も持ち主だけの権限にする（#43）。
+    #[cfg(unix)]
+    #[test]
+    fn retry_makes_earlier_kept_sets_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp_dir("restore-retry-private");
+        let path = d.join("m.db");
+        drop(Db::open(&path).unwrap());
+        let bak = d.join("copy.bak");
+        drop(Db::open(&bak).unwrap());
+        // 前の復元が残した組（グループが読める権限）と、それを書いた印
+        let earlier = d.join("m.db.before-restore-20000101T000000000Z.bak");
+        for ext in ["", "-wal"] {
+            let p = suffixed(&earlier, ext);
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let canon = canonical_path(&path).unwrap();
+        std::fs::write(
+            pending_restore_path(&canon),
+            format!(
+                "写し={}\n置き換える前のデータベース={}\n始めた時刻=x\n",
+                bak.display(),
+                earlier.display()
+            ),
+        )
+        .unwrap();
+        let r = restore(&path, &bak).unwrap();
+        assert!(r.not_private.is_empty(), "{:?}", r.not_private);
+        r.finish().unwrap();
+        for ext in ["", "-wal"] {
+            let m = std::fs::metadata(suffixed(&earlier, ext))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(m, 0o600, "{ext}");
+        }
     }
 
     /// 前の復元の印が状態ファイルを記録していれば、同じ状態ファイルでのやり直しでなければ拒否する（#34）。
