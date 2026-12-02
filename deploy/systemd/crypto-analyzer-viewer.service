@@ -1,8 +1,8 @@
-# 閲覧ツール（Datasette）を systemd で常駐させる例（#16）。使い方は README の「記録を見る（Datasette）」。
+# 閲覧ツール（Datasette）を systemd で常駐させる例（#16）。使い方は docs/viewer.md。
 # 待ち受けは 127.0.0.1 だけ（serve.py で固定）。別の PC からは SSH のポート転送で見る。
-# パス（/opt/crypto-analyzer など）は環境に合わせて書き換える。viewer/.venv は README の手順で作る。
+# パス（/opt/crypto-analyzer など）は環境に合わせて書き換える。viewer/.venv は docs/viewer.md の「入れる（初回だけ）」の手順で作る。
 # 取引（crypto）とは別の閲覧専用のアカウントで動かし、データの置き場は読み取りだけにする（#43）。
-# アカウント・グループ・データの置き場の権限は README の「閲覧専用のアカウントで動かす」の手順で用意する。
+# アカウント・グループ・データの置き場の権限は docs/viewer.md の「閲覧専用のアカウントで動かす」の手順で用意する。
 [Unit]
 Description=crypto-analyzer viewer (Datasette, 127.0.0.1 only, read-only)
 After=network.target

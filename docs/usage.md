@@ -1,0 +1,162 @@
+# 使い方（検証を深める）
+
+[README の「はじめかた」](../README.md#はじめかた)で、最初のバックテストを動かした後の手順です。どの節も、条件ファイルの取り込みとローソク足の取得を済ませてある前提です。
+
+- [パラメータの総当たり](#パラメータの総当たり)
+- [評価分析（ウォークフォワード）](#評価分析ウォークフォワード)
+- [実行を並べて比較する](#実行を並べて比較する)
+- [取引所だけを変えて比べる](#取引所だけを変えて比べる)
+- [市場イベントで成績を切り分ける](#市場イベントで成績を切り分ける)
+- [複数パターンを並べて比べる](#複数パターンを並べて比べる)
+- [積立を比べる](#積立を比べる)
+- [積立から売買へ切り替える](#積立から売買へ切り替える)
+- [不要な実行の記録を消す](#不要な実行の記録を消す)
+
+デモ運用は [運用](operations.md) を参照してください。
+
+## パラメータの総当たり
+
+モメンタム・ローテーションのパラメータを総当たりで試します。設定例は `examples/grid.momentum.example.toml` です。
+
+```bash
+target/release/crypto-analyzer grid --config grid.local.toml --out grid.csv
+```
+
+## 評価分析（ウォークフォワード）
+
+期間をずらしながら係数を選び、確認用の期間の成績を見ます。設定例は `examples/walk_forward.momentum.example.toml` です。
+
+- `--write-config` を付けると、直近の期間で選んだ係数で、新しい実行設定ファイルを書き出します。
+- 書き出す係数は推定であり、推奨ではありません。動いているデモには反映しません。
+
+```bash
+target/release/crypto-analyzer evaluate --config wf.local.toml --out wf.csv --write-config run.proposed.local.toml
+```
+
+## 実行を並べて比較する
+
+たとえば、利確分の移し先を外部ウォレットと貸出で変えた 2 回の実行を並べます。
+
+```bash
+target/release/crypto-analyzer compare --run 1 --run 2 --haircut 0 --unprotected-haircut 1
+```
+
+最悪の場合を仮定した実行（`[scenario]`。設定例の末尾）と、シナリオのない実行を並べることもできます。損失率は仮定の値です。
+
+```bash
+target/release/crypto-analyzer compare --scenario-peers-of 1
+```
+
+## 取引所だけを変えて比べる
+
+GMOコインの条件ファイルとローソク足を用意してから、取引所だけを変えた実行を並べます。条件ファイルは、「要確認」の箇所を記入してから取り込みます。
+
+```bash
+cp examples/catalog.gmocoin.template.toml catalog/gmocoin.toml
+target/release/crypto-analyzer catalog import catalog/gmocoin.toml
+target/release/crypto-analyzer fetch --exchange gmocoin --pair btc_jpy --interval 1day --from 2024-01-01 --to 2025-01-01
+target/release/crypto-analyzer backtest --config examples/run.momentum.gmocoin.example.toml
+target/release/crypto-analyzer compare --peers-of 1 --out compare.csv
+```
+
+## 市場イベントで成績を切り分ける
+
+市場イベントを登録して、成績を切り分けたり、売買ルールの有無を比べたりします。
+
+- 条件ファイルは `examples/market_events.template.toml` を記入して作ります。
+- `run.local.toml` は `[event_rule]`・`[anomaly_rule]` なしの設定、`run.rules.local.toml` は同じ設定に `[event_rule]` などを加えたものです。
+- `report` は、見送りの回数と、イベント期間との切り分けを表示します。
+
+```bash
+target/release/crypto-analyzer catalog import catalog/market_events.toml
+target/release/crypto-analyzer backtest --config run.local.toml
+target/release/crypto-analyzer backtest --config run.rules.local.toml
+target/release/crypto-analyzer report --run 2
+target/release/crypto-analyzer compare --rule-peers-of 1
+```
+
+## 複数パターンを並べて比べる
+
+順張り・逆張り・BTC 保有など、複数のパターンを同じ期間で並べ、損益とリスクで比べます。
+
+- 比較は参考です。良し悪しの判断や推奨はせず、動いている候補の設定も自動では切り替えません。
+- `<親の実行ID>` は、直前の `backtest` が表示した「複数パターンの比較を実行 N に記録しました」の N に置き換えます。
+- `--out` は新しいファイルにだけ書き出します（既にあるファイルは上書きしません）。
+
+```bash
+target/release/crypto-analyzer backtest --config examples/run.hold_btc.example.toml \
+  --config examples/run.momentum.example.toml --config examples/run.mean_reversion.example.toml
+target/release/crypto-analyzer risk --children-of <親の実行ID> --window-days 30 --levels 0.1,0.25 --out risk.csv
+```
+
+デモでも、複数のパターンを同時に動かせます。足と板の取得は候補の間で共有します。
+
+```bash
+target/release/crypto-analyzer paper --config a.local.toml --config b.local.toml
+```
+
+## 積立を比べる
+
+積立（期間ごとの予算を、相場を見て期間内に買い、売らない）を、単純な積立・一括購入・現金と比べます。
+
+- 予算・規則・税率は利用者が決めます。設定例の値は推奨値ではありません。
+- `report` は、入金の累計・評価額・損益、時間加重の損益率、税額の見込みを表示します。
+
+```bash
+target/release/crypto-analyzer backtest --config examples/run.accumulate.example.toml
+target/release/crypto-analyzer report --run <実行ID>
+```
+
+## 積立から売買へ切り替える
+
+積立から予定日に売買へ切り替えます（含み損が大きければ延期します）。切替の日付・延期の設定の違いは、候補として比べます。
+
+- 切替の時期・延期の条件は利用者が決めます。設定例の値は推奨値ではありません。
+- `report` は、段階ごとの成績、延期の回数・期間・含み損、含み損の日数を表示します。
+
+```bash
+target/release/crypto-analyzer backtest --config examples/run.phases.example.toml
+target/release/crypto-analyzer report --run <実行ID>
+```
+
+## 不要な実行の記録を消す
+
+不要になった実行の記録を消して、容量を管理します。ローソク足などの共有のデータは消しません。
+
+### 一覧を見る
+
+親を持たない実行を、総当たり・評価分析の子の分を合算して並べます。子の実行は `--parent <ID>` か `--all` で見ます。
+
+```bash
+target/release/crypto-analyzer runs list
+```
+
+### 消す対象を確かめる
+
+- `--yes` を付けるまで、何も消しません。
+- 親の実行を指定すると、子の実行もまとめて消します。
+
+```bash
+target/release/crypto-analyzer runs delete --run 12 --run 30
+target/release/crypto-analyzer runs delete --mode backtest --status failed --started-before 2026-11-01
+```
+
+### 消して、容量を戻す
+
+- `--vacuum` で容量を戻します（VACUUM）。データベースを使うほかのプロセスがいれば、消すだけにします。
+- デモの実行は `--include-paper`、`running` の実行は `--include-running` を付けたときだけ消します。別のプロセスで動いているデモと、本番の実行は消しません。消したデモの実行 ID を書いた状態ファイルは消しておきます。
+- `--include-running` は、止まったまま `running` で残った実行の片付け用です。動いているバックテストがないことを確かめてから使います。
+- 版を上げるときは、デモなどデータベースを使うプロセスを止めてから、新しい版で起動し直します。
+
+```bash
+target/release/crypto-analyzer runs delete --run 12 --run 30 --yes --vacuum
+```
+
+### 容量だけを戻す
+
+- デモ・閲覧ツールなど、データベースを使うプロセスを止めてから行います。
+- 一時的に、データベースのファイルの最大 2 倍ほどの空き容量が要ります。
+
+```bash
+target/release/crypto-analyzer db vacuum
+```

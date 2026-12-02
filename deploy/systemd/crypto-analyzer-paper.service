@@ -1,4 +1,4 @@
-# デモ運用（paper）を systemd で常駐させる例（#31）。使い方は README の「常駐運用（systemd）」。
+# デモ運用（paper）を systemd で常駐させる例（#31）。使い方は docs/operations.md の「常駐（systemd）」。
 # パス（/opt/crypto-analyzer など）と User は環境に合わせて書き換える。
 [Unit]
 Description=crypto-analyzer paper trading (demo, public API only)
