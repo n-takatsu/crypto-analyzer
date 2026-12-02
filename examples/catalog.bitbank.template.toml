@@ -4,8 +4,9 @@
 # 「要確認」のまま取り込むとエラーになる。本ツールは手数料などの既定値を持たない。
 #
 # 取り込み:
-#   crypto-analyzer catalog import examples/catalog.bitbank.template.toml
-# （記入したものは catalog/bitbank.toml などとしてリポジトリで管理し、変更履歴を残すとよい）
+#   cp examples/catalog.bitbank.template.toml catalog/bitbank.toml   # コピーして「要確認」を記入する
+#   crypto-analyzer catalog import catalog/bitbank.toml
+# （記入した catalog/bitbank.toml はリポジトリで管理し、変更履歴を残すとよい）
 
 [[exchanges]]
 exchange = "bitbank"
@@ -33,7 +34,11 @@ exchange = "bitbank"
 pair = "eth_jpy"
 base = "ETH"
 
-# 売買手数料。改定があれば effective_to で区切り、新しい行を足す（適用期間は [from, to)）。
+# 売買手数料。まず現在の料率の行を 1 つ書けばよい。過去の改定は、検証する期間の分だけ後から足す。
+# 行の順番は自由で、新しい改定を上に書き足してよい。ある時点では、その時点までに始まった行のうち
+# 最も新しいものが使われるので、effective_to は通常不要（ペア個別の行を終わらせて共通の行に戻すときに使う）。
+# バックテストが「有効な手数料（fee_schedules）」が見つからないと止まったら、その時点の料率と改定日を
+# お知らせで確かめて行を足し、取り込み直す（取り込み直しても重複しない）。
 [[fee_schedules]]
 exchange = "bitbank"
 effective_from = "要確認"   # 例: "2024-01-01"
@@ -41,13 +46,13 @@ maker_rate = "要確認"       # 例: "-0.0002"（リベートは負）
 taker_rate = "要確認"
 source_url = "要確認"
 
-# BTC の送金手数料（利確分の移送を使う場合に必要）
-[[withdrawal_fees]]
-exchange = "bitbank"
-asset = "BTC"
-effective_from = "要確認"
-fee_qty = "要確認"
-source_url = "要確認"
+# BTC の送金手数料。利確分の移送（実行設定の [sweep]）を使う場合だけコメントを外して記入する。
+# [[withdrawal_fees]]
+# exchange = "bitbank"
+# asset = "BTC"
+# effective_from = "要確認"
+# fee_qty = "要確認"
+# source_url = "要確認"
 
 # 利回りサービス（ステーキング・貸出）の条件。使う場合だけコメントを外して記入する。
 # サービスの有無・対象銘柄・期間・料率・途中解約・破綻時の保全の扱いは公式サイト・利用規約で確認すること。
