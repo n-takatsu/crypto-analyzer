@@ -122,6 +122,7 @@ target/release/crypto-analyzer report --run <実行ID>   # 段階ごとの成績
 
 - **続ける実行の自動再開**: `paper --state-file <ファイル>` を付けると、始めた実行の ID をそのファイルに書きます。次の起動時にファイルがあれば、その実行を続けます（停電・強制終了で `running` のまま残った実行も、ほかのプロセスで動いていなければ続けます）。期間の終わりまで終えた（`finished`）実行のファイルは消し、次は新しく始めます。設定が元の実行と違うなど再開できない場合は、新しく始めずに止まります。
 - **二重起動の防止**: 動いている実行は、データベースの隣の `<DB>.run-<実行ID>.lock` をロックします（OS のロックなので、プロセスが終われば外れます）。同じ実行は 2 つのプロセスで動かせません。
+- **ロックを取らないプロセスに注意**: 復元と、デモ・閲覧ツールなどとの行き違いは、データベースのロック（`<DB>.lock`）で防ぎます。ロックを取らないプロセス（#31 より前の版の crypto-analyzer、`sqlite3` コマンドや DB Browser for SQLite など SQLite を直接使うツール、ファイルを写すだけのツール）はこの仕組みに入らないため、プログラムからは防げません。版を混ぜて動かさず、ほかのツールで書き込まないでください。読むだけなら閲覧ツールを使い、写しは `cp` ではなく `db backup` で作ります（`-wal` に残った分まで一貫して写すため）。`sqlite3` コマンドで中を確かめるときは、デモを止めるか、写しに対して `-readonly` を付けて開いてください。
 - **データベースの置き場所**: 動かす機械のローカルのディスク（直接つないだ外付けドライブを含む）に置きます。SMB・NFS などのネットワークドライブには置かないでください（SQLite のロックと WAL がネットワーク越しでは正しく動かず、壊れることがあります）。ネットワークドライブはバックアップの置き場所に使えます。
 
 ```sh
@@ -241,7 +242,58 @@ http://127.0.0.1:8001/crypto-analyzer/vs_benchmark?run_id=3#g.mark=line&g.x_colu
    ```
 
 - 家の外から見るときも、ルーターのポートは開けません。VPN（Tailscale など）でミニ PC につないでから、同じポート転送を使います。
-- 閲覧ツールを常駐させたい場合は、`deploy/systemd/crypto-analyzer-viewer.service` を使います。この場合も待ち受けは `127.0.0.1` だけです。復元の最中に起動しようとして止まった場合（終了コード 3）や、スキーマが古く止まった場合（終了コード 4）は自動では再起動しないので、復元や移行を確かめてから `sudo systemctl start crypto-analyzer-viewer` で起動します。
+- 閲覧ツールを常駐させたい場合は、`deploy/systemd/crypto-analyzer-viewer.service` を使います。この場合も待ち受けは `127.0.0.1` だけです。ユニットの例は、下の「閲覧専用のアカウントで動かす」のアカウントで動かします。復元の最中に起動しようとして止まった場合（終了コード 3）、スキーマが古く止まった場合（終了コード 4）、ロックのファイルを読めない場合（終了コード 6）は自動では再起動しないので、復元・移行・権限を確かめてから `sudo systemctl start crypto-analyzer-viewer` で起動します。データベースの `-wal`・`-shm` がまだない場合（終了コード 7）は、デモなどが一度データベースを開けば読めるようになるので、再起動して待ちます。
+
+**閲覧専用のアカウントで動かす（#43）**
+
+閲覧ツールを取引（デモ）と同じアカウントで動かすと、閲覧ツールに問題があったときにデータベースを書き換えられます。常駐させる場合は、閲覧専用のアカウントに分け、データの置き場を読み取りだけにします。
+
+- 閲覧専用のアカウントは、データの置き場のグループ（例: `crypto-view`）に入れ、ファイルを読むことだけを許します。データの置き場とファイルに書き込めないので、データベース・`-wal`・`-shm`・ロックのファイルを書き換えたり、消したり、名前を変えたりできません。
+- WAL モードのデータベースを読むには `-wal`・`-shm` が要ります。閲覧専用のアカウントはこれらを作れないので、crypto-analyzer が作って残します（この版以降は、最後に閉じても消しません）。閲覧ツールは `-shm` を書けなくても読めます（Python の SQLite 3.22 以上。`python3 -c "import sqlite3; print(sqlite3.sqlite_version)"` で確かめます）。
+- 閲覧ツールは、データベースのロック（`<DB>.lock`）を読み取りだけで開いて共有で持ちます。グループの人はロックを持てるので、復元やデモの開始を待たせることはできます（データベースは書き換えられません）。
+
+用意する（取引のアカウントを `crypto`、置き場を `/opt/crypto-analyzer/data` とした例。デモ・閲覧ツールを止めてから行います）:
+
+```bash
+sudo groupadd --system crypto-view
+sudo useradd --system --gid crypto-view --no-create-home --shell /usr/sbin/nologin crypto-viewer
+# データの置き場: 持ち主は取引のアカウント、グループは閲覧用。setgid（2）で、新しいファイルも同じグループになる
+sudo chgrp crypto-view /opt/crypto-analyzer/data
+sudo chmod 2750 /opt/crypto-analyzer/data
+# 今あるファイルもグループに読み取りだけを許す（グループの書き込みとほかの人の権限は外す）
+sudo chgrp crypto-view /opt/crypto-analyzer/data/*
+sudo chmod g+r,g-wx,o-rwx /opt/crypto-analyzer/data/*
+# 閲覧ツール（viewer/ と viewer/.venv）は閲覧専用のアカウントが読めるようにする（書き込みは許さない）
+sudo chmod -R o+rX /opt/crypto-analyzer/viewer
+```
+
+- デモ・バックアップのユニットの例は `UMask=0027` で動き、新しく作るファイルをグループに読み取りだけ許します。手で crypto-analyzer を動かすときも、取引のアカウントで `umask 027` にしてから動かします（`sudo -u crypto sh -c 'umask 027; ...'`）。root など別のアカウントで動かすと、閲覧専用のアカウントが読めないファイルができることがあります。
+- 前の版から上げた場合、`<DB>.lock` が持ち主だけ（0600）の権限で残っていれば、上の `chmod` でグループが読めるようにします。`-wal`・`-shm` がなければ、この版でデモを起動する（または `db init` などでデータベースを一度開く）と作られて残ります。
+
+確かめる（デモを動かしたまま）:
+
+```bash
+# 1. 閲覧ツールのアカウントから、置き場とデータベース・その隣のファイルに書き込めない（何も表示されなければよい。
+#    消せるかを実際に消して試すことはしない）
+sudo -u crypto-viewer sh -c 'cd /opt/crypto-analyzer/data && for f in . crypto-analyzer.db*; do [ -w "$f" ] && echo "書き込める: $f"; done'
+# 2. 閲覧ツールのアカウントで、読み取りだけで記録を読める（書き込みは readonly で断られる）
+sudo -u crypto-viewer /opt/crypto-analyzer/viewer/.venv/bin/python -c '
+import sqlite3
+c = sqlite3.connect("file:/opt/crypto-analyzer/data/crypto-analyzer.db?mode=ro", uri=True)
+print("判断の記録:", c.execute("SELECT COUNT(*) FROM decisions").fetchone()[0])
+try:
+    c.execute("CREATE TABLE x(a)")
+except sqlite3.OperationalError as e:
+    print("書き込み:", e)
+'
+# 3. 閲覧ツールを起動し、デモの判断が増えるにつれて画面の件数も増えることを確かめる
+sudo systemctl start crypto-analyzer-viewer
+curl -s 'http://127.0.0.1:8001/crypto-analyzer.json?sql=select+count(*)+n+from+decisions&_shape=array'
+# 4. デモを止めても、閲覧ツールは読める（-wal・-shm が残る）。デモを起動し直すと、また件数が増える
+sudo systemctl stop crypto-analyzer-paper
+curl -s 'http://127.0.0.1:8001/crypto-analyzer.json?sql=select+count(*)+n+from+decisions&_shape=array'
+sudo systemctl start crypto-analyzer-paper
+```
 
 ## 状態
 
@@ -264,3 +316,4 @@ http://127.0.0.1:8001/crypto-analyzer/vs_benchmark?run_id=3#g.mark=line&g.x_colu
 - 実装済み（#20）: 評価分析（`evaluate`。ウォークフォワードで探索用の期間ごとに係数を選び直後の確認用の期間の成績を見る、組み合わせごとの成績のばらつき、直近の探索用の期間での係数の推定と根拠・安定性・過剰適合の目安、提案から実行設定を書き出す `--write-config`）、デモの中断した区間を除いた指標と実績の下限（`risk --exclude-gaps --min-days`）。推定は過去のデータからの計算で、推奨ではない
 - 実装済み（#32）: 実行の記録の一覧と大きさ（`runs list`）、指定した実行の記録の削除（`runs delete`。既定は確認だけ、親を指定すると子もまとめて消す、デモ・running・本番の実行は守る）、容量を戻す `db vacuum`、消した実行の ID を使い回さない（スキーマ v3、`deleted_runs`）
 - 実装済み（#42）: データベースの識別子（スキーマ v4）。状態ファイル・写しの隣の記録に一緒に残し、別のデータベースとの組み合わせを起動・復元で止める。`--keep` は同じデータベースの写しだけを消す（識別子のない v4 より前の写しは区別できず、同じファイル名なら別の DB のものでも消すことがあるので、DB ごとに置き場所を分ける）
+- 実装済み（#43）: 閲覧ツールを閲覧専用のアカウントで動かす（データの置き場を読み取りだけにする）。WAL の `-wal`・`-shm` を閉じても残す、ロックのファイルをグループが読める権限で作る、閲覧ツールはロックを読み取りだけで開く。systemd の例を閲覧専用のアカウント・`UMask=0027` に更新

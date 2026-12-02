@@ -28,6 +28,12 @@ impl FileLock {
     }
 }
 
+/// ロックのファイルを開く（なければ作る）。ロックのファイルは空で、中身を持たない。
+///
+/// 作るときの権限は 0640（さらに umask で狭まる）。閲覧専用のアカウントを同じグループにしておけば、
+/// 閲覧ツールが `<DB>.lock` を読み取りだけで開いて共有のロックを持てる（#43。flock は読み取りだけで
+/// 開いたファイルでも取れる）。グループの人はロックを持てるので、復元やデモの開始を待たせることは
+/// できるが、データベースは書き換えられない。
 fn open_lock_file(path: &Path) -> Result<File> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
@@ -37,7 +43,7 @@ fn open_lock_file(path: &Path) -> Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o640);
     }
     Ok(opts.open(path)?)
 }
@@ -586,6 +592,21 @@ mod tests {
         let x = try_lock_exclusive(&p).unwrap().unwrap();
         assert!(try_lock_shared(&p).unwrap().is_none());
         drop(x);
+        // ロックのファイルは、グループが読めても書けず、ほかの人は何もできない権限で作る（#43）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o137, 0, "{mode:o}");
+        }
+        // 読み取りだけで開いたファイルでも共有のロックを取れる（閲覧専用のアカウントの閲覧ツール）
+        let ro = std::fs::File::open(&p).unwrap();
+        ro.try_lock_shared().unwrap();
+        assert!(
+            try_lock_exclusive(&p).unwrap().is_none(),
+            "読み取りだけのロックも復元を止める"
+        );
+        drop(ro);
         let _ = std::fs::remove_dir_all(&d);
     }
 

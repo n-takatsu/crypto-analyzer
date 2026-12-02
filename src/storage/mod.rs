@@ -115,6 +115,7 @@ impl Db {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open_with_flags(file_path(path), open_flags())?;
+        persist_wal(&conn)?;
         let mut db = Db { conn };
         db.init(Some(path), migrations::MIGRATIONS)?;
         Ok(db)
@@ -200,6 +201,34 @@ impl Db {
             }
         }
         verify_tables(&self.conn)
+    }
+}
+
+/// 最後の接続を閉じても `-wal`・`-shm` を消さずに残す（`SQLITE_FCNTL_PERSIST_WAL`、#43）。
+///
+/// 閲覧専用のアカウント（データの置き場に書き込めない）で閲覧ツールを動かすため。WAL モードの
+/// データベースを読むには `-shm` が要り、読み取りだけのアカウントは `-shm` を作れない。残しておけば、
+/// デモなどが止まっている間も、閲覧ツールは読み取りだけで開ける（`-shm` は書けなくても読める、
+/// SQLite 3.22 以上）。`-wal` は閉じるときにデータベースへ書き戻してから残すので、中身は増えない。
+fn persist_wal(conn: &Connection) -> Result<()> {
+    let mut on: std::os::raw::c_int = 1;
+    // SAFETY: `conn.handle()` は `conn` が生きている間有効な接続を指す。`SQLITE_FCNTL_PERSIST_WAL` は
+    // 4 番目の引数を int へのポインタとして読み書きするだけで、呼び出しの後には残さない
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&mut on as *mut std::os::raw::c_int).cast(),
+        )
+    };
+    match rc {
+        rusqlite::ffi::SQLITE_OK => Ok(()),
+        // ファイルを持たない（メモリ上の）データベースや、この操作のない VFS では何もしない
+        rusqlite::ffi::SQLITE_NOTFOUND => Ok(()),
+        rc => Err(Error::Invalid(format!(
+            "データベースの WAL を残す設定ができません（SQLite のエラー {rc}）"
+        ))),
     }
 }
 
@@ -458,6 +487,12 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
         drop(db);
+        // 閉じた後も -wal・-shm を残す（閲覧専用のアカウントが読み取りだけで開けるように、#43）
+        for ext in ["-wal", "-shm"] {
+            let mut p = path.clone().into_os_string();
+            p.push(ext);
+            assert!(Path::new(&p).exists(), "{ext} が残っていない");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

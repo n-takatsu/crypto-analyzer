@@ -8,6 +8,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=crypto
+# 作るファイル（データベース・-wal・-shm・ロック）をグループに読み取りだけ許す（閲覧専用のアカウント、#43）
+UMask=0027
 WorkingDirectory=/opt/crypto-analyzer
 ExecStart=/opt/crypto-analyzer/crypto-analyzer \
   --db /opt/crypto-analyzer/data/crypto-analyzer.db \
