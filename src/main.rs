@@ -453,7 +453,11 @@ fn run(cli: Cli) -> Result<()> {
                 },
         } => {
             let db = Db::open(&cli.db)?;
-            let state = state_file.as_deref().map(daemon::StateFile::new);
+            // 状態ファイルはこのデータベースのものとして読む（別のデータベースの実行を指していれば記録しない、#42）
+            let db_id = db.identity()?;
+            let state = state_file
+                .as_deref()
+                .map(|p| daemon::StateFile::new(p).for_db(db_id.clone()));
             let r = storage::backup::backup(&db, &cli.db, &to, keep, state.as_ref())?;
             println!("写しを作りました: {}", r.path.display());
             if let Some(id) = r.state_recorded {
@@ -623,22 +627,37 @@ fn run(cli: Cli) -> Result<()> {
             // （読めない記録や、写しにない実行を指す記録のために、データベースだけ置き換わった
             //   状態や、次の起動が止まる状態にしないように）
             let companion = storage::backup::state_companion(&file);
-            let state_id: Option<i64> = match &state_file {
+            let state_rec: Option<(i64, Option<String>)> = match &state_file {
                 Some(_) if companion.exists() => {
-                    let id: i64 = std::fs::read_to_string(&companion)?
-                        .trim()
-                        .parse()
-                        .with_context(|| format!("{} を読めません", companion.display()))?;
+                    let (id, recorded_db) =
+                        daemon::parse_state(&std::fs::read_to_string(&companion)?)
+                            .with_context(|| format!("{} を読めません", companion.display()))?;
+                    // 記録が、この写しのデータベース（識別子）のものか確かめる（#42）
+                    if let Some(rec) = &recorded_db
+                        && storage::identity_of_file(&file)
+                            .with_context(|| {
+                                format!("写し {} の識別子を読めません", file.display())
+                            })?
+                            .as_deref()
+                            != Some(rec.as_str())
+                    {
+                        bail!(
+                            "{} は別のデータベース（識別子 {rec}）の記録です。写し {} と組み合わせて復元しません（--state-file を付けずに復元し、状態ファイルを手で合わせてください）",
+                            companion.display(),
+                            file.display()
+                        );
+                    }
                     if !storage::backup::has_paper_run(&file, id)? {
                         bail!(
                             "{} の実行 {id} が写しに状態ファイルで続けられるデモの実行（複数候補・総当たりの親や候補でないもの）として見つからないため、復元しません（--state-file を付けずに復元し、状態ファイルを手で合わせてください）",
                             companion.display()
                         );
                     }
-                    Some(id)
+                    Some((id, recorded_db))
                 }
                 _ => None,
             };
+            let state_id = state_rec.as_ref().map(|(id, _)| *id);
             if !yes {
                 println!(
                     "--yes を付けると、{} を写しで置き換えます（今のデータベースは同じ場所に .before-restore-<時刻>.bak として残します）。デモなどデータベースを使うプロセスを止めてから行ってください",
@@ -662,8 +681,16 @@ fn run(cli: Cli) -> Result<()> {
                 .as_deref()
                 .map(daemon::canonical_path)
                 .transpose()?;
+            // 置き換えに使う一時ファイルでも、記録の識別子・実行を確かめ直す（上で確かめた後に
+            // 写しが替わっても、記録と違うデータベースを復元しないように、#42）
+            let expected = state_rec
+                .as_ref()
+                .map(|(id, db)| storage::backup::ExpectedState {
+                    run_id: *id,
+                    db_id: db.as_deref(),
+                });
             let restored =
-                storage::backup::restore_with_state(&cli.db, &file, state_path.as_deref())?;
+                storage::backup::restore_checked(&cli.db, &file, state_path.as_deref(), expected)?;
             match &restored.kept {
                 Some(kept) => println!(
                     "復元しました。置き換える前のデータベース: {}",
@@ -674,7 +701,9 @@ fn run(cli: Cli) -> Result<()> {
             if let (Some(p), Some(st)) = (&state_file, &state) {
                 match state_id {
                     Some(id) => {
-                        st.write(id).with_context(|| {
+                        // 復元したデータベースの識別子を一緒に記録する（#42）
+                        let restored_id = Db::open(&cli.db)?.identity()?;
+                        st.clone().for_db(restored_id).write(id).with_context(|| {
                             format!(
                                 "データベースは復元しましたが、状態ファイル {} を実行 {id} に合わせられませんでした。デモを始める前に合わせてください",
                                 p.display()
@@ -802,7 +831,10 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
             // 続ける実行を決め、実行のロックを取る（同じ実行を 2 つのプロセスで動かさない。#31）
-            let state = state_file.map(daemon::StateFile::new);
+            // 状態ファイルはこのデータベースのものとして読み書きする（別のデータベースの実行を指していれば
+            // 止める、#42）
+            let db_id = db.identity()?;
+            let state = state_file.map(|p| daemon::StateFile::new(p).for_db(db_id.clone()));
             // 同じ状態ファイルで 2 つのプロセスが起動しないよう、判断の前に状態ファイルのロックを取って終わるまで持つ
             let _state_lock = state.as_ref().map(|s| s.lock()).transpose()?;
             let run_lock: Rc<RefCell<Option<daemon::FileLock>>> = Rc::new(RefCell::new(None));

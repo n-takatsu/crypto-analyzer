@@ -30,6 +30,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "消した実行の記録（#32）",
         sql: include_str!("../../migrations/0003_deleted_runs.sql"),
     },
+    Migration {
+        version: 4,
+        name: "データベースの識別子（#42）",
+        sql: include_str!("../../migrations/0004_db_identity.sql"),
+    },
 ];
 
 /// 移行の起点（v1）の凍結した写し。起動時の形の確認（必要なテーブル・列、#34）と移行のテストに使う。

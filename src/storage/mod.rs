@@ -14,7 +14,7 @@ use crate::{Error, Result};
 /// 新規作成用のスキーマ（`schema.sql`。常に最新のスキーマ全体）。
 pub const SCHEMA_SQL: &str = include_str!("../../schema.sql");
 /// このコードが想定するスキーマのバージョン（`schema.sql` が記録するバージョン。移行の最後のバージョン）。
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// スキーマの SQL が作るテーブルと列（テーブル名 → 列名）。SQL を空のメモリ上のデータベースに当てて調べる。
 fn tables_of(sql: &str) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
@@ -145,6 +145,12 @@ impl Db {
         &mut self.conn
     }
 
+    /// データベースの識別子（#42）。作成時（移行時）に決めたランダムな値。写し・復元したデータベースも
+    /// 元と同じ値を持つ。
+    pub fn identity(&self) -> Result<String> {
+        identity(&self.conn)
+    }
+
     /// 現在のスキーマのバージョン。未作成なら `None`。
     pub fn schema_version(&self) -> Result<Option<i64>> {
         schema_version(&self.conn)
@@ -195,6 +201,35 @@ impl Db {
         }
         verify_tables(&self.conn)
     }
+}
+
+/// データベースの識別子（`db_identity`、#42）。
+pub fn identity(conn: &Connection) -> Result<String> {
+    conn.query_row(
+        "SELECT db_id FROM db_identity WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(|e| Error::Invalid(format!("データベースの識別子を読めません: {e}")))
+}
+
+/// SQLite のファイル（写しなど）を読み取り専用で開き、データベースの識別子を読む。識別子の
+/// テーブルがない（v4 より前の版が作った）ファイルなら `Ok(None)`。開けない・読めない、
+/// またはテーブルはあるのに識別子がないファイルはエラー（旧形式と区別する、#42）。
+pub fn identity_of_file(path: &Path) -> Result<Option<String>> {
+    let conn = Connection::open_with_flags(
+        file_path(path),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let has_table: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'db_identity'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(None);
+    }
+    identity(&conn).map(Some)
 }
 
 fn schema_version(conn: &Connection) -> Result<Option<i64>> {
@@ -554,7 +589,7 @@ mod tests {
     }
 
     /// 移行は版を記録してから確定の前に最新の形を確かめる（#34）。足すはずのテーブルが別の形で
-    /// 先にあって移行 SQL（IF NOT EXISTS）が作り直さなければ、確定せずに前の版のまま止める。
+    /// 先にあって移行 SQL（IF NOT EXISTS）が作り直さなければ、最後の移行を確定せずに止める。
     #[test]
     fn migration_is_verified_against_the_latest_shape_before_commit() {
         let conn = Connection::open_in_memory().unwrap();
@@ -567,7 +602,48 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("deleted_runs."), "{e}");
-        assert_eq!(schema_version(&conn).unwrap(), Some(2));
+        // 最後の移行（v4）は確定しない（途中の v3 は確かめずに確定する。形は最後の移行で確かめる）
+        assert_eq!(schema_version(&conn).unwrap(), Some(SCHEMA_VERSION - 1));
+    }
+
+    /// データベースは作成時（移行時）に識別子を持ち、写しは同じ識別子を持つ。別のデータベースは
+    /// 別の識別子になる（#42）。
+    #[test]
+    fn databases_have_an_identity_kept_by_copies() {
+        let a = Db::open_in_memory().unwrap();
+        let b = Db::open_in_memory().unwrap();
+        let ia = a.identity().unwrap();
+        assert_eq!(ia.len(), 32);
+        assert!(ia.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(ia, b.identity().unwrap());
+        // 移行で足したデータベースも識別子を持つ
+        let conn = Connection::open_in_memory().unwrap();
+        apply_sql(&conn, V1_SQL).unwrap();
+        migrations::migrate(&conn, 1, MIGRATIONS, &verify_tables).unwrap();
+        assert_eq!(identity(&conn).unwrap().len(), 32);
+        // 写し（VACUUM INTO）は同じ識別子
+        let dir = std::env::temp_dir().join(format!("ca-test-ident-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("copy.db");
+        a.conn()
+            .execute("VACUUM INTO ?1", [copy.to_string_lossy().to_string()])
+            .unwrap();
+        assert_eq!(identity_of_file(&copy).unwrap(), Some(ia));
+        // 開けないファイルは、識別子のない旧形式（None）と区別してエラーにする
+        assert!(identity_of_file(&dir.join("none.db")).is_err());
+        // 識別子のテーブルがない（v4 より前の）ファイルは None
+        let old = dir.join("v1.db");
+        let c = Connection::open(&old).unwrap();
+        apply_sql(&c, V1_SQL).unwrap();
+        drop(c);
+        assert_eq!(identity_of_file(&old).unwrap(), None);
+        // テーブルはあるのに識別子の行がないファイルはエラー
+        let c = Connection::open(&copy).unwrap();
+        c.execute("DELETE FROM db_identity", []).unwrap();
+        drop(c);
+        assert!(identity_of_file(&copy).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use migrations::{MIGRATIONS, Migration, V1_SQL, shape};
