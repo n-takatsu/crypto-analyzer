@@ -333,8 +333,9 @@ impl DeletePlan {
 /// - 消す（`apply = true`）ときは、1 つのトランザクション（`BEGIN IMMEDIATE`）の中で、選び・確かめ・
 ///   消す。この間は書き込みを止めるので、全体の大きさの集計はせず、選んだ実行の行数だけを数える。
 ///   消した実行は `deleted_runs` に残し、その ID を使い回さない（`recorder::insert_run`）。
-/// - `db_path` を渡すと、デモの実行の実行のロック（`<DB>.run-<ID>.lock`）を取って、別のプロセスで動いている
-///   （再開中を含む）デモを守る。取ったロックは確定（COMMIT）または取り消し（ROLLBACK）の後まで持つ。
+/// - `db_path` を渡すと、デモの実行の実行のロック（`<DB>.run-<ID>.lock`）を試して、別のプロセスで動いている
+///   （再開中を含む）デモを守る。消すときは、取ったロックを確定（COMMIT）または取り消し（ROLLBACK）の後まで
+///   持つ。確認だけのときは、試したロックをすぐに手放す（確認の間に、デモの起動・再開を妨げない）。
 pub fn delete_runs(
     conn: &Connection,
     db_path: Option<&Path>,
@@ -356,7 +357,7 @@ pub fn delete_runs(
     };
     // 手放すと（確定しなかったとき・確定に失敗したときも）取り消す
     let tx = Transaction::new_unchecked(conn, behavior)?;
-    let mut plan = plan_inner(&tx, db_path, sel, opts, !apply, &mut locks)?;
+    let mut plan = plan_inner(&tx, db_path, sel, opts, !apply, apply, &mut locks)?;
     if apply && !plan.delete.is_empty() {
         delete_inner(&tx, &plan)?;
         tx.commit()?;
@@ -374,6 +375,7 @@ fn plan_inner(
     sel: &Selection,
     opts: DeleteOptions,
     with_sizes: bool,
+    hold_locks: bool,
     locks: &mut Vec<FileLock>,
 ) -> Result<DeletePlan> {
     let runs = all_runs(conn, with_sizes)?;
@@ -406,12 +408,14 @@ fn plan_inner(
             protected.insert(*id, reason);
             continue;
         }
-        // デモは、別のプロセスで動いていない（実行のロックが取れる）ことを確かめ、消し終えるまで持つ
+        // デモは、別のプロセスで動いていない（実行のロックが取れる）ことを確かめる。消すときは消し終える
+        // まで持つ。確認だけのときはすぐに手放す（確認の間に、デモの起動・再開を妨げないように）
         if r.mode == "paper"
             && let Some(db) = db_path
         {
             match try_lock_exclusive(&run_lock_path(db, *id))? {
-                Some(l) => locks.push(l),
+                Some(l) if hold_locks => locks.push(l),
+                Some(_) => {}
                 None => {
                     protected.insert(
                         *id,

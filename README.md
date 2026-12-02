@@ -57,6 +57,8 @@ target/release/crypto-analyzer runs delete --mode backtest --status failed --sta
 target/release/crypto-analyzer runs delete --run 12 --run 30 --yes --vacuum
 #     デモの実行は --include-paper、running の実行は --include-running を付けたときだけ消す
 #     （別のプロセスで動いているデモと本番の実行は消さない。消したデモの実行 ID を書いた状態ファイルは消しておく）
+#     --include-running は止まったまま running で残った実行の片付け用。動いているバックテストがないことを確かめてから使う
+#     版を上げるときは、デモなどデータベースを使うプロセスを止めてから新しい版で起動し直す
 #     容量だけを戻す（デモ・閲覧ツールなど、データベースを使うプロセスを止めてから。一時的にデータベースのファイルの最大 2 倍ほどの空き容量が要る）
 target/release/crypto-analyzer db vacuum
 
