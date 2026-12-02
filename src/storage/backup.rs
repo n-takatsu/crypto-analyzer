@@ -119,13 +119,26 @@ pub fn backup(
         ),
         (Err(e), Some(_)) => return Err(e),
     };
-    // 状態ファイルが別のデータベースの実行を指していれば（#42）、写しは作り、記録は残さずに知らせる
-    let (state_before, state_mismatch) = match state.map(|st| st.read()) {
+    let db_id = db.identity()?;
+    // 状態ファイルが別のデータベース（識別子が違う）の実行を指していれば、写しは作り、記録は残さずに
+    // 知らせる（#42）。照合はこの DB の識別子で行う（状態ファイルの結び付けに頼らない）。識別子のない
+    // 古い形式の状態ファイルはこれまでどおり受け付ける。読めない・中身が壊れているときは、これまで
+    // どおりエラーで止める
+    let read_state = |st: &StateFile| -> Result<std::result::Result<Option<i64>, String>> {
+        Ok(match st.read_entry()? {
+            None => Ok(None),
+            Some((id, Some(rec))) if rec != db_id => Err(format!(
+                "状態ファイル {} は別のデータベース（識別子 {rec}）の実行 {id} を指しているため、記録を残しませんでした。このデータベースの識別子は {db_id} です（--db と --state-file の組み合わせを確かめてください）",
+                st.path().display()
+            )),
+            Some((id, _)) => Ok(Some(id)),
+        })
+    };
+    let (state_before, state_mismatch) = match state.map(read_state).transpose()? {
         Some(Ok(v)) => (v, None),
-        Some(Err(e)) => (None, Some(e.to_string())),
+        Some(Err(why)) => (None, Some(why)),
         None => (None, None),
     };
-    let db_id = db.identity()?;
     // 作っている間は保持の対象にならない名前（.partial）にし、確かめてから .bak に付け替える
     // （途中で止まった不完全な写しを世代に数えて、正常な写しを消さないように）。同じ名前の
     // .partial があれば（同じミリ秒・同じプロセス ID の別の作業）、次の名前にする
@@ -153,8 +166,9 @@ pub fn backup(
         let check = verify(&partial)?;
         check_restorable(&check, &partial)
             .map_err(|e| Error::Invalid(format!("作った写しの確認で問題が見つかりました: {e}")))?;
-        let state_after = match state {
-            Some(st) => st.read().map_err(|e| e.to_string()),
+        let state_after = match state.map(read_state) {
+            Some(Ok(r)) => r,
+            Some(Err(e)) => Err(e.to_string()),
             None => Ok(None),
         };
         let (state_recorded, state_skipped) = match &state_mismatch {
@@ -199,8 +213,23 @@ pub fn backup(
         // 今作った写しは消さない
         found.retain(|p| p != &path);
         // 別のデータベース（識別子が違う）の写しは、同じファイル名でも数えず、消さない（#42）。
-        // 識別子のない写し（v4 より前の版が作ったもの）は、これまでどおりこの DB の写しとして数える
-        found.retain(|p| super::identity_of_file(p).is_none_or(|i| i == db_id));
+        // 識別子のない写し（v4 より前の版が作ったもの）は、これまでどおりこの DB の写しとして数える。
+        // 識別子を読めない写しは、どの DB のものか分からないので、古い写しを消さずに知らせる
+        let mut unreadable: Option<String> = None;
+        found.retain(|p| match super::identity_of_file(p) {
+            Ok(None) => true,
+            Ok(Some(i)) => i == db_id,
+            Err(e) => {
+                unreadable.get_or_insert_with(|| format!("{}（{e}）", p.display()));
+                true
+            }
+        });
+        if let Some(which) = unreadable {
+            prune_skipped = Some(format!(
+                "写し {which} の識別子を読めず、同じデータベースの写しか分からないため、--keep で古い写しを消しませんでした。読めるようにするか、不要な写しを手で消してください"
+            ));
+            found.clear();
+        }
         // 番号のない写し（#34 より前の版、または置き場所を一覧できずに番号なしで作ったもの）が、
         // 番号付きの写しのうち最も古いものより後の時刻なら、作った順を決められないので消さない
         // （新しい写しを古い世代として消さないように）
@@ -524,6 +553,32 @@ fn prepare_copy(from: &Path, tmp: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 置き換えに使う一時ファイルの識別子を読み、記録（あれば）と照合する（[`restore_checked`]）。
+fn check_staged(tmp: &Path, expected: Option<ExpectedState<'_>>) -> Result<()> {
+    let id = super::identity_of_file(tmp).map_err(|e| {
+        Error::Invalid(format!(
+            "写しのデータベースの識別子を確かめられないため復元しません: {e}"
+        ))
+    })?;
+    let Some(exp) = expected else {
+        return Ok(());
+    };
+    if let Some(rec) = exp.db_id
+        && id.as_deref() != Some(rec)
+    {
+        return Err(Error::Invalid(format!(
+            "写しのデータベースの識別子が、写しの隣の記録の識別子 {rec} と違うため復元しません（確かめた後に写しが替わった可能性があります）"
+        )));
+    }
+    if !has_paper_run(tmp, exp.run_id)? {
+        return Err(Error::Invalid(format!(
+            "写しに、記録の実行 {} がデモの実行として見つからないため復元しません（確かめた後に写しが替わった可能性があります）",
+            exp.run_id
+        )));
+    }
+    Ok(())
+}
+
 /// 復元する前の確認（`--yes` なし）: 写しを、復元するデータベースと同じ場所の一時ファイルに写して、
 /// 実際の復元と同じ確認（壊れていない・開ける・移行できる）を行い、一時ファイルを消す。
 pub fn check_openable(db_path: &Path, from: &Path) -> Result<()> {
@@ -533,7 +588,7 @@ pub fn check_openable(db_path: &Path, from: &Path) -> Result<()> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let tmp = dir.join(format!(".restoring-{}-{}.tmp", stamp(), std::process::id()));
-    let r = prepare_copy(from, &tmp);
+    let r = prepare_copy(from, &tmp).and_then(|()| check_staged(&tmp, None));
     for ext in std::iter::once("").chain(SIDECARS) {
         let _ = std::fs::remove_file(suffixed(&tmp, ext));
     }
@@ -666,6 +721,29 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
 /// 前の復元の印が状態ファイルを記録していれば、同じ状態ファイルでのやり直しでなければ拒否する
 /// （別の呼び出しが、前の復元の状態ファイルの更新を済ませないまま印を消さないように、#34）。
 pub fn restore_with_state(db_path: &Path, from: &Path, state: Option<&Path>) -> Result<Restored> {
+    restore_checked(db_path, from, state, None)
+}
+
+/// 写しの隣の記録（`<写し>.state`）に合わせて状態ファイルを書き直す復元で、記録が指すもの。
+#[derive(Debug, Clone, Copy)]
+pub struct ExpectedState<'a> {
+    /// 記録の実行 ID（写しに、状態ファイルで続けられるデモの実行として含まれること）。
+    pub run_id: i64,
+    /// 記録のデータベースの識別子（あれば、写しの識別子と同じこと）。
+    pub db_id: Option<&'a str>,
+}
+
+/// [`restore_with_state`] と同じ。`expected` を渡すと、置き換えに使う一時ファイル（写しを読んで
+/// 作ったもの）が記録の識別子・実行を持つことを、今のデータベースを別名に残す前に確かめる
+/// （写しのパスで確かめてから一時ファイルに写すまでの間に写しが替わっても、記録と違うデータベースを
+/// 復元しないように、#42）。どちらでも、一時ファイルの識別子が読めること（識別子のテーブルがあれば
+/// 行もあること）を確かめる。
+pub fn restore_checked(
+    db_path: &Path,
+    from: &Path,
+    state: Option<&Path>,
+    expected: Option<ExpectedState<'_>>,
+) -> Result<Restored> {
     let check = verify(from)?;
     check_restorable(&check, from)?;
     let db_path = canonical_path(db_path)?;
@@ -685,7 +763,8 @@ pub fn restore_with_state(db_path: &Path, from: &Path, state: Option<&Path>) -> 
     // 1. 写しを SQLite で読み、同じ場所の一時ファイルに一貫した形で写して確かめる（ここで失敗しても何も変えない）
     // 一時ファイルの名前は ASCII だけにする（VACUUM INTO には名前を文字列で渡すため）
     let tmp = dir.join(format!(".restoring-{stamp}-{}.tmp", std::process::id()));
-    if let Err(e) = prepare_copy(from, &tmp) {
+    let staged = prepare_copy(from, &tmp).and_then(|()| check_staged(&tmp, expected));
+    if let Err(e) = staged {
         for ext in std::iter::once("").chain(SIDECARS) {
             let _ = std::fs::remove_file(suffixed(&tmp, ext));
         }
@@ -1267,6 +1346,94 @@ mod tests {
         assert_eq!(c.state_recorded, None);
         assert!(c.state_skipped.unwrap().contains("別のデータベース"));
         assert!(!state_companion(&c.path).exists());
+        // 結び付けていない状態ファイルでも、backup 自身がこの DB の識別子で照合する
+        insert_exchange(a.conn(), "x");
+        insert_run(a.conn(), 1, "paper");
+        let unbound = StateFile::new(&st_path);
+        let c = backup(&a, &pa, &bk, None, Some(&unbound)).unwrap();
+        assert_eq!(c.state_recorded, None);
+        assert!(c.state_skipped.unwrap().contains("別のデータベース"));
+        assert!(!state_companion(&c.path).exists());
+        // 識別子のない古い形式は、これまでどおり記録する
+        std::fs::write(&st_path, "1\n").unwrap();
+        let c = backup(&a, &pa, &bk, None, Some(&unbound)).unwrap();
+        assert_eq!(c.state_recorded, Some(1));
+        // 中身が壊れた状態ファイルは、これまでどおりエラーで止める（警告だけで続けない）
+        std::fs::write(&st_path, "xyz\n").unwrap();
+        assert!(backup(&a, &pa, &bk, Some(1), Some(&unbound)).is_err());
+    }
+
+    /// 識別子を読めない写しがあれば、どの DB のものか分からないので --keep で古い写しを消さない（#42）。
+    #[test]
+    fn keep_skips_pruning_when_an_identity_is_unreadable() {
+        let d = temp_dir("keep-unreadable");
+        let path = d.join("m.db");
+        let db = Db::open(&path).unwrap();
+        let first = backup(&db, &path, &d, None, None).unwrap().path;
+        // 同じ名前の形の、SQLite として読めないファイル
+        let junk = d.join(format!("{}n000000000000-junk.bak", backup_prefix(&path)));
+        std::fs::write(&junk, b"not a database").unwrap();
+        let r = backup(&db, &path, &d, Some(1), None).unwrap();
+        assert!(r.removed.is_empty());
+        assert!(r.prune_skipped.unwrap().contains("識別子を読めず"));
+        assert!(first.exists() && junk.exists());
+        std::fs::remove_file(&junk).unwrap();
+        let r = backup(&db, &path, &d, Some(1), None).unwrap();
+        assert_eq!(r.removed.len(), 2, "読めるようになれば消す");
+    }
+
+    /// 置き換えに使う一時ファイルが記録の識別子・実行を持たなければ、今のデータベースを置き換えない。
+    /// 識別子のテーブルがあって行がない写しも置き換える前に止める（#42）。
+    #[test]
+    fn restore_checks_the_staged_copy() {
+        let d = temp_dir("restore-staged");
+        let path = d.join("m.db");
+        let live = Db::open(&path).unwrap();
+        let live_id = live.identity().unwrap();
+        drop(live);
+        let bak = d.join("copy.bak");
+        let copy = Db::open(&bak).unwrap();
+        insert_exchange(copy.conn(), "x");
+        insert_run(copy.conn(), 7, "paper");
+        let copy_id = copy.identity().unwrap();
+        drop(copy);
+        let state = d.join("p.state");
+        let exp = |run_id, db_id| Some(ExpectedState { run_id, db_id });
+        let no_change = |what: &str| {
+            assert_eq!(
+                crate::storage::identity_of_file(&path).unwrap(),
+                Some(live_id.clone()),
+                "{what}: 置き換えない"
+            );
+            assert!(check_no_pending_restore(&path).is_ok(), "{what}");
+        };
+        let e = restore_checked(&path, &bak, Some(&state), exp(7, Some("other")))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("識別子"), "{e}");
+        no_change("識別子が違う");
+        assert!(restore_checked(&path, &bak, Some(&state), exp(8, Some(&copy_id))).is_err());
+        no_change("実行がない");
+        // 識別子の行がない写し
+        let broken = d.join("broken.bak");
+        std::fs::copy(&bak, &broken).unwrap();
+        Connection::open(&broken)
+            .unwrap()
+            .execute("DELETE FROM db_identity", [])
+            .unwrap();
+        assert!(check_openable(&path, &broken).is_err());
+        assert!(restore_checked(&path, &broken, Some(&state), exp(7, None)).is_err());
+        no_change("識別子の行がない");
+        // 合っていれば復元する
+        restore_checked(&path, &bak, Some(&state), exp(7, Some(&copy_id)))
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert_eq!(
+            crate::storage::identity_of_file(&path).unwrap(),
+            Some(copy_id)
+        );
     }
 
     /// 前の復元の印が状態ファイルを記録していれば、同じ状態ファイルでのやり直しでなければ拒否する（#34）。

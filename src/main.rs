@@ -627,14 +627,19 @@ fn run(cli: Cli) -> Result<()> {
             // （読めない記録や、写しにない実行を指す記録のために、データベースだけ置き換わった
             //   状態や、次の起動が止まる状態にしないように）
             let companion = storage::backup::state_companion(&file);
-            let state_id: Option<i64> = match &state_file {
+            let state_rec: Option<(i64, Option<String>)> = match &state_file {
                 Some(_) if companion.exists() => {
                     let (id, recorded_db) =
                         daemon::parse_state(&std::fs::read_to_string(&companion)?)
                             .with_context(|| format!("{} を読めません", companion.display()))?;
                     // 記録が、この写しのデータベース（識別子）のものか確かめる（#42）
                     if let Some(rec) = &recorded_db
-                        && storage::identity_of_file(&file).as_deref() != Some(rec.as_str())
+                        && storage::identity_of_file(&file)
+                            .with_context(|| {
+                                format!("写し {} の識別子を読めません", file.display())
+                            })?
+                            .as_deref()
+                            != Some(rec.as_str())
                     {
                         bail!(
                             "{} は別のデータベース（識別子 {rec}）の記録です。写し {} と組み合わせて復元しません（--state-file を付けずに復元し、状態ファイルを手で合わせてください）",
@@ -648,10 +653,11 @@ fn run(cli: Cli) -> Result<()> {
                             companion.display()
                         );
                     }
-                    Some(id)
+                    Some((id, recorded_db))
                 }
                 _ => None,
             };
+            let state_id = state_rec.as_ref().map(|(id, _)| *id);
             if !yes {
                 println!(
                     "--yes を付けると、{} を写しで置き換えます（今のデータベースは同じ場所に .before-restore-<時刻>.bak として残します）。デモなどデータベースを使うプロセスを止めてから行ってください",
@@ -675,8 +681,16 @@ fn run(cli: Cli) -> Result<()> {
                 .as_deref()
                 .map(daemon::canonical_path)
                 .transpose()?;
+            // 置き換えに使う一時ファイルでも、記録の識別子・実行を確かめ直す（上で確かめた後に
+            // 写しが替わっても、記録と違うデータベースを復元しないように、#42）
+            let expected = state_rec
+                .as_ref()
+                .map(|(id, db)| storage::backup::ExpectedState {
+                    run_id: *id,
+                    db_id: db.as_deref(),
+                });
             let restored =
-                storage::backup::restore_with_state(&cli.db, &file, state_path.as_deref())?;
+                storage::backup::restore_checked(&cli.db, &file, state_path.as_deref(), expected)?;
             match &restored.kept {
                 Some(kept) => println!(
                     "復元しました。置き換える前のデータベース: {}",

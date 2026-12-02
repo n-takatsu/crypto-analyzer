@@ -213,15 +213,23 @@ pub fn identity(conn: &Connection) -> Result<String> {
     .map_err(|e| Error::Invalid(format!("データベースの識別子を読めません: {e}")))
 }
 
-/// SQLite のファイル（写しなど）を読み取り専用で開き、データベースの識別子を読む。識別子のない
-/// （v4 より前の）ファイルや、開けないファイルなら `None`。
-pub fn identity_of_file(path: &Path) -> Option<String> {
+/// SQLite のファイル（写しなど）を読み取り専用で開き、データベースの識別子を読む。識別子の
+/// テーブルがない（v4 より前の版が作った）ファイルなら `Ok(None)`。開けない・読めない、
+/// またはテーブルはあるのに識別子がないファイルはエラー（旧形式と区別する、#42）。
+pub fn identity_of_file(path: &Path) -> Result<Option<String>> {
     let conn = Connection::open_with_flags(
         file_path(path),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    identity(&conn).ok()
+    )?;
+    let has_table: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'db_identity'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(None);
+    }
+    identity(&conn).map(Some)
 }
 
 fn schema_version(conn: &Connection) -> Result<Option<i64>> {
@@ -621,8 +629,20 @@ mod tests {
         a.conn()
             .execute("VACUUM INTO ?1", [copy.to_string_lossy().to_string()])
             .unwrap();
-        assert_eq!(identity_of_file(&copy), Some(ia));
-        assert_eq!(identity_of_file(&dir.join("none.db")), None);
+        assert_eq!(identity_of_file(&copy).unwrap(), Some(ia));
+        // 開けないファイルは、識別子のない旧形式（None）と区別してエラーにする
+        assert!(identity_of_file(&dir.join("none.db")).is_err());
+        // 識別子のテーブルがない（v4 より前の）ファイルは None
+        let old = dir.join("v1.db");
+        let c = Connection::open(&old).unwrap();
+        apply_sql(&c, V1_SQL).unwrap();
+        drop(c);
+        assert_eq!(identity_of_file(&old).unwrap(), None);
+        // テーブルはあるのに識別子の行がないファイルはエラー
+        let c = Connection::open(&copy).unwrap();
+        c.execute("DELETE FROM db_identity", []).unwrap();
+        drop(c);
+        assert!(identity_of_file(&copy).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
