@@ -145,19 +145,23 @@ sudo systemctl enable --now crypto-analyzer-backup.timer   # 毎日のバック�
 #   （前後で同じ ID で、その実行が写しにデモの実行として含まれるときだけ残す。そうでなければ警告を出して
 #   残さない。復元のときに状態ファイルを合わせられる）
 target/release/crypto-analyzer db backup --to backup --keep 14 --state-file data/paper.state
-target/release/crypto-analyzer db check-backup backup/crypto-analyzer.db.backup-<時刻>-<プロセスID>.bak
+target/release/crypto-analyzer db check-backup backup/crypto-analyzer.db.backup-n<番号>-<時刻>-<プロセスID>.bak
 # Docker で動かしている場合（backup をボリュームとして足す）
 docker compose run --rm -v ./backup:/app/backup paper --db /app/data/crypto-analyzer.db db backup --to /app/backup --keep 14 --state-file /app/data/paper.state
 
 # 復元（デモなどデータベースを使うプロセスを止めてから。--yes なしでは確認だけ）
 #   --state-file を付けると、写しの隣の <写し>.state があれば状態ファイルをその実行 ID に合わせる
-target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-<時刻>-<プロセスID>.bak --yes --state-file data/paper.state
+target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-n<番号>-<時刻>-<プロセスID>.bak --yes --state-file data/paper.state
 ```
 
 - 写しは持ち主だけが読める権限で作ります。写しにも秘密情報は入りません（データベースに秘密情報を置かない方針）。作っている途中の写しは `.partial` の名前で、確かめてから `.bak` に付け替えます（`--keep` の世代には `.bak` だけを数えます）。
-- `--keep` は、置き場所にある `<DB のファイル名>.backup-` で始まる写しを数えて消します。対象は DB のファイル名だけで決まるので、別のディレクトリにある同じファイル名の DB（`a/trades.db` と `b/trades.db` など）の写しを同じ場所に置くと、互いの写しを消し合います。データベースごとに別の置き場所を使ってください。
+- `--keep` は、置き場所にある `<DB のファイル名>.backup-` で始まる写しを、作った順の番号（名前の `n<番号>`）で数えて消します（時計が戻っても順がずれません。番号のない古い写しは番号付きより古いものとして数えます）。対象は DB のファイル名だけで決まるので、別のディレクトリにある同じファイル名の DB（`a/trades.db` と `b/trades.db` など）の写しを同じ場所に置くと、互いの写しを消し合います。データベースごとに別の置き場所を使ってください。
 - 復元は、写しが壊れていないことと、このプログラムで開けるスキーマのバージョンであることを確かめてから行います。写しは SQLite で読み（隣に `-wal` があればその内容も含めて）、一貫した形に写してから使います。そのため、`.before-restore-<時刻>.bak` を `.bak-wal` と一緒に置いたまま、復元元に指定できます。
 - 置き換える前のデータベースは、`-wal`・`-shm`・`-journal` も含めて `<DB>.before-restore-<時刻>.bak`（`.bak-wal`・`.bak-shm`・`.bak-journal`）として残します（ハードリンクで残すので中身を読まず、今のデータベースが壊れていても残せます）。置き換えは名前の付け替え 1 回で行うので、途中で止まってもデータベースの場所が空になることはありません。置き換えた後に開けなければ、残した組で元に戻します（戻しきれなければ、その旨と残した場所を示します）。写しが古いスキーマなら、次に開いたときに移行します（#28）。
+- 復元は、置き換える前に `<DB>.restore-pending` という印のファイルを作り、状態ファイルを合わせ終えてから消します。停電などで途中で止まると印が残り、印がある間はこのプログラムのコマンドと閲覧ツールが止まります（置き換えの途中のデータベースや、復元したデータベースと古い状態ファイルの組で、デモが動き出さないように）。
+- **復元が途中で止まったとき**: 印の内容（写しと、置き換える前のデータベースを残した場所）を確かめ、次のどちらかを行います。
+  - 同じ写しで `db restore <写し> --yes --state-file <状態ファイル>` をもう一度行う（印を書き直し、終えれば消します）。
+  - 置き換える前に戻すなら、デモなどを止めたまま、残した組（`<DB>.before-restore-<時刻>.bak` と、あれば `.bak-wal`・`.bak-shm`・`.bak-journal`）を、今の `<DB>`・`-wal`・`-shm`・`-journal` に写して戻します（残した組にない隣のファイルは消します）。状態ファイルが戻したデータベースの実行を指しているか `report` で確かめてから、印 `<DB>.restore-pending` を消します。
 - `--state-file` を付けた復元は、その状態ファイルのロックを取ってから行います。その状態ファイルでデモが動いていれば、復元しません。
 - **復元が途中で止まったとき**（停電・強制終了など）: 置き換えの直前に今の `-wal` を消すため、その瞬間に止まると、データベースの場所には `-wal` の分を含まない元のデータベースが残ります。開いてもエラーにはなりませんが、`-wal` にだけあった記録は見えません。次の手順で確かめてから再開してください。
   1. デモなど、データベースを使うプロセスを止めます。

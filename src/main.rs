@@ -257,7 +257,7 @@ enum DbAction {
     Init,
     /// データベースの一貫した写しを作る（デモが動いていてもよい。#31）
     Backup {
-        /// 写しを置くディレクトリ（ネットワークドライブでもよい）。名前は `<DB のファイル名>.backup-<時刻>-<プロセスID>.bak`
+        /// 写しを置くディレクトリ（ネットワークドライブでもよい）。名前は `<DB のファイル名>.backup-n<番号>-<時刻>-<プロセスID>.bak`（番号は作った順）
         #[arg(long)]
         to: PathBuf,
         /// 指定すると、このディレクトリの同じ DB の写しを新しい順にこの数だけ残し、古いものを消す（省略時は消さない）
@@ -413,6 +413,15 @@ fn main() -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    // 前の復元が途中で止まっていれば、データベースを使う前に止める（復元のやり直しと写しの確認は除く、#34）
+    if !matches!(
+        &cli.command,
+        Command::Db {
+            action: DbAction::Restore { .. } | DbAction::CheckBackup { .. },
+        }
+    ) {
+        storage::backup::check_no_pending_restore(&cli.db)?;
+    }
     // データベースを使う間は共有のロックを持つ（復元は占有で取り、使っているプロセスがあれば拒否する。#31）
     let _db_lock = match &cli.command {
         Command::Db {
@@ -631,8 +640,10 @@ fn run(cli: Cli) -> Result<()> {
             }
             // 状態ファイルを使っているデモ（状態ファイルのロックを持つ）があれば、置き換えない。
             // ロックは状態ファイルを合わせ終わるまで持つ
-            let _state_lock = match &state_file {
-                Some(p) => Some(daemon::StateFile::new(p).lock()?),
+            // 同じ StateFile で書く（ロックを取ったときの場所に書く、#34）
+            let state = state_file.as_deref().map(daemon::StateFile::new);
+            let _state_lock = match &state {
+                Some(s) => Some(s.lock()?),
                 None => None,
             };
             // 状態ファイルを合わせ終わるまでデータベースのロックを持つ（その間にデモが古い状態ファイルで始まらないように）
@@ -644,10 +655,10 @@ fn run(cli: Cli) -> Result<()> {
                 ),
                 None => println!("復元しました（置き換える前のデータベースはありませんでした）"),
             }
-            if let Some(p) = &state_file {
+            if let (Some(p), Some(st)) = (&state_file, &state) {
                 match state_id {
                     Some(id) => {
-                        daemon::StateFile::new(p).write(id).with_context(|| {
+                        st.write(id).with_context(|| {
                             format!(
                                 "データベースは復元しましたが、状態ファイル {} を実行 {id} に合わせられませんでした。デモを始める前に合わせてください",
                                 p.display()
@@ -662,7 +673,8 @@ fn run(cli: Cli) -> Result<()> {
                     ),
                 }
             }
-            drop(restored);
+            // 状態ファイルを合わせ終えたので、復元の途中を示す印を消してからロックを手放す
+            restored.finish()?;
         }
         Command::Db {
             action: DbAction::Init,

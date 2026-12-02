@@ -94,10 +94,14 @@ pub fn backup(
     //   ように。名前の時刻もロックの中で決めるので、作った順と名前の順がそろう）
     let lock_path = dir.join(format!("{}lock", backup_prefix(db_path)));
     let _dir_lock = dir_lock_for(lock_exclusive_wait(&lock_path), keep)?;
-    // 名前には時刻とプロセス ID を入れる（同じミリ秒に別のプロセスが作っても、互いの写しを置き換えない）
+    // 名前には作った順の番号（n<12 桁>）・時刻・プロセス ID を入れる。番号は置き場所のロックの中で、
+    // 今ある写しの最大の番号の次にする（--keep は番号で作った順を決める。時計が戻っても、同じミリ秒に
+    // 別のプロセスが作っても、順がずれない、#34）。時刻とプロセス ID は人が見分けるためと、ロックを
+    // 使えない場所で同じ番号になっても互いの写しを置き換えないため
     let base = format!(
-        "{}{}-{}",
+        "{}n{:012}-{}-{}",
         backup_prefix(db_path),
+        next_seq(dir, db_path)?,
         stamp(),
         std::process::id()
     );
@@ -169,8 +173,9 @@ pub fn backup(
                     .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".bak"))
             })
             .collect();
-        // 名前の時刻（UTC、ミリ秒まで）の順が作った順。`.bak` を除いた名前で比べる（同じ名前を
-        // 避けた `<名前>-1.bak` が `<名前>.bak` より後になるように）。今作った写しは消さない
+        // 作った順の番号の順（番号のない古い名前は番号付きより前、その中では名前の時刻の順）。
+        // 同じ番号なら `.bak` を除いた名前で比べる（同じ名前を避けた `<名前>-1.bak` が後）。
+        // 今作った写しは消さない
         found.retain(|p| p != &path);
         found.sort_by_key(|p| backup_order_key(p));
         let excess = (found.len() + 1).saturating_sub(keep);
@@ -217,13 +222,41 @@ pub fn check_restorable(check: &Check, path: &Path) -> Result<()> {
 
 /// 写しを読み取り専用で開き、`integrity_check` とスキーマのバージョンを確かめる。
 /// SQLite のデータベースとして開けない場合も、`ok = false` として返す。
-/// 写しを作った順に並べるための鍵（`.bak` を除いた名前。`<名前>-1.bak` は `<名前>.bak` の後）。
-fn backup_order_key(path: &Path) -> String {
+/// 写しの名前の作った順の番号（`<DB>.backup-n<12 桁>-...`）。番号のない（#34 より前の）名前は `None`。
+fn backup_seq(name: &str, prefix: &str) -> Option<u64> {
+    let rest = name.strip_prefix(prefix)?.strip_prefix('n')?;
+    let digits = rest.get(..12)?;
+    (rest.as_bytes().get(12) == Some(&b'-') && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+/// 次の写しの番号（置き場所にある同じ DB の写し・作りかけの最大の番号の次）。
+fn next_seq(dir: &Path, db_path: &Path) -> Result<u64> {
+    let prefix = backup_prefix(db_path);
+    let mut max = 0;
+    for e in std::fs::read_dir(dir)? {
+        let name = e?.file_name().to_string_lossy().to_string();
+        if let Some(n) = backup_seq(&name, &prefix) {
+            max = max.max(n);
+        }
+    }
+    Ok(max + 1)
+}
+
+/// 写しを作った順に並べるための鍵（作った順の番号、`.bak` を除いた名前）。番号のない古い名前は
+/// 番号 0（番号付きより前）として名前の時刻の順。`<名前>-1.bak` は `<名前>.bak` の後。
+fn backup_order_key(path: &Path) -> (u64, String) {
     let n = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    n.strip_suffix(".bak").map(str::to_string).unwrap_or(n)
+    let n = n.strip_suffix(".bak").map(str::to_string).unwrap_or(n);
+    let seq = n
+        .find(".backup-")
+        .and_then(|i| backup_seq(&n, &n[..i + ".backup-".len()]))
+        .unwrap_or(0);
+    (seq, n)
 }
 
 /// 確かめた写し（`.partial`）を `<name>.bak` として公開する。同じ名前の写し（またはその記録）が
@@ -451,6 +484,44 @@ pub struct Restored {
     /// データベースのロック（占有）。状態ファイルを合わせ終わるまで持っておき、その間に
     /// デモなどが古い状態ファイルで始まらないようにする。
     pub lock: FileLock,
+    /// 復元の途中を示す印（[`pending_restore_path`]）。[`Restored::finish`] で消す。
+    pending: PathBuf,
+}
+
+impl Restored {
+    /// 復元を終える（状態ファイルを合わせ終えた後に呼ぶ）。復元の途中を示す印を消してから、
+    /// データベースのロックを手放す。呼ばずに終わると印が残り、次の起動は止まる（#34）。
+    pub fn finish(self) -> Result<()> {
+        remove_if_exists(&self.pending)?;
+        if let Some(dir) = self.pending.parent() {
+            sync_dir(dir)?;
+        }
+        drop(self.lock);
+        Ok(())
+    }
+}
+
+/// 復元の途中を示す印のファイル（`<DB>.restore-pending`）。`db_path` は正規化した場所を渡す。
+///
+/// 復元は、今の `-wal` などを消して写しに付け替える前にこの印を作り、状態ファイルを合わせ終えて
+/// から消す（#34）。途中で止まると印が残り、次に使うプロセスは止まる（置き換えの途中のデータベースや、
+/// 復元したデータベースと古い状態ファイルの組で動き出さないように）。
+pub fn pending_restore_path(db_path: &Path) -> PathBuf {
+    suffixed(db_path, ".restore-pending")
+}
+
+/// 前の復元が途中で止まっていない（印がない）ことを確かめる。印があればエラーにする。
+pub fn check_no_pending_restore(db_path: &Path) -> Result<()> {
+    let marker = pending_restore_path(&canonical_path(db_path)?);
+    match std::fs::read_to_string(&marker) {
+        Ok(detail) => Err(Error::Invalid(format!(
+            "前回の復元（db restore）が途中で止まっています（印: {}）。同じ写しでもう一度 db restore --yes を行うか、README の「復元が途中で止まったとき」の手順でデータベースと状態ファイルを確かめてから印を消してください。印の内容: {}",
+            marker.display(),
+            detail.trim().replace('\n', "、")
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// 今のデータベースのファイルを、中身を読まずに別名で残す（ハードリンク。できなければ写す）。
@@ -629,6 +700,41 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
             kept.display()
         )),
     };
+    // 印を作ってから置き換える（途中で止まったことを、次に使うプロセスが分かるように、#34）。
+    // 前の復元の印が残っていれば（やり直し）書き直す
+    let pending = pending_restore_path(&db_path);
+    let marked = (|| -> Result<()> {
+        remove_if_exists(&pending)?;
+        create_private_file(&pending)?;
+        std::fs::write(
+            &pending,
+            format!(
+                "写し={}\n置き換える前のデータベース={}\n始めた時刻={stamp}\n",
+                from.display(),
+                kept.display()
+            ),
+        )?;
+        std::fs::File::open(&pending)?.sync_all()?;
+        sync_dir(&dir)
+    })();
+    if let Err(e) = marked {
+        let _ = std::fs::remove_file(&pending);
+        for p in &linked {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Invalid(format!(
+            "復元の途中を示す印 {} を作れないため復元しません: {e}",
+            pending.display()
+        )));
+    }
+    // 元に戻せたら印を消す（戻しきれなければ残す）
+    let clear_pending = |u: &std::result::Result<(), String>| {
+        if u.is_ok() {
+            let _ = std::fs::remove_file(&pending);
+            let _ = sync_dir(&dir);
+        }
+    };
     // 3. 今の -wal・-shm・-journal を消してから（写しに古い WAL・ジャーナルが当たらないように）、
     //    一時ファイルを付け替える
     let mut removed: Vec<&str> = Vec::new();
@@ -663,6 +769,7 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
         } else {
             Err(errs.join("; "))
         };
+        clear_pending(&u);
         return Err(undo_message(
             format!("写しで置き換えられませんでした: {e}"),
             u,
@@ -670,6 +777,7 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
     }
     if let Err(e) = sync_dir(&dir) {
         let u = undo();
+        clear_pending(&u);
         return Err(undo_message(
             format!("写しで置き換えられませんでした: {e}"),
             u,
@@ -678,6 +786,7 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
     // 4. 開けること（古いスキーマなら移行すること）を確かめる。開けなければ元に戻す
     if let Err(e) = Db::open(&db_path) {
         let u = undo();
+        clear_pending(&u);
         return Err(undo_message(
             format!("写しで置き換えたデータベースを開けません: {e}"),
             u,
@@ -686,6 +795,7 @@ pub fn restore(db_path: &Path, from: &Path) -> Result<Restored> {
     Ok(Restored {
         kept: (!exts.is_empty()).then_some(kept),
         lock,
+        pending,
     })
 }
 
@@ -925,7 +1035,7 @@ mod tests {
             .map(|n| d.join(format!("m.db.backup-{n}.bak")))
             .collect();
         names.sort_by_key(|p| backup_order_key(p));
-        let names: Vec<String> = names.iter().map(|p| backup_order_key(p)).collect();
+        let names: Vec<String> = names.iter().map(|p| backup_order_key(p).1).collect();
         assert_eq!(
             names,
             [
@@ -935,6 +1045,32 @@ mod tests {
                 "m.db.backup-x-2"
             ]
         );
+    }
+
+    /// --keep の世代は、名前の時刻ではなく作った順の番号で数える（時計が戻った・同じミリ秒に
+    /// 別のプロセスが作った場合でも、間に作った写しを消さない、#34）。番号のない古い名前は番号付きより前。
+    #[test]
+    fn keep_counts_generations_by_sequence_number() {
+        let d = temp_dir("seq");
+        let name = |n: &str| d.join(format!("m.db.backup-{n}.bak"));
+        // 番号 2 は時刻が番号 1 より前（時計が戻った）
+        let mut names = vec![
+            name("n000000000002-20260101T000000000Z-1"),
+            name("20251231T000000000Z-9"),
+            name("n000000000001-20260102T000000000Z-1"),
+            name("n000000000010-20250101T000000000Z-1"),
+        ];
+        names.sort_by_key(|p| backup_order_key(p));
+        let order: Vec<u64> = names.iter().map(|p| backup_order_key(p).0).collect();
+        assert_eq!(order, [0, 1, 2, 10]);
+        // 次の番号は、置き場所の最大の番号の次（作りかけ .partial も数える）
+        for p in &names {
+            std::fs::write(p, "").unwrap();
+        }
+        std::fs::write(d.join("m.db.backup-n000000000011-x-1.partial"), "").unwrap();
+        // 別の DB（名前が違う）の番号は数えない
+        std::fs::write(d.join("other.db.backup-n000000000099-x-1.bak"), "").unwrap();
+        assert_eq!(next_seq(&d, Path::new("/x/m.db")).unwrap(), 12);
     }
 
     /// 復元前の確認は、壊れていなくても必要なテーブルがない写しを拒否する（置き換える前に止める）。
@@ -1118,6 +1254,37 @@ mod tests {
         // 写しから戻した DB に、置き換える前の WAL が当たっていない（開けて、確かめられる）
         assert!(Db::open(&path).is_ok());
         assert_eq!(verify(&path).unwrap().detail, "ok");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 復元は置き換える前に「途中」の印を作り、finish で消す。終える前に止まると印が残り、
+    /// 次に使うプロセスは止まる。同じ写しでやり直せば、印を書き直して終えられる（#34）。
+    /// 置き換える前に止めた復元（開けない写し）では印を残さない。
+    #[test]
+    fn interrupted_restore_leaves_a_pending_marker() {
+        let d = temp_dir("restore-pending");
+        let path = d.join("m.db");
+        drop(Db::open(&path).unwrap());
+        let bak = d.join("copy.bak");
+        drop(Db::open(&bak).unwrap());
+        assert!(check_no_pending_restore(&path).is_ok());
+        // 状態ファイルを合わせる前に止まった（finish を呼ばずに終わった）
+        let r = restore(&path, &bak).unwrap();
+        let marker = pending_restore_path(&canonical_path(&path).unwrap());
+        assert!(marker.exists());
+        drop(r);
+        let e = check_no_pending_restore(&path).unwrap_err().to_string();
+        assert!(e.contains("途中で止まっています"), "{e}");
+        assert!(e.contains("copy.bak"), "{e}");
+        // やり直して終える
+        restore(&path, &bak).unwrap().finish().unwrap();
+        assert!(!marker.exists());
+        assert!(check_no_pending_restore(&path).is_ok());
+        // 置き換える前に止めた復元は印を残さない
+        let bad = d.join("bad.bak");
+        std::fs::write(&bad, "not a database").unwrap();
+        assert!(restore(&path, &bad).is_err());
+        assert!(!marker.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

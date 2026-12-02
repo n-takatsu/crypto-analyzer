@@ -16,40 +16,79 @@ pub const SCHEMA_SQL: &str = include_str!("../../schema.sql");
 /// このコードが想定するスキーマのバージョン（`schema.sql` が記録するバージョン。移行の最後のバージョン）。
 pub const SCHEMA_VERSION: i64 = 3;
 
-/// このバージョンのコードが必要とするテーブル。初期化後に存在を確認する。
-const REQUIRED_TABLES: &[&str] = &[
-    "schema_version",
-    "exchanges",
-    "assets",
-    "instruments",
-    "instrument_events",
-    "fee_schedules",
-    "withdrawal_fees",
-    "yield_programs",
-    "market_events",
-    "run_market_events",
-    "deposits",
-    "phase_events",
-    "run_checkpoints",
-    "run_gaps",
-    "run_resumes",
-    "watchlists",
-    "watchlist_members",
-    "candles",
-    "book_snapshots",
-    "runs",
-    "benchmarks",
-    "decisions",
-    "orders",
-    "fills",
-    "yield_events",
-    "income_events",
-    "transfers",
-    "scenario_events",
-    "cost_basis_events",
-    "equity_snapshots",
-    "benchmark_snapshots",
-];
+/// スキーマの SQL が作るテーブルと列（テーブル名 → 列名）。SQL を空のメモリ上のデータベースに当てて調べる。
+fn tables_of(sql: &str) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+    let conn = Connection::open_in_memory()?;
+    apply_sql(&conn, sql)?;
+    let mut stmt = conn.prepare(
+        "SELECT m.name, c.name FROM sqlite_master AS m, pragma_table_info(m.name) AS c
+         WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' ORDER BY m.name, c.cid",
+    )?;
+    let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (t, c) = row?;
+        out.entry(t).or_default().push(c);
+    }
+    Ok(out)
+}
+
+/// 移行の起点（v1）と最新のスキーマが作るテーブルと列（一度だけ調べる）。
+fn required_shape(
+    latest: bool,
+) -> Result<&'static std::collections::BTreeMap<String, Vec<String>>> {
+    type Shape = std::collections::BTreeMap<String, Vec<String>>;
+    static V1: std::sync::OnceLock<Shape> = std::sync::OnceLock::new();
+    static LATEST: std::sync::OnceLock<Shape> = std::sync::OnceLock::new();
+    let (cell, sql) = if latest {
+        (&LATEST, SCHEMA_SQL)
+    } else {
+        (&V1, migrations::V1_SQL)
+    };
+    if let Some(s) = cell.get() {
+        return Ok(s);
+    }
+    let shape = tables_of(sql)?;
+    Ok(cell.get_or_init(|| shape))
+}
+
+/// `conn` のデータベースに、`shape` のテーブルと列がすべてあるか確かめる（余分な列・テーブルはあってよい）。
+/// 欠けていれば、欠けたものを並べたエラーにする（#34。後の report などで失敗する前に、開くときに止める）。
+fn check_shape(
+    conn: &Connection,
+    shape: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    let mut missing_tables = Vec::new();
+    let mut missing_columns = Vec::new();
+    for (t, cols) in shape {
+        let have: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info(?1)")?
+            .query_map([t], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if have.is_empty() {
+            missing_tables.push(t.clone());
+            continue;
+        }
+        for c in cols {
+            if !have.contains(c) {
+                missing_columns.push(format!("{t}.{c}"));
+            }
+        }
+    }
+    if missing_tables.is_empty() && missing_columns.is_empty() {
+        return Ok(());
+    }
+    let mut parts = Vec::new();
+    if !missing_tables.is_empty() {
+        parts.push(format!("欠けているテーブル: {}", missing_tables.join(", ")));
+    }
+    if !missing_columns.is_empty() {
+        parts.push(format!("欠けている列: {}", missing_columns.join(", ")));
+    }
+    Err(Error::Invalid(format!(
+        "スキーマが不完全です。{}（古い版か、壊れたデータベースです。データベースを作り直してください。写しなら、正しい写しから復元してください）",
+        parts.join("。")
+    )))
+}
 
 /// データベース接続。
 pub struct Db {
@@ -190,6 +229,11 @@ fn apply_sql(conn: &Connection, sql: &str) -> Result<()> {
 
 /// 移行の前に、データベースのファイルを `<ファイル名>.v<旧バージョン>-<時刻>.bak` に複製する（#28）。
 /// `VACUUM INTO` で、書き込み中の WAL も含めた一貫した写しを作る。
+///
+/// 写しはまず `<名前>.partial` に作り、書き終えて同期し、中身の版が `from` であることを確かめてから
+/// 最終の名前に付け替える（#34）。途中で止まっても、不完全なファイルを `.bak` の名前で残さない。
+/// 複製を作る前に別の処理が先に移行していた（中身が新しい版）なら、古い版の名前で残さずに消して
+/// エラーにする（開き直せば、移行済みのデータベースとして開ける）。
 fn backup_before_migration(
     conn: &Connection,
     path: &Path,
@@ -203,11 +247,42 @@ fn backup_before_migration(
             .unwrap_or_else(|| "db".into())
     );
     let backup = path.with_file_name(name);
+    let mut partial = backup.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = std::path::PathBuf::from(partial);
     // 複製は、作った時点から持ち主だけが読み書きできる空のファイルとして作り、そこへ書き込む
-    create_private_file(&backup)?;
-    if let Err(e) = conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().to_string()]) {
-        let _ = std::fs::remove_file(&backup);
-        return Err(e.into());
+    create_private_file(&partial)?;
+    let made = (|| -> Result<()> {
+        conn.execute("VACUUM INTO ?1", [partial.to_string_lossy().to_string()])?;
+        let copied: Option<i64> = Connection::open_with_flags(
+            file_path(&partial),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?
+        .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))?;
+        if copied != Some(from) {
+            return Err(Error::Invalid(format!(
+                "移行前の複製を作る間に、別の処理がスキーマを移行しました（v{from} → v{}）。開き直してください",
+                copied.map_or("なし".into(), |v| v.to_string())
+            )));
+        }
+        std::fs::File::open(&partial)?.sync_all()?;
+        // 同じ名前があれば置き換えない（ハードリンクは同じ名前があれば失敗する）
+        std::fs::hard_link(&partial, &backup)
+            .or_else(|_| {
+                if backup.exists() {
+                    Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+                } else {
+                    // ハードリンクを使えない場所では付け替える
+                    std::fs::rename(&partial, &backup)
+                }
+            })
+            .map_err(|e| Error::Invalid(format!("{} を作れません: {e}", backup.display())))?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&partial);
+    made?;
+    if let Some(dir) = backup.parent().filter(|d| !d.as_os_str().is_empty()) {
+        crate::daemon::sync_dir(dir)?;
     }
     Ok(backup)
 }
@@ -251,46 +326,23 @@ pub(crate) fn try_create_private_file(path: &Path) -> std::io::Result<()> {
     opts.open(path).map(|_| ())
 }
 
-/// このコードが必要とする形（最新のスキーマ）か確かめる。
+/// このコードが必要とする形（最新のスキーマ）か確かめる。最新の版と記録されたデータベースは、
+/// `schema.sql` のテーブルと列がすべてあるかを確かめる（#34）。それより前の版と記録されたもの（移行の
+/// テストで偽の移行を当てたものなど）は、移行の起点（v1）の形を確かめる。
 fn verify_tables(conn: &Connection) -> Result<()> {
-    // 最新のスキーマで加えた分の確認は、スキーマを変えたときにここへ足す
     verify_v1(conn)?;
-    // v3（#32）: 消した実行の記録（実行 ID を使い回さないために insert_run が読む）。
-    // v3 以降と記録されたデータベースで確かめる（移行のテストは v1 の形に偽の移行を当てるので）
     let version: Option<i64> =
         conn.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))?;
-    let deleted: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'deleted_runs'",
-        [],
-        |r| r.get(0),
-    )?;
-    if version.is_some_and(|v| v >= 3) && !deleted {
-        return Err(Error::Invalid(
-            "スキーマが不完全です。欠けているテーブル: deleted_runs".into(),
-        ));
+    if version.is_some_and(|v| v >= SCHEMA_VERSION) {
+        check_shape(conn, required_shape(true)?)?;
     }
     Ok(())
 }
 
 /// 移行の起点（v1、#17 の時点の形）か確かめる。これより古い v1 は移行できないので作り直しを求める。
 fn verify_v1(conn: &Connection) -> Result<()> {
-    let mut missing = Vec::new();
-    for t in REQUIRED_TABLES {
-        let exists: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            [t],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            missing.push(*t);
-        }
-    }
-    if !missing.is_empty() {
-        return Err(Error::Invalid(format!(
-            "スキーマが不完全です。欠けているテーブル: {}（古い版のデータベースです。データベースを作り直してください）",
-            missing.join(", ")
-        )));
-    }
+    // v1 のテーブルと列がすべてあるか（#34。一部の列だけでなく、必要な列をすべて確かめる）
+    check_shape(conn, required_shape(false)?)?;
     // v1 に後から加えた列（#14 で runs.interval・market_events_digest、#22 で runs.tax_json・
     // equity_snapshots.deposited_jpy・pre_deposit_jpy、#23 で equity_snapshots.unrealized_pnl_jpy を追加。
     // 移行は用意しない、§10.1）
@@ -410,6 +462,61 @@ mod tests {
         let e = Db::open(&path).err().unwrap();
         assert!(e.to_string().contains("作り直して"), "{e}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 必要な列が 1 つでも欠けたデータベースは、開くときに止める（#34。後の report などで失敗させない）。
+    /// v1 からあるテーブルの列も、v3 で足したテーブルの列も確かめる。
+    #[test]
+    fn database_missing_a_required_column_is_rejected() {
+        for (table, column) in [("run_gaps", "notes_json"), ("deleted_runs", "status")] {
+            let dir =
+                std::env::temp_dir().join(format!("ca-test-cols-{table}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join("cols.db");
+            Db::open(&path).unwrap();
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+                    .unwrap();
+            }
+            let e = Db::open(&path).err().unwrap().to_string();
+            assert!(e.contains(&format!("{table}.{column}")), "{e}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// 移行前の複製は、書き終えて中身の版を確かめてから `.bak` の名前にする（#34）。中身が別の版
+    /// （作る間に別の処理が移行した）なら残さず、作りかけ（`.partial`）も残さない。
+    #[test]
+    fn migration_backup_is_published_only_when_complete() {
+        let dir = std::env::temp_dir().join(format!("ca-test-migbak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("m.db");
+        let db = Db::open(&path).unwrap();
+        let files = || -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.contains(".v"))
+                .collect();
+            v.sort();
+            v
+        };
+        // 中身の版（SCHEMA_VERSION）と違う版の複製として作ろうとすると、残さずにエラー
+        let e = backup_before_migration(db.conn(), &path, 1).unwrap_err();
+        assert!(
+            e.to_string().contains("別の処理がスキーマを移行しました"),
+            "{e}"
+        );
+        assert!(files().is_empty(), "{:?}", files());
+        // 中身の版と同じなら、.bak だけが残る
+        let b = backup_before_migration(db.conn(), &path, SCHEMA_VERSION).unwrap();
+        assert!(b.exists());
+        assert_eq!(files().len(), 1, "{:?}", files());
+        assert!(files()[0].ends_with(".bak"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use migrations::{MIGRATIONS, Migration, V1_SQL, shape};

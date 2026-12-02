@@ -32,8 +32,7 @@ pub const MIGRATIONS: &[Migration] = &[
     },
 ];
 
-/// 移行の起点（v1）の凍結した写し。移行のテストだけに使う。
-#[cfg(test)]
+/// 移行の起点（v1）の凍結した写し。起動時の形の確認（必要なテーブル・列、#34）と移行のテストに使う。
 pub const V1_SQL: &str = include_str!("../../migrations/0001_v1.sql");
 
 /// 移行の後の形を確かめる処理。
