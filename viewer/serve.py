@@ -7,6 +7,9 @@
 - 起動している間は、データベースのロック（`<DB>.lock`）を共有で持つ。デモなどと同じロックで、
   `db restore` はこれを占有で取るので、閲覧ツールが動いている間は復元が「使用中」で止まり、
   復元の最中には閲覧ツールが起動しない（読みかけのデータベースを置き換えない）。
+- 閲覧専用のアカウント（データの置き場を読み取りだけにする、#43）でも動かせる。ロックのファイルは
+  書き込めなければ読み取りだけで開いて共有のロックを持ち、データベースは読み取りだけで開く
+  （WAL の -wal・-shm は crypto-analyzer が作って残すので、閲覧側は作らずに読める）。
 - 前回の復元（`db restore`）が途中で止まっている（`<DB>.restore-pending` の印が残っている）間は
   起動しない（置き換えの途中のデータベースを読まない、#34）。
 - ほかの人もログインするマシンでは、そのマシンの利用者なら誰でも画面から記録を読める
@@ -19,6 +22,7 @@
 """
 
 import argparse
+import errno
 import fcntl
 import sqlite3
 import json
@@ -65,9 +69,19 @@ def hold_db_lock(db: Path):
     crypto-analyzer（Rust）と同じく flock で取る。`db` は正規化した場所（シンボリックリンクを
     たどった実体）を渡す。記述子は Datasette に引き継ぐ（exec の後も閉じない）ので、閲覧ツールが
     終わるまでロックを持ち続ける。
+
+    閲覧専用のアカウント（データの置き場に書き込めない、#43）でも取れるよう、書き込みで開けなければ
+    読み取りだけで開く（flock は読み取りだけで開いたファイルでも取れる）。そのアカウントはロックの
+    ファイルを作れないので、crypto-analyzer で一度データベースを開いて作っておく。
     """
     path = os.fsencode(db) + b".lock"
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o640)
+    except OSError as e:
+        # 権限がない（EACCES・EPERM）だけでなく、読み取りだけのマウント（EROFS）でも読み取りだけで開く
+        if e.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+        fd = os.open(path, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -81,15 +95,18 @@ def hold_db_lock(db: Path):
 
 
 def schema_version(db: Path):
-    """データベースに記録されたスキーマのバージョン（読み取り専用で開く。読めなければ None）。"""
+    """データベースに記録されたスキーマのバージョン（読み取り専用で開く。表がなければ None）。
+    開けない・読めないときは sqlite3.Error をそのまま投げる。"""
+    conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
     try:
-        conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
-        try:
-            return conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return None
+        exists = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
+        ).fetchone()[0]
+        if not exists:
+            return None
+        return conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
+    finally:
+        conn.close()
 
 
 def metadata(db: Path) -> dict:
@@ -123,7 +140,17 @@ def main() -> int:
         # 無いファイルを作らない（Datasette は無い名前を新しいデータベースとして作りうる）
         print(f"データベース {db} がありません（先に crypto-analyzer db init などで作ってください）", file=sys.stderr)
         return 2
-    if hold_db_lock(db) is None:
+    try:
+        locked = hold_db_lock(db)
+    except OSError as e:
+        print(
+            f"データベースのロック {os.fsdecode(os.fsencode(db) + b'.lock')} を開けません（{e.strerror}）。"
+            "閲覧ツールのアカウントがロックのファイルを読めるか確かめてください。"
+            "ファイルがなければ crypto-analyzer で一度データベースを開くと作られます（README の「閲覧専用のアカウント」）",
+            file=sys.stderr,
+        )
+        return 6
+    if locked is None:
         print(f"データベース {db} を復元中のため開けません（復元が終わってから起動してください）", file=sys.stderr)
         return 3
     marker = pending_restore(db)
@@ -134,7 +161,18 @@ def main() -> int:
             file=sys.stderr,
         )
         return 5
-    version = schema_version(db)
+    try:
+        version = schema_version(db)
+    except sqlite3.Error as e:
+        # 閲覧専用のアカウント（データの置き場に書き込めない）では、WAL の -wal・-shm がないと読めない
+        # （作れないため）。この版以降の crypto-analyzer は閉じても残すので、一度開けば読めるようになる（#43）
+        print(
+            f"データベース {db} を読めません（{e}）。閲覧専用のアカウントで動かしている場合は、"
+            f"{db.name}-wal・{db.name}-shm があり、閲覧ツールのアカウントが読めるか確かめてください。"
+            "なければ、この版以降の crypto-analyzer でデータベースを一度開く（デモを起動する、db init など）と作られて残ります",
+            file=sys.stderr,
+        )
+        return 7
     if version is None or version < MIN_SCHEMA_VERSION:
         # 移行前のデータベースでは、画面のクエリが新しい列を見つけられない。書き込む移行は閲覧ツールでは行わない
         print(

@@ -432,10 +432,10 @@ fn run(cli: Cli) -> Result<()> {
             action: RunsAction::Delete { vacuum: true, .. },
         } => None,
         _ => Some(
-            daemon::try_lock_shared(&daemon::db_lock_path(&daemon::canonical_path(&cli.db)?))?
+            daemon::try_lock_db_shared(&daemon::db_lock_path(&daemon::canonical_path(&cli.db)?))?
                 .with_context(|| {
-                    format!("データベース {} を復元中のため使えません", cli.db.display())
-                })?,
+                format!("データベース {} を復元中のため使えません", cli.db.display())
+            })?,
         ),
     };
     // ロックを取った後にも確かめる（確かめてからロックを取るまでの間に、復元が始まって途中で止まった
@@ -483,7 +483,7 @@ fn run(cli: Cli) -> Result<()> {
             action: DbAction::Vacuum,
         } => {
             let path = daemon::canonical_path(&cli.db)?;
-            let _lock = daemon::try_lock_exclusive(&daemon::db_lock_path(&path))?.with_context(
+            let _lock = daemon::try_lock_db_exclusive(&daemon::db_lock_path(&path))?.with_context(
                 || {
                     format!(
                         "データベース {} をほかのプロセス（デモ・バックアップなど）が使っているため、VACUUM できません。止めてから行ってください",
@@ -536,14 +536,16 @@ fn run(cli: Cli) -> Result<()> {
             let lock_path = daemon::db_lock_path(&path);
             // VACUUM するなら占有のロックを試す。取れなければ（ほかのプロセスが使っている）消すだけにする
             let exclusive = if vacuum && yes {
-                daemon::try_lock_exclusive(&lock_path)?
+                daemon::try_lock_db_exclusive(&lock_path)?
             } else {
                 None
             };
             let _shared = match (&exclusive, vacuum) {
-                (None, true) => Some(daemon::try_lock_shared(&lock_path)?.with_context(|| {
-                    format!("データベース {} を復元中のため使えません", cli.db.display())
-                })?),
+                (None, true) => {
+                    Some(daemon::try_lock_db_shared(&lock_path)?.with_context(|| {
+                        format!("データベース {} を復元中のため使えません", cli.db.display())
+                    })?)
+                }
                 _ => None,
             };
             // ロックを取った後に、前の復元が途中で止まっていないことを確かめる（#34）
@@ -697,6 +699,14 @@ fn run(cli: Cli) -> Result<()> {
                     kept.display()
                 ),
                 None => println!("復元しました（置き換える前のデータベースはありませんでした）"),
+            }
+            // 置き換える前の組を持ち主だけの権限にできなかったら知らせる（閲覧のグループが読めるまま、#43）
+            for (p, why) in &restored.not_private {
+                eprintln!(
+                    "※ 置き換える前の組 {} を持ち主だけが読める権限にできませんでした（{why}）。閲覧のグループが読めるままなので、`chmod 600 {}` で直すか、確かめ終えたら消してください",
+                    p.display(),
+                    p.display()
+                );
             }
             if let (Some(p), Some(st)) = (&state_file, &state) {
                 match state_id {

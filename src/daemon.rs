@@ -28,7 +28,18 @@ impl FileLock {
     }
 }
 
-fn open_lock_file(path: &Path) -> Result<File> {
+/// ロックのファイルの権限（作るとき。さらに umask で狭まる）。ロックのファイルは空で、中身を持たない。
+/// 実行・状態ファイル・バックアップの置き場のロックは、持ち主だけ（0600）。
+const PRIVATE_LOCK_MODE: u32 = 0o600;
+/// データベースのロック（`<DB>.lock`）だけは 0640 で作る。閲覧専用のアカウントを同じグループに
+/// しておけば、閲覧ツールが読み取りだけで開いて共有のロックを持てる（#43。flock は読み取りだけで
+/// 開いたファイルでも取れる）。グループの人はこのロックを持てるので、復元やデモの開始を待たせることは
+/// できるが、データベースは書き換えられない。実行のロックなどはグループに開かない（取られると、実行の
+/// 開始や再開を妨げられるため）。
+const DB_LOCK_MODE: u32 = 0o640;
+
+/// ロックのファイルを開く（なければ `mode` で作る）。
+fn open_lock_file(path: &Path, mode: u32) -> Result<File> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -37,14 +48,15 @@ fn open_lock_file(path: &Path) -> Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(mode);
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     Ok(opts.open(path)?)
 }
 
-/// 占有のロックを取る。ほかが持っていれば `None`。
-pub fn try_lock_exclusive(path: &Path) -> Result<Option<FileLock>> {
-    let file = open_lock_file(path)?;
+fn try_exclusive(path: &Path, mode: u32) -> Result<Option<FileLock>> {
+    let file = open_lock_file(path, mode)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(FileLock {
             _file: file,
@@ -55,9 +67,26 @@ pub fn try_lock_exclusive(path: &Path) -> Result<Option<FileLock>> {
     }
 }
 
+fn try_shared(path: &Path, mode: u32) -> Result<Option<FileLock>> {
+    let file = open_lock_file(path, mode)?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(FileLock {
+            _file: file,
+            path: path.to_path_buf(),
+        })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// 占有のロックを取る。ほかが持っていれば `None`。
+pub fn try_lock_exclusive(path: &Path) -> Result<Option<FileLock>> {
+    try_exclusive(path, PRIVATE_LOCK_MODE)
+}
+
 /// 占有のロックを、取れるまで待って取る。
 pub fn lock_exclusive_wait(path: &Path) -> Result<FileLock> {
-    let file = open_lock_file(path)?;
+    let file = open_lock_file(path, PRIVATE_LOCK_MODE)?;
     file.lock()?;
     Ok(FileLock {
         _file: file,
@@ -67,15 +96,19 @@ pub fn lock_exclusive_wait(path: &Path) -> Result<FileLock> {
 
 /// 共有のロックを取る。ほかが占有で持っていれば `None`。
 pub fn try_lock_shared(path: &Path) -> Result<Option<FileLock>> {
-    let file = open_lock_file(path)?;
-    match file.try_lock_shared() {
-        Ok(()) => Ok(Some(FileLock {
-            _file: file,
-            path: path.to_path_buf(),
-        })),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(e.into()),
-    }
+    try_shared(path, PRIVATE_LOCK_MODE)
+}
+
+/// データベースのロック（`db_lock_path` の場所）を占有で取る。ほかが持っていれば `None`。
+/// ファイルがなければ、閲覧のグループが読める権限（[`DB_LOCK_MODE`]）で作る。
+pub fn try_lock_db_exclusive(lock_path: &Path) -> Result<Option<FileLock>> {
+    try_exclusive(lock_path, DB_LOCK_MODE)
+}
+
+/// データベースのロック（`db_lock_path` の場所）を共有で取る。ほかが占有で持っていれば `None`。
+/// ファイルがなければ、閲覧のグループが読める権限（[`DB_LOCK_MODE`]）で作る。
+pub fn try_lock_db_shared(lock_path: &Path) -> Result<Option<FileLock>> {
+    try_shared(lock_path, DB_LOCK_MODE)
 }
 
 fn with_suffix(db: &Path, suffix: &str) -> PathBuf {
@@ -579,13 +612,31 @@ mod tests {
         assert!(lock_run(&db, 7).is_ok(), "手放せば取れる");
         // 共有どうしは両立し、占有とは両立しない
         let p = db_lock_path(&db);
-        let s1 = try_lock_shared(&p).unwrap().unwrap();
-        let s2 = try_lock_shared(&p).unwrap().unwrap();
-        assert!(try_lock_exclusive(&p).unwrap().is_none());
+        let s1 = try_lock_db_shared(&p).unwrap().unwrap();
+        let s2 = try_lock_db_shared(&p).unwrap().unwrap();
+        assert!(try_lock_db_exclusive(&p).unwrap().is_none());
         drop((s1, s2));
-        let x = try_lock_exclusive(&p).unwrap().unwrap();
-        assert!(try_lock_shared(&p).unwrap().is_none());
+        let x = try_lock_db_exclusive(&p).unwrap().unwrap();
+        assert!(try_lock_db_shared(&p).unwrap().is_none());
         drop(x);
+        // データベースのロックはグループが読めても書けない権限、実行のロックは持ち主だけの権限で作る（#43）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            let m = mode_of(&p);
+            assert_eq!(m & 0o137, 0, "{m:o}");
+            let m = mode_of(&run_lock_path(&canonical_path(&db).unwrap(), 7));
+            assert_eq!(m & 0o077, 0, "{m:o}");
+        }
+        // 読み取りだけで開いたファイルでも共有のロックを取れる（閲覧専用のアカウントの閲覧ツール）
+        let ro = std::fs::File::open(&p).unwrap();
+        ro.try_lock_shared().unwrap();
+        assert!(
+            try_lock_db_exclusive(&p).unwrap().is_none(),
+            "読み取りだけのロックも復元を止める"
+        );
+        drop(ro);
         let _ = std::fs::remove_dir_all(&d);
     }
 

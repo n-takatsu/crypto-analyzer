@@ -15,7 +15,7 @@ use rusqlite::{Connection, OpenFlags};
 use super::{Db, SCHEMA_VERSION, create_private_file, file_path, try_create_private_file};
 use crate::daemon::{
     FileLock, StateFile, canonical_path, create_dir_all_synced, db_lock_path, lock_exclusive_wait,
-    sync_dir, try_lock_exclusive,
+    sync_dir, try_lock_db_exclusive,
 };
 use crate::{Error, Result};
 
@@ -553,6 +553,37 @@ fn prepare_copy(from: &Path, tmp: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 置き換えに使う一時ファイル（持ち主だけが読める権限で作る）に、今のデータベースのグループの
+/// 読み取りの権限を引き継ぐ（#43。閲覧専用のアカウントが、復元した後もグループで読めるように）。
+/// 一時ファイルと今のデータベースのグループが同じときだけ引き継ぐ（別のグループに読ませないように）。
+/// 引き継ぐのはグループの読み取りだけで、書き込み・ほかの人の権限は付けない。今のデータベースが
+/// なければ、置き場が setgid（グループを決めている）ときだけグループに読ませ、そうでなければ持ち主
+/// だけのままにする。
+fn match_group_read(tmp: &Path, live: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp_meta = std::fs::metadata(tmp)?;
+        let share = match std::fs::metadata(live) {
+            Ok(m) => m.gid() == tmp_meta.gid() && m.mode() & 0o040 != 0,
+            // 今のデータベースがなければ（初めての復元）、置き場が setgid でグループを決めているときだけ
+            // （README の閲覧専用のアカウントの置き場）、そのグループに読ませる
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let dir = live.parent().unwrap_or(Path::new("."));
+                let d = std::fs::metadata(dir)?;
+                d.mode() & 0o2000 != 0 && d.gid() == tmp_meta.gid()
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if share {
+            std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o640))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (tmp, live);
+    Ok(())
+}
+
 /// 置き換えに使う一時ファイルの識別子を読み、記録（あれば）と照合する（[`restore_checked`]）。
 fn check_staged(tmp: &Path, expected: Option<ExpectedState<'_>>) -> Result<()> {
     let id = super::identity_of_file(tmp).map_err(|e| {
@@ -600,6 +631,9 @@ pub fn check_openable(db_path: &Path, from: &Path) -> Result<()> {
 pub struct Restored {
     /// 置き換える前のデータベースを残した場所（なければ `None`）。
     pub kept: Option<PathBuf>,
+    /// 置き換える前の組のうち、持ち主だけの権限（0600）にできなかったファイルと理由（#43）。
+    /// 復元そのものは終えているので、呼び出し側が知らせて、手で直してもらう。
+    pub not_private: Vec<(PathBuf, String)>,
     /// データベースのロック（占有）。状態ファイルを合わせ終わるまで持っておき、その間に
     /// デモなどが古い状態ファイルで始まらないようにする。
     pub lock: FileLock,
@@ -747,7 +781,7 @@ pub fn restore_checked(
     let check = verify(from)?;
     check_restorable(&check, from)?;
     let db_path = canonical_path(db_path)?;
-    let lock = try_lock_exclusive(&db_lock_path(&db_path))?.ok_or_else(|| {
+    let lock = try_lock_db_exclusive(&db_lock_path(&db_path))?.ok_or_else(|| {
         Error::Invalid(
             "データベースを使っているプロセス（デモ・バックテスト・閲覧ツールなど）があるため復元できません。止めてから行ってください"
                 .into(),
@@ -945,6 +979,9 @@ pub fn restore_checked(
                 removed.push(ext);
             }
         }
+        // グループの読み取りの権限は、印を書いた後、付け替える直前に引き継ぐ（置き換えに至らない写しを、
+        // 閲覧のグループに読ませないように、#43）
+        match_group_read(&tmp, &db_path)?;
         std::fs::rename(&tmp, &db_path)?;
         Ok(())
     })();
@@ -992,7 +1029,40 @@ pub fn restore_checked(
             u,
         ));
     }
+    // 5. 置き換える前のデータベースを残した組は、持ち主だけが読める権限にする（#43。閲覧のグループが、
+    //    もう閲覧ツールに出ない記録を読み続けないように）。ここでは今の場所はすでに置き換わっており、
+    //    残した組は今のファイルと別のファイル（ハードリンクの相手はもうない）なので、今のデータベースの
+    //    権限は変わらない。変えられなくても復元は終え（読めるのは置き換える前に読めた記録。印と
+    //    状態ファイルの整合を崩さないため）、変えられなかったファイルを返して知らせる
+    //    やり直しのときは、前の復元が残した組（印に書いてある）も同じようにする
+    #[allow(unused_mut)]
+    let mut not_private = Vec::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut targets: Vec<PathBuf> = exts.iter().map(|ext| kept_of(ext)).collect();
+        for earlier in previous
+            .iter()
+            .flat_map(|p| p.lines())
+            .filter_map(|l| l.strip_prefix("置き換える前のデータベース="))
+            .map(PathBuf::from)
+            .filter(|k| k != &kept)
+        {
+            for ext in std::iter::once("").chain(SIDECARS) {
+                let k = suffixed(&earlier, ext);
+                if k.exists() && !targets.contains(&k) {
+                    targets.push(k);
+                }
+            }
+        }
+        for k in targets {
+            if let Err(e) = std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o600)) {
+                not_private.push((k, e.to_string()));
+            }
+        }
+    }
     Ok(Restored {
+        not_private,
         kept: (!exts.is_empty()).then_some(kept),
         lock,
         pending,
@@ -1425,15 +1495,80 @@ mod tests {
         assert!(check_openable(&path, &broken).is_err());
         assert!(restore_checked(&path, &broken, Some(&state), exp(7, None)).is_err());
         no_change("識別子の行がない");
-        // 合っていれば復元する
+        // 合っていれば復元する。今のデータベースのグループの読み取りの権限は、復元した後も残す（#43）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
         restore_checked(&path, &bak, Some(&state), exp(7, Some(&copy_id)))
             .unwrap()
             .finish()
             .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640, "{mode:o}");
+            // 写し（VACUUM INTO で WAL でない形）を復元しても、データベースは WAL になる
+            let jm: String = Connection::open(&path)
+                .unwrap()
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(jm, "wal");
+            // 持ち主だけの権限のデータベースを復元すれば、持ち主だけのまま
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            restore_checked(&path, &bak, Some(&state), exp(7, Some(&copy_id)))
+                .unwrap()
+                .finish()
+                .unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
         assert_eq!(
             crate::storage::identity_of_file(&path).unwrap(),
             Some(copy_id)
         );
+    }
+
+    /// やり直しで復元を終えたときは、前の（途中で止まった）復元が残した組も持ち主だけの権限にする（#43）。
+    #[cfg(unix)]
+    #[test]
+    fn retry_makes_earlier_kept_sets_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp_dir("restore-retry-private");
+        let path = d.join("m.db");
+        drop(Db::open(&path).unwrap());
+        let bak = d.join("copy.bak");
+        drop(Db::open(&bak).unwrap());
+        // 前の復元が残した組（グループが読める権限）と、それを書いた印
+        let earlier = d.join("m.db.before-restore-20000101T000000000Z.bak");
+        for ext in ["", "-wal"] {
+            let p = suffixed(&earlier, ext);
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let canon = canonical_path(&path).unwrap();
+        std::fs::write(
+            pending_restore_path(&canon),
+            format!(
+                "写し={}\n置き換える前のデータベース={}\n始めた時刻=x\n",
+                bak.display(),
+                earlier.display()
+            ),
+        )
+        .unwrap();
+        let r = restore(&path, &bak).unwrap();
+        assert!(r.not_private.is_empty(), "{:?}", r.not_private);
+        r.finish().unwrap();
+        for ext in ["", "-wal"] {
+            let m = std::fs::metadata(suffixed(&earlier, ext))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(m, 0o600, "{ext}");
+        }
     }
 
     /// 前の復元の印が状態ファイルを記録していれば、同じ状態ファイルでのやり直しでなければ拒否する（#34）。
@@ -1455,6 +1590,50 @@ mod tests {
             .finish()
             .unwrap();
         assert!(check_no_pending_restore(&path).is_ok());
+    }
+
+    /// バックアップの写し（VACUUM INTO で WAL でない形）を復元しても、データベースは WAL になる
+    /// （閲覧ツールの読み取りがデモの書き込みを待たせないように、#43 で見つけた）。
+    #[test]
+    fn restored_backup_is_in_wal_mode() {
+        let d = temp_dir("restore-wal-mode");
+        let path = d.join("m.db");
+        let bak = backup(&Db::open(&path).unwrap(), &path, &d, None, None)
+            .unwrap()
+            .path;
+        let mode_of = |p: &Path| -> String {
+            Connection::open(p)
+                .unwrap()
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_ne!(mode_of(&bak), "wal", "写しは WAL でない（前提）");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        // -journal も残した組に入ることを確かめるため、空のジャーナル（SQLite は無視する）を置く
+        std::fs::write(suffixed(&path, "-journal"), b"").unwrap();
+        let r = restore(&path, &bak).unwrap();
+        let kept = r.kept.clone().unwrap();
+        assert!(r.not_private.is_empty(), "{:?}", r.not_private);
+        r.finish().unwrap();
+        assert_eq!(mode_of(&path), "wal");
+        // 置き換える前の組は持ち主だけの権限にし、今のデータベースはグループが読めるまま（#43）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(perm(&kept), 0o600);
+            assert_eq!(perm(&path), 0o640);
+            // 今のデータベースは -wal・-shm を残している（#43）ので、残した組にも必ずある
+            for ext in ["-wal", "-shm", "-journal"] {
+                let k = suffixed(&kept, ext);
+                assert!(k.exists(), "{ext} が残した組にない");
+                assert_eq!(perm(&k), 0o600, "{ext}");
+            }
+        }
     }
 
     /// 復元前の確認は、壊れていなくても必要なテーブルがない写しを拒否する（置き換える前に止める）。
