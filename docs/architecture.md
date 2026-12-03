@@ -1102,7 +1102,7 @@ source_url = "https://..."
 | `paper --config <file> [--until] [--max-ticks] [--settle-secs] [--retries] [--retry-secs] [--snapshot-levels] [--no-fee-check] [--unchecked-hours]` | デモ運用（§6.1）。起動時に公開 API で手数料を照合する（§4.4、#47） | #12 / #47 |
 | `book-stats --exchange --pair [--notional]` | 記録した板の集計（半スプレッド率・滑り率） | #12 |
 | `backtest --config a.toml --config b.toml ...` / `paper --config ... --config ...` | 複数パターンを並べて実行（§6.2） | #19 |
-| `setup`（予定） | 対話式の初回セットアップ（取引所・銘柄・比較基準・期間を選び、条件の取得・ローソク足の取得・実行設定ファイルの作成まで） | #51 / #54 |
+| `setup [--exchange] [--asset ...] [--watchlist] [--benchmark ...] [--since] [--initial-jpy] [--out] [--force] [--yes]` | 対話式の初回セットアップ（取引所・銘柄・比較基準・開始日を選び、データベースの作成・条件の取得・銘柄リスト・日足の取得・実行設定ファイルの作成まで。処理は `setup` モジュール） | #51 / #54 |
 | `ui [--port]`（予定） | 操作画面（§10.5） | #51 / #55〜#57 |
 | `risk [--run <id> ...] [--children-of <id>] [--window-days N] [--as-of 時刻] [--bucket-by 指標] [--levels a,b] [--sort 順] [--exclude-gaps] [--min-days N] [--out csv]` | 損益とリスクで並べる（リスク区分は利用者の閾値。デモの中断した区間を除いた指標と実績の下限、§6.5） | #19 / #20 |
 

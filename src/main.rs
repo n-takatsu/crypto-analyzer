@@ -57,6 +57,36 @@ enum Command {
         #[command(subcommand)]
         action: CatalogAction,
     },
+    /// 初回セットアップを対話式で行う（取引所・銘柄・比較基準・開始日を選び、条件の登録・日足の取得・実行設定ファイルの作成まで）
+    Setup {
+        /// 取引所（bitbank / gmocoin）。指定しなければ質問する
+        #[arg(long)]
+        exchange: Option<String>,
+        /// 銘柄（BTC など。複数指定できる。BTC は常に含まれる）。指定しなければ質問する
+        #[arg(long = "asset")]
+        assets: Vec<String>,
+        /// 作る銘柄リストの名前
+        #[arg(long)]
+        watchlist: Option<String>,
+        /// 比較基準（hold:ETH・equal_weight:main・cash など。複数指定できる。hold:BTC は常に含まれる）
+        #[arg(long = "benchmark")]
+        benchmarks: Vec<String>,
+        /// 開始日（YYYY-MM-DD）。この日からの日足を取得し、手数料はこの日から変わっていないとみなす
+        #[arg(long)]
+        since: Option<String>,
+        /// 元手（円）
+        #[arg(long)]
+        initial_jpy: Option<String>,
+        /// 作る実行設定ファイル
+        #[arg(long, default_value = "run.local.toml")]
+        out: PathBuf,
+        /// 実行設定ファイルがあれば上書きする
+        #[arg(long)]
+        force: bool,
+        /// 質問しない（指定のない項目は既定値を使う）
+        #[arg(long)]
+        yes: bool,
+    },
     /// 公開 API からローソク足を取得して保存する（API キー不要）
     Fetch {
         /// 取引所（bitbank / gmocoin）
@@ -926,6 +956,30 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
+        Command::Setup {
+            exchange,
+            assets,
+            watchlist,
+            benchmarks,
+            since,
+            initial_jpy,
+            out,
+            force,
+            yes,
+        } => run_setup(
+            &cli.db,
+            SetupArgs {
+                exchange,
+                assets,
+                watchlist,
+                benchmarks,
+                since,
+                initial_jpy,
+                out,
+                force,
+                yes,
+            },
+        )?,
         Command::Fetch {
             exchange,
             pair,
@@ -1545,6 +1599,181 @@ fn unverified_line(u: &UnverifiedFeePeriod) -> String {
 }
 
 /// 公開 API との照合の結果を、知らせる行にする（#47）。
+struct SetupArgs {
+    exchange: Option<String>,
+    assets: Vec<String>,
+    watchlist: Option<String>,
+    benchmarks: Vec<String>,
+    since: Option<String>,
+    initial_jpy: Option<String>,
+    out: PathBuf,
+    force: bool,
+    yes: bool,
+}
+
+/// 質問して 1 行を読む。空の答え・入力の終わり・`--yes` なら既定値を返す。
+fn ask(yes: bool, question: &str, default: &str) -> Result<String> {
+    if yes {
+        return Ok(default.to_string());
+    }
+    use std::io::Write as _;
+    print!("{question} [{default}]: ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let line = line.trim();
+    Ok(if line.is_empty() { default } else { line }.to_string())
+}
+
+fn split_list(s: &str) -> Vec<String> {
+    s.split([',', ' ', '、'])
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// 初回セットアップ（#54）。質問に答えて選び、`setup::run` で条件の登録・銘柄リスト・日足の取得を行い、
+/// 実行設定ファイルを書く。
+fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
+    use crypto_analyzer::setup;
+
+    // 実行設定ファイルを上書きするかは、公開 API に問い合わせる前に決める
+    if a.out.exists() && !a.force {
+        if a.yes {
+            bail!(
+                "{} はすでにあります（上書きするなら --force、別の名前なら --out）",
+                a.out.display()
+            );
+        }
+        let answer = ask(
+            false,
+            &format!(
+                "{} はすでにあります。上書きしますか（y/n）",
+                a.out.display()
+            ),
+            "n",
+        )?;
+        if !answer.eq_ignore_ascii_case("y") {
+            bail!("止めました（別の名前にするなら --out で指定してください）");
+        }
+    }
+    println!("初回セットアップを始めます。[ ] の中は既定値で、何も入れずに Enter で使います。");
+    let exchange = match a.exchange {
+        Some(e) => e,
+        None => ask(a.yes, "取引所（bitbank / gmocoin）", "bitbank")?,
+    };
+    println!("{exchange} の公開 API から売買ペアを取得しています…");
+    let api = sync::fetch(&exchange)?;
+    let mut bases: Vec<&str> = api
+        .pairs
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.base.as_str())
+        .collect();
+    bases.sort_unstable();
+    bases.dedup();
+    let assets = if a.assets.is_empty() {
+        println!("売買できる銘柄: {}", bases.join(", "));
+        split_list(&ask(
+            a.yes,
+            "検証する銘柄（カンマ区切り。BTC は常に含まれます）",
+            setup::REQUIRED_ASSET,
+        )?)
+    } else {
+        a.assets
+    };
+    let watchlist = match a.watchlist {
+        Some(w) => w,
+        None => ask(a.yes, "銘柄リストの名前", "main")?,
+    };
+    let since = match a.since {
+        Some(s) => s,
+        None => {
+            let year_ago = Timestamp(chrono::Utc::now().timestamp_millis())
+                .plus_ms(-365 * 86_400_000)
+                .to_jst_date();
+            println!(
+                "開始日からの日足を取得します。公開 API で分かるのは今の手数料だけなので、開始日から今まで手数料は変わっていないとみなして登録し、「確かめていない期間」として記録します（改定の履歴は docs/usage.md の「手数料の履歴を補う」で足せます）。"
+            );
+            ask(a.yes, "開始日（YYYY-MM-DD）", &year_ago)?
+        }
+    };
+    let initial = match a.initial_jpy {
+        Some(v) => v,
+        None => ask(a.yes, "元手（円）", setup::DEFAULT_INITIAL_JPY)?,
+    };
+    let mut plan = setup::SetupPlan::new(
+        &exchange,
+        &assets,
+        &watchlist,
+        Vec::new(),
+        Timestamp::parse(&since)?,
+        parse_dec(&initial).with_context(|| format!("元手を数として読めません: {initial}"))?,
+    )?;
+    plan.benchmarks = if a.benchmarks.is_empty() {
+        let d = setup::default_benchmarks(&plan.assets, &plan.watchlist).join(", ");
+        split_list(&ask(
+            a.yes,
+            "比較基準（カンマ区切り。hold:BTC は常に含まれます。hold:<銘柄>・equal_weight:<銘柄リスト>・cash）",
+            &d,
+        )?)
+    } else {
+        a.benchmarks
+    };
+    setup::check_benchmarks(&plan)?;
+    println!(
+        "\n取引所 {}、銘柄 {}（銘柄リスト {}）、比較基準 hold:BTC, {}、開始日 {}、元手 {} 円で登録し、{} を作ります。",
+        plan.exchange,
+        plan.assets.join(", "),
+        plan.watchlist,
+        plan.benchmarks.join(", "),
+        plan.since.to_jst_date(),
+        fmt_dec(plan.initial_jpy),
+        a.out.display()
+    );
+    if !ask(a.yes, "始めますか（y/n）", "y")?.eq_ignore_ascii_case("y") {
+        bail!("止めました");
+    }
+
+    let db = Db::open(db_path)?;
+    let candles = market_data::public_source(&plan.exchange)?;
+    let now = Timestamp(chrono::Utc::now().timestamp_millis());
+    let r = setup::run(db.conn(), &api, candles.as_ref(), &plan, now)?;
+    println!(
+        "\nデータベース {} に、売買ペア {} 件を登録しました（手数料: 一致 {} 件、新しい行 {} 件）",
+        db_path.display(),
+        r.sync.instruments,
+        r.sync.confirmed,
+        r.sync.added.len()
+    );
+    for line in sync_lines(&plan.exchange, &r.sync) {
+        println!("  {line}");
+    }
+    println!(
+        "銘柄リスト {} に {} 件を加えました",
+        plan.watchlist, r.watchlist_added
+    );
+    for (pair, n) in &r.candles {
+        println!(
+            "{} {pair} 1day: {n} 本を保存しました（{}〜{} の前日まで）",
+            plan.exchange,
+            plan.since.to_jst_date(),
+            r.to.to_jst_date()
+        );
+    }
+    std::fs::write(&a.out, setup::run_config_toml(&plan, r.to))
+        .with_context(|| format!("{} を書けません", a.out.display()))?;
+    println!(
+        "実行設定 {} を作りました（戦略は「保有し続ける」。ほかの戦略は examples/run.*.example.toml を参照して書き換えます）",
+        a.out.display()
+    );
+    println!("\n次は、バックテストを実行して結果を見ます:");
+    println!("  crypto-analyzer backtest --config {}", a.out.display());
+    println!("  crypto-analyzer report --run <実行 ID>");
+    Ok(())
+}
+
 fn sync_lines(exchange: &str, r: &sync::SyncReport) -> Vec<String> {
     let mut lines = Vec::new();
     for a in &r.added {

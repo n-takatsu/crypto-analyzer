@@ -1,0 +1,423 @@
+//! 初回セットアップ（#54）。
+//!
+//! 取引所・銘柄・比較基準・いつからのデータを使うかを受け取り、データベースの用意から、
+//! 公開 API での条件の登録（`catalog sync` と同じ処理）、銘柄リストの作成、日足の取得、
+//! 実行設定ファイルの中身の作成までを続けて行う。対話式の `setup` コマンドと、操作画面（#56）の
+//! 初回セットアップの両方から呼ぶ。
+//!
+//! 作る実行設定は「保有し続ける」（`hold`）戦略で、比較の起点にするためのもの。ほかの戦略は
+//! `examples/run.*.example.toml` を参照して書き換える（本ツールは戦略を推奨しない）。
+
+use rusqlite::Connection;
+use rust_decimal::Decimal;
+
+use crate::catalog::sync::{self, ApiConditions, SyncReport};
+use crate::domain::{Interval, TimeRange, Timestamp, fmt_dec};
+use crate::market_data::CandleSource;
+use crate::storage::candles::upsert_candles;
+use crate::{Error, Result};
+
+/// 比較基準 `hold:BTC` は常に含まれるので、BTC は必ず登録する。
+pub const REQUIRED_ASSET: &str = "BTC";
+/// 初回セットアップで取得するローソク足の間隔（ほかの間隔は `fetch` で取得する）。
+pub const INTERVAL: Interval = Interval::Day1;
+/// 元手の既定値（docs/design.md「戦略の方針」の想定）。
+pub const DEFAULT_INITIAL_JPY: &str = "50000";
+
+/// 初回セットアップで決めること。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupPlan {
+    pub exchange: String,
+    /// 銘柄（`BTC` など）。BTC を含む（[`SetupPlan::new`] が足す）。
+    pub assets: Vec<String>,
+    /// 作る銘柄リストの名前。
+    pub watchlist: String,
+    /// 比較基準（`hold:BTC` は常に含まれるので書かない）。
+    pub benchmarks: Vec<String>,
+    /// この日からのローソク足を取得し、手数料はこの日から変わっていないとみなす（`catalog sync --since`）。
+    pub since: Timestamp,
+    pub initial_jpy: Decimal,
+}
+
+impl SetupPlan {
+    /// 銘柄を大文字にそろえ、重複を除き、BTC がなければ先頭に足す。
+    pub fn new(
+        exchange: &str,
+        assets: &[String],
+        watchlist: &str,
+        benchmarks: Vec<String>,
+        since: Timestamp,
+        initial_jpy: Decimal,
+    ) -> Result<Self> {
+        let mut list: Vec<String> = Vec::new();
+        for a in std::iter::once(REQUIRED_ASSET.to_string()).chain(assets.iter().cloned()) {
+            let a = a.trim().to_uppercase();
+            if a.is_empty() {
+                continue;
+            }
+            if !list.contains(&a) {
+                list.push(a);
+            }
+        }
+        if watchlist.trim().is_empty() {
+            return Err(Error::Invalid("銘柄リストの名前を指定してください".into()));
+        }
+        if initial_jpy <= Decimal::ZERO {
+            return Err(Error::Invalid("元手は 0 より大きくしてください".into()));
+        }
+        Ok(SetupPlan {
+            exchange: exchange.trim().to_string(),
+            assets: list,
+            watchlist: watchlist.trim().to_string(),
+            benchmarks,
+            since: since.jst_day_start(),
+            initial_jpy,
+        })
+    }
+}
+
+/// 銘柄に合わせた比較基準の候補（`hold:BTC` は常に含まれるので除く）。BTC 以外の銘柄の保有、
+/// 銘柄が 2 つ以上なら銘柄リストの均等保有、現金。
+pub fn default_benchmarks(assets: &[String], watchlist: &str) -> Vec<String> {
+    let mut b: Vec<String> = assets
+        .iter()
+        .filter(|a| a.as_str() != REQUIRED_ASSET)
+        .map(|a| format!("hold:{a}"))
+        .collect();
+    if assets.len() > 1 {
+        b.push(format!("equal_weight:{watchlist}"));
+    }
+    b.push("cash".into());
+    b
+}
+
+/// 比較基準が、このセットアップで用意するデータで計算できるかを確かめる（取得しない銘柄の保有や、
+/// 作らない銘柄リストの均等保有を書くと、バックテストで初めて失敗するため）。
+pub fn check_benchmarks(plan: &SetupPlan) -> Result<()> {
+    for b in &plan.benchmarks {
+        let ok = if let Some(a) = b.strip_prefix("hold:") {
+            plan.assets.iter().any(|x| x.eq_ignore_ascii_case(a))
+        } else if let Some(w) = b.strip_prefix("equal_weight:") {
+            w == plan.watchlist
+        } else {
+            b == "cash"
+        };
+        if !ok {
+            return Err(Error::Invalid(format!(
+                "比較基準 {b} は使えません（hold:<選んだ銘柄>・equal_weight:{}・cash から選んでください）",
+                plan.watchlist
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 公開 API で取得した売買ペアのうち、銘柄 `asset` の JPY 建てのペア。
+pub fn pair_for<'a>(api: &'a ApiConditions, asset: &str) -> Option<&'a str> {
+    api.pairs
+        .iter()
+        .find(|p| p.base.eq_ignore_ascii_case(asset))
+        .map(|p| p.pair.as_str())
+}
+
+/// 初回セットアップの結果。
+#[derive(Debug)]
+pub struct SetupReport {
+    pub sync: SyncReport,
+    /// 銘柄リストに加えた銘柄の数。
+    pub watchlist_added: usize,
+    /// 売買ペアごとに保存したローソク足の本数。
+    pub candles: Vec<(String, usize)>,
+    /// 取得した期間の終わり（今日の JST 0 時。形成中の足は取得しない）。
+    pub to: Timestamp,
+}
+
+/// 初回セットアップを行う。`api` は `plan.exchange` の公開 API から取得した条件、`candles` は
+/// 同じ取引所のローソク足の取得元。`now` は条件を確かめた時刻として記録する。
+///
+/// 条件の登録と銘柄リストの作成を先に確定し、その後にローソク足を取得する。ローソク足の取得に
+/// 失敗しても、やり直せば同じ結果になる（条件の登録・銘柄リスト・足の保存は、重ねても重複しない）。
+pub fn run(
+    conn: &Connection,
+    api: &ApiConditions,
+    candles: &dyn CandleSource,
+    plan: &SetupPlan,
+    now: Timestamp,
+) -> Result<SetupReport> {
+    if api.exchange != plan.exchange || candles.exchange() != plan.exchange {
+        return Err(Error::Invalid(format!(
+            "取引所が合いません（指定 {}、公開 API {}、ローソク足 {}）",
+            plan.exchange,
+            api.exchange,
+            candles.exchange()
+        )));
+    }
+    check_benchmarks(plan)?;
+    let to = now.jst_day_start();
+    let range = TimeRange::new(plan.since, to).map_err(|_| {
+        Error::Invalid(format!(
+            "開始日 {} は、今日（{}）より前の日にしてください",
+            plan.since.to_jst_date(),
+            to.to_jst_date()
+        ))
+    })?;
+    let mut pairs = Vec::new();
+    for a in &plan.assets {
+        let pair = pair_for(api, a).ok_or_else(|| {
+            Error::NotFound(format!(
+                "{} の公開 API に、{a} の JPY 建ての売買ペアがありません",
+                plan.exchange
+            ))
+        })?;
+        pairs.push(pair.to_string());
+    }
+    let opts = sync::SyncOptions {
+        register: true,
+        pairs: Some(pairs.clone()),
+        since: Some(plan.since),
+        ..sync::SyncOptions::default()
+    };
+    let report = sync::apply(conn, api, now, &opts)?;
+    // 売買できない状態などで登録しなかったペアがあれば、銘柄リストに入れる前に止める
+    for (a, pair) in plan.assets.iter().zip(&pairs) {
+        let registered: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM instruments WHERE exchange = ?1 AND pair = ?2",
+            rusqlite::params![plan.exchange, pair],
+            |r| r.get(0),
+        )?;
+        if !registered {
+            return Err(Error::Invalid(format!(
+                "{a}（{pair}）を登録できませんでした: {}",
+                report.skipped.join("、")
+            )));
+        }
+    }
+    let watchlist_added = sync::add_to_watchlist(conn, &plan.watchlist, &plan.assets)?;
+    let source = format!("{}_public", plan.exchange);
+    let mut saved = Vec::new();
+    for pair in &pairs {
+        let got = candles.fetch(pair, INTERVAL, range)?;
+        let n = upsert_candles(conn, &plan.exchange, pair, INTERVAL, &got, &source, now)?;
+        saved.push((pair.clone(), n));
+    }
+    Ok(SetupReport {
+        sync: report,
+        watchlist_added,
+        candles: saved,
+        to,
+    })
+}
+
+/// 実行設定ファイル（`backtest --config` に渡す TOML）の中身を作る。期間は `plan.since` から `to` まで。
+pub fn run_config_toml(plan: &SetupPlan, to: Timestamp) -> String {
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let benchmarks: Vec<String> = plan.benchmarks.iter().map(|b| quote(b)).collect();
+    format!(
+        r#"# crypto-analyzer setup で作った実行設定（{made}）。
+#
+#   crypto-analyzer backtest --config <このファイル>
+#
+# 戦略は「保有し続ける」（hold）で、比較の起点にするためのもの。ほかの戦略を試すときは
+# examples/run.*.example.toml を参照して [strategy] を書き換える（本ツールは戦略を推奨しない）。
+
+[run]
+exchange = {exchange}
+interval = "{interval}"
+from = "{from}"          # 判断時刻の範囲。YYYY-MM-DD は JST の 0 時
+to = "{to}"
+watchlist = {watchlist}
+initial_jpy = "{initial}"
+benchmarks = [{benchmarks}]   # hold:BTC は常に含まれる
+
+[strategy]
+name = "hold"
+asset = {asset}
+
+[fees]
+mode = "historical"          # fee_schedules の履歴どおり
+
+# スプレッドと滑りの見積もり。値は動作確認用の例で、book-stats で記録した板から見積もり直せる。
+[exec_model]
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"
+"#,
+        made = to.to_jst_date(),
+        exchange = quote(&plan.exchange),
+        interval = INTERVAL.as_str(),
+        from = plan.since.to_jst_date(),
+        to = to.to_jst_date(),
+        watchlist = quote(&plan.watchlist),
+        initial = fmt_dec(plan.initial_jpy),
+        benchmarks = benchmarks.join(", "),
+        asset = quote(&plan.assets[0]),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Catalog;
+    use crate::config::RunFile;
+    use crate::domain::time::DAY_MS;
+    use crate::domain::{Candle, dec};
+    use crate::engine::run_backtest;
+    use crate::storage::Db;
+
+    fn t(s: &str) -> Timestamp {
+        Timestamp::parse(s).unwrap()
+    }
+
+    fn bitbank() -> ApiConditions {
+        ApiConditions {
+            exchange: "bitbank".into(),
+            name: "bitbank".into(),
+            source_url: sync::BITBANK_PAIRS_URL.into(),
+            pairs: sync::parse_bitbank_pairs(include_str!(
+                "../tests/fixtures/bitbank_spot_pairs.json"
+            ))
+            .unwrap(),
+        }
+    }
+
+    /// 日足を、範囲の中で 1 日 1 本返す取得元（価格は日ごとに少しずつ上がる）。
+    struct FakeCandles;
+
+    impl CandleSource for FakeCandles {
+        fn exchange(&self) -> &str {
+            "bitbank"
+        }
+        fn fetch(&self, pair: &str, interval: Interval, range: TimeRange) -> Result<Vec<Candle>> {
+            assert_eq!(interval, Interval::Day1);
+            let base = if pair == "btc_jpy" {
+                10_000_000
+            } else {
+                500_000
+            };
+            let mut out = Vec::new();
+            let mut ts = range.from;
+            let mut i = 0i64;
+            while ts < range.to {
+                let p = Decimal::from(base + i * 1000);
+                out.push(Candle {
+                    open_time: ts,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: Decimal::ONE,
+                });
+                ts = ts.plus_ms(DAY_MS);
+                i += 1;
+            }
+            Ok(out)
+        }
+    }
+
+    fn plan(assets: &[&str]) -> SetupPlan {
+        let assets: Vec<String> = assets.iter().map(|s| s.to_string()).collect();
+        let p = SetupPlan::new(
+            "bitbank",
+            &assets,
+            "main",
+            Vec::new(),
+            t("2026-01-01"),
+            dec("50000"),
+        )
+        .unwrap();
+        SetupPlan {
+            benchmarks: default_benchmarks(&p.assets, &p.watchlist),
+            ..p
+        }
+    }
+
+    #[test]
+    fn plan_always_includes_btc_and_dedups() {
+        let p = plan(&["eth", "ETH", " "]);
+        assert_eq!(p.assets, ["BTC", "ETH"]);
+        assert_eq!(p.benchmarks, ["hold:ETH", "equal_weight:main", "cash"]);
+        assert_eq!(plan(&[]).benchmarks, ["cash"]);
+        assert!(SetupPlan::new("bitbank", &[], "", vec![], t("2026-01-01"), dec("1")).is_err());
+        assert!(SetupPlan::new("bitbank", &[], "m", vec![], t("2026-01-01"), dec("0")).is_err());
+    }
+
+    #[test]
+    fn jst_day_start_and_date() {
+        let now = t("2026-03-01T08:30:00+09:00");
+        assert_eq!(now.jst_day_start(), t("2026-03-01"));
+        assert_eq!(
+            t("2026-03-01T23:59:00+09:00").jst_day_start(),
+            t("2026-03-01")
+        );
+        assert_eq!(now.to_jst_date(), "2026-03-01");
+    }
+
+    #[test]
+    fn setup_makes_a_database_ready_for_a_backtest() {
+        let db = Db::open_in_memory().unwrap();
+        let p = plan(&["ETH"]);
+        let now = t("2026-03-01T08:30:00+09:00");
+        let r = run(db.conn(), &bitbank(), &FakeCandles, &p, now).unwrap();
+        assert_eq!(r.sync.instruments, 2);
+        assert_eq!(r.watchlist_added, 2);
+        // 2026-01-01 から今日（2026-03-01）の前日まで。形成中の今日の足は取らない
+        assert_eq!(
+            r.candles,
+            [("btc_jpy".to_string(), 59), ("eth_jpy".to_string(), 59)]
+        );
+        assert_eq!(r.to, t("2026-03-01"));
+
+        // 作った実行設定で、そのままバックテストを実行できる
+        let text = run_config_toml(&p, r.to);
+        let file = RunFile::parse(&text).unwrap();
+        let cfg = file.to_run_config(None).unwrap();
+        let mut strategy = file.build_strategy().unwrap();
+        let catalog = Catalog::load(db.conn()).unwrap();
+        let res = run_backtest(&db, &catalog, strategy.as_mut(), &cfg).unwrap();
+        assert!(res.ticks > 0);
+
+        // やり直しても重複しない
+        let r2 = run(db.conn(), &bitbank(), &FakeCandles, &p, now).unwrap();
+        assert_eq!(r2.watchlist_added, 0);
+        assert!(r2.sync.added.is_empty());
+    }
+
+    #[test]
+    fn setup_rejects_unknown_assets_and_bad_dates() {
+        let db = Db::open_in_memory().unwrap();
+        let e = run(
+            db.conn(),
+            &bitbank(),
+            &FakeCandles,
+            &plan(&["DOGE"]),
+            t("2026-03-01"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("DOGE"), "{e}");
+        let p = SetupPlan {
+            since: t("2026-03-01"),
+            ..plan(&[])
+        };
+        let e = run(
+            db.conn(),
+            &bitbank(),
+            &FakeCandles,
+            &p,
+            t("2026-03-01T10:00:00+09:00"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("今日"), "{e}");
+        for bad in ["hold:XRP", "equal_weight:other", "dca:first_day"] {
+            let p = SetupPlan {
+                benchmarks: vec![bad.into()],
+                ..plan(&["ETH"])
+            };
+            assert!(
+                run(db.conn(), &bitbank(), &FakeCandles, &p, t("2026-03-01")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}

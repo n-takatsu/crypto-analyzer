@@ -14,6 +14,7 @@ pub mod market_data;
 pub mod portfolio;
 pub mod recorder;
 pub mod report;
+pub mod setup;
 pub mod storage;
 pub mod strategy;
 

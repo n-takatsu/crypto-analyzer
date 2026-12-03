@@ -1,7 +1,8 @@
 # 使い方（検証を深める）
 
-[README の「はじめかた」](../README.md#はじめかた)で、最初のバックテストを動かした後の手順です。どの節も、条件ファイルの取り込みとローソク足の取得を済ませてある前提です。
+[README の「はじめかた」](../README.md#はじめかた)で、最初のバックテストを動かした後の手順です。どの節も、条件の登録とローソク足の取得を済ませてある前提です。
 
+- [初回の手順を個別のコマンドで行う](#初回の手順を個別のコマンドで行う)
 - [手数料の履歴を補う](#手数料の履歴を補う)
 - [パラメータの総当たり](#パラメータの総当たり)
 - [評価分析（ウォークフォワード）](#評価分析ウォークフォワード)
@@ -14,6 +15,56 @@
 - [不要な実行の記録を消す](#不要な実行の記録を消す)
 
 デモ運用は [運用](operations.md) を参照してください。
+
+## 初回の手順を個別のコマンドで行う
+
+README の `setup` が行うことを、1 つずつコマンドで行う手順です。日足以外の間隔を使うとき、条件ファイルから登録するときなどに使います。
+
+### データベースを作る
+
+既定の場所は `data/crypto-analyzer.db` です（`--db` で変えられます）。
+
+```bash
+target/release/crypto-analyzer db init
+```
+
+### 取引所の条件を登録する
+
+- ローソク足を取得するより先に、取引所と売買ペアを登録します。
+- `catalog sync` で、取引所の公開 API から売買ペア・最小注文数量・現在の手数料を取得して登録します。API キーは要りません。
+- 公開 API で分かるのは現在の手数料だけです。過去の期間を検証するには、`--since` で「この日から手数料は変わっていない」とみなす日を指定します。指定した日から今までは「確かめていない期間」として記録され、バックテストの前に知らせます。改定の履歴を正確に入れるときは、条件ファイルで足します（[使い方](#手数料の履歴を補う)）。
+- `--watchlist` と `--asset` で、検証する銘柄のリストを作ります。どの銘柄を入れるかは利用者が決めます。
+
+```bash
+target/release/crypto-analyzer catalog sync --exchange bitbank --pair btc_jpy --pair eth_jpy \
+  --since 2023-01-01 --watchlist main --asset BTC --asset ETH
+```
+
+### ローソク足を取得する
+
+- 検証したい期間を決めて取得します。公開 API を使うので、API キーは要りません。
+- 銘柄リスト `main` の ETH も判断の対象にするなら、`eth_jpy` も取得します。足のない銘柄は判断から外れます。設定例の比較基準 `hold:ETH`・`equal_weight:main` も ETH の足を使います。
+
+```bash
+target/release/crypto-analyzer fetch --pair btc_jpy --interval 1day --from 2023-01-01 --to 2025-01-01
+target/release/crypto-analyzer fetch --pair eth_jpy --interval 1day --from 2023-01-01 --to 2025-01-01
+```
+
+CSV から取り込むこともできます。
+
+```bash
+target/release/crypto-analyzer import-csv --exchange bitbank --pair btc_jpy --interval 1day btc_jpy.csv
+```
+
+### 実行設定を用意して、バックテストを実行する
+
+- 設定例をコピーし（`*.local.toml` は `.gitignore` 済み）、`[run]` の `from`・`to` を、ローソク足を取得した期間の中にします。
+- 実行の前に、手数料の行がない期間と、確かめていない期間があれば警告します。行がない期間の手数料を使うと、「…時点で有効な手数料（fee_schedules）」が見つからないというエラーで止まります。その場合は [手数料の履歴を補う](#手数料の履歴を補う) の手順で行を足します。
+
+```bash
+cp examples/run.hold_btc.example.toml run.local.toml
+target/release/crypto-analyzer backtest --config run.local.toml
+```
 
 ## 手数料の履歴を補う
 
