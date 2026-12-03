@@ -1625,8 +1625,9 @@ fn ask(yes: bool, question: &str, default: &str) -> Result<String> {
     Ok(if line.is_empty() { default } else { line }.to_string())
 }
 
+/// カンマ区切りの答えを分ける（空白では分けない。名前の中の空白を残すため）。
 fn split_list(s: &str) -> Vec<String> {
-    s.split([',', ' ', '、'])
+    s.split([',', '、'])
         .map(str::trim)
         .filter(|x| !x.is_empty())
         .map(str::to_string)
@@ -1638,7 +1639,17 @@ fn split_list(s: &str) -> Vec<String> {
 fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
     use crypto_analyzer::setup;
 
+    // 実行設定ファイルの書き出し先がデータベースと同じなら、--force でも断る（データベースを壊さないように）
+    let same_db = same_target(&a.out, db_path)
+        || matches!((a.out.canonicalize(), db_path.canonicalize()), (Ok(x), Ok(y)) if x == y);
+    if same_db {
+        bail!(
+            "実行設定ファイルの書き出し先 {} は、データベースと同じファイルです。--out で別の名前を指定してください",
+            a.out.display()
+        );
+    }
     // 実行設定ファイルを上書きするかは、公開 API に問い合わせる前に決める
+    let mut overwrite = a.force;
     if a.out.exists() && !a.force {
         if a.yes {
             bail!(
@@ -1657,6 +1668,7 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
         if !answer.eq_ignore_ascii_case("y") {
             bail!("止めました（別の名前にするなら --out で指定してください）");
         }
+        overwrite = true;
     }
     println!("初回セットアップを始めます。[ ] の中は既定値で、何も入れずに Enter で使います。");
     let exchange = match a.exchange {
@@ -1712,12 +1724,18 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
         parse_dec(&initial).with_context(|| format!("元手を数として読めません: {initial}"))?,
     )?;
     plan.benchmarks = if a.benchmarks.is_empty() {
-        let d = setup::default_benchmarks(&plan.assets, &plan.watchlist).join(", ");
-        split_list(&ask(
+        let defaults = setup::default_benchmarks(&plan.assets, &plan.watchlist);
+        let d = defaults.join(", ");
+        let answer = ask(
             a.yes,
             "比較基準（カンマ区切り。hold:BTC は常に含まれます。hold:<銘柄>・equal_weight:<銘柄リスト>・cash）",
             &d,
-        )?)
+        )?;
+        if answer == d {
+            defaults
+        } else {
+            split_list(&answer)
+        }
     } else {
         a.benchmarks
     };
@@ -1762,8 +1780,22 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
             r.to.to_jst_date()
         );
     }
-    std::fs::write(&a.out, setup::run_config_toml(&plan, r.to))
-        .with_context(|| format!("{} を書けません", a.out.display()))?;
+    if !r.fee_problems.is_empty() {
+        println!("\n期間の中に、手数料を当てられない期間があります:");
+        for line in &r.fee_problems {
+            println!("  {line}");
+        }
+        bail!(
+            "このままではバックテストが止まるため、実行設定ファイルは作りませんでした。docs/usage.md の「手数料の履歴を補う」の手順で、ペアを書いた行を条件ファイルで足して取り込んでから、setup をやり直してください（登録した条件と取得した足は残っていて、やり直しても重複しません）"
+        );
+    }
+    let text = setup::run_config_toml(&plan, r.to);
+    if overwrite {
+        replace_file(&a.out, text.as_bytes())?;
+    } else {
+        // 問い合わせている間にほかで作られたファイルも上書きしない
+        publish_new_file(&a.out, text.as_bytes())?;
+    }
     println!(
         "実行設定 {} を作りました（戦略は「保有し続ける」。ほかの戦略は examples/run.*.example.toml を参照して書き換えます）",
         a.out.display()
@@ -1975,6 +2007,39 @@ fn same_target(a: &std::path::Path, b: &std::path::Path) -> bool {
         (Some(x), Some(y)) => x == y,
         _ => a == b,
     }
+}
+
+/// 中身を同じフォルダーの一時ファイルに書き終えてから、`path` を置き換える（上書きを確かめた後に使う）。
+/// 途中で失敗しても、`path` に書きかけのファイルを残さない。
+fn replace_file(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} はファイル名ではありません", path.display()))?;
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let mut f =
+        File::create_new(&tmp).with_context(|| format!("{} を作成できません", tmp.display()))?;
+    let result = (|| -> anyhow::Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    drop(f);
+    let result = result.and_then(|()| {
+        std::fs::rename(&tmp, path).with_context(|| format!("{} を書けません", path.display()))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// 中身を同じフォルダーの一時ファイルに書き終えてから、`path` として公開する（既にあれば上書きしない）。

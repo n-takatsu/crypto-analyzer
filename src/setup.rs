@@ -11,10 +11,11 @@
 use rusqlite::Connection;
 use rust_decimal::Decimal;
 
-use crate::catalog::sync::{self, ApiConditions, SyncReport};
+use crate::catalog::Catalog;
+use crate::catalog::sync::{self, ApiConditions, ApiPair, SyncReport};
 use crate::domain::{Interval, TimeRange, Timestamp, fmt_dec};
 use crate::market_data::CandleSource;
-use crate::storage::candles::upsert_candles;
+use crate::storage::candles::store_refreshed_candles;
 use crate::{Error, Result};
 
 /// 比較基準 `hold:BTC` は常に含まれるので、BTC は必ず登録する。
@@ -113,11 +114,31 @@ pub fn check_benchmarks(plan: &SetupPlan) -> Result<()> {
 }
 
 /// 公開 API で取得した売買ペアのうち、銘柄 `asset` の JPY 建てのペア。
-pub fn pair_for<'a>(api: &'a ApiConditions, asset: &str) -> Option<&'a str> {
+pub fn pair_for<'a>(api: &'a ApiConditions, asset: &str) -> Option<&'a ApiPair> {
     api.pairs
         .iter()
         .find(|p| p.base.eq_ignore_ascii_case(asset))
-        .map(|p| p.pair.as_str())
+}
+
+/// 銘柄リスト `name` の、今入っている銘柄（なければ `None`）。
+fn watchlist_members(conn: &Connection, name: &str) -> Result<Option<Vec<String>>> {
+    use rusqlite::OptionalExtension;
+    let id: Option<i64> = conn
+        .query_row(
+            "SELECT watchlist_id FROM watchlists WHERE name = ?1",
+            [name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else { return Ok(None) };
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT asset FROM watchlist_members
+         WHERE watchlist_id = ?1 AND removed_at IS NULL ORDER BY asset",
+    )?;
+    let members = stmt
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(Some(members))
 }
 
 /// 初回セットアップの結果。
@@ -130,6 +151,9 @@ pub struct SetupReport {
     pub candles: Vec<(String, usize)>,
     /// 取得した期間の終わり（今日の JST 0 時。形成中の足は取得しない）。
     pub to: Timestamp,
+    /// 期間の中で、手数料を当てられない期間（行がない期間と、改定日が分からない期間）。
+    /// 空でなければ、そのままではバックテストが止まる。
+    pub fee_problems: Vec<String>,
 }
 
 /// 初回セットアップを行う。`api` は `plan.exchange` の公開 API から取得した条件、`candles` は
@@ -163,13 +187,37 @@ pub fn run(
     })?;
     let mut pairs = Vec::new();
     for a in &plan.assets {
-        let pair = pair_for(api, a).ok_or_else(|| {
+        let p = pair_for(api, a).ok_or_else(|| {
             Error::NotFound(format!(
                 "{} の公開 API に、{a} の JPY 建ての売買ペアがありません",
                 plan.exchange
             ))
         })?;
-        pairs.push(pair.to_string());
+        // 登録済みのデータベースでも、今売買できないペアは選ばせない（新しいデータベースと同じ扱い）
+        if !p.enabled {
+            return Err(Error::Invalid(format!(
+                "{a}（{}）は、{} で今は売買できない状態です",
+                p.pair, plan.exchange
+            )));
+        }
+        pairs.push(p.pair.clone());
+    }
+    // 既にある銘柄リストに別の銘柄が入っていれば、均等保有の比較基準に取得しない銘柄が混ざるので止める
+    if let Some(members) = watchlist_members(conn, &plan.watchlist)? {
+        let mut want = plan.assets.clone();
+        want.sort();
+        if members != want {
+            return Err(Error::Invalid(format!(
+                "銘柄リスト {} はすでにあり、選んだ銘柄（{}）と違う銘柄（{}）が入っています。別の名前を指定してください",
+                plan.watchlist,
+                plan.assets.join(", "),
+                if members.is_empty() {
+                    "なし".to_string()
+                } else {
+                    members.join(", ")
+                }
+            )));
+        }
     }
     let opts = sync::SyncOptions {
         register: true,
@@ -193,24 +241,53 @@ pub fn run(
         }
     }
     let watchlist_added = sync::add_to_watchlist(conn, &plan.watchlist, &plan.assets)?;
+    // 足をすべて取得してから、1 つのトランザクションで保存する。確定した足だけを保存し（取引所の日足の
+    // 区切りが JST の 0 時でなくても、形成中の足を残さない）、ほかの保存元の確定した足（import-csv で
+    // 取り込んだ足など）は置き換えない
     let source = format!("{}_public", plan.exchange);
-    let mut saved = Vec::new();
+    let mut batch = Vec::new();
     for pair in &pairs {
-        let got = candles.fetch(pair, INTERVAL, range)?;
-        let n = upsert_candles(conn, &plan.exchange, pair, INTERVAL, &got, &source, now)?;
-        saved.push((pair.clone(), n));
+        let mut got = candles.fetch(pair, INTERVAL, range)?;
+        got.retain(|c| c.close_time(INTERVAL) <= now);
+        batch.push((pair.clone(), got));
+    }
+    store_refreshed_candles(conn, &plan.exchange, INTERVAL, &batch, &source, now)?;
+    let saved = batch.iter().map(|(p, c)| (p.clone(), c.len())).collect();
+
+    // 期間の中で手数料を当てられない時点があれば知らせる（行は自動では補わない）
+    let catalog = Catalog::load(conn)?;
+    let mut fee_problems = Vec::new();
+    for pair in &pairs {
+        for (f, t) in catalog.missing_fee_periods(&plan.exchange, pair, plan.since, to) {
+            fee_problems.push(format!(
+                "{pair}: 手数料の行がない期間 {}〜{}",
+                f.to_jst_string(),
+                t.to_jst_string()
+            ));
+        }
+        for u in catalog.unverified_fee_periods(Some(&plan.exchange), Some(pair), plan.since, to) {
+            if u.blocks() {
+                fee_problems.push(format!(
+                    "{pair}: 手数料の改定日が分からない期間 {}〜{}",
+                    u.from.to_jst_string(),
+                    u.to.to_jst_string()
+                ));
+            }
+        }
     }
     Ok(SetupReport {
         sync: report,
         watchlist_added,
         candles: saved,
         to,
+        fee_problems,
     })
 }
 
 /// 実行設定ファイル（`backtest --config` に渡す TOML）の中身を作る。期間は `plan.since` から `to` まで。
 pub fn run_config_toml(plan: &SetupPlan, to: Timestamp) -> String {
-    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    // TOML の文字列として書く（引用符・逆斜線・改行・制御文字も読み戻せるように）
+    let quote = |s: &str| toml::Value::String(s.to_string()).to_string();
     let benchmarks: Vec<String> = plan.benchmarks.iter().map(|b| quote(b)).collect();
     format!(
         r#"# crypto-analyzer setup で作った実行設定（{made}）。
@@ -380,6 +457,162 @@ mod tests {
         let r2 = run(db.conn(), &bitbank(), &FakeCandles, &p, now).unwrap();
         assert_eq!(r2.watchlist_added, 0);
         assert!(r2.sync.added.is_empty());
+    }
+
+    /// 日足の区切りが JST の 9 時（UTC の 0 時）の取得元。最後の足は、今日の 9 時に確定する。
+    struct UtcDayCandles;
+
+    impl CandleSource for UtcDayCandles {
+        fn exchange(&self) -> &str {
+            "bitbank"
+        }
+        fn fetch(&self, pair: &str, interval: Interval, range: TimeRange) -> Result<Vec<Candle>> {
+            let shifted = TimeRange::new(
+                range.from.plus_ms(9 * 3_600_000),
+                range.to.plus_ms(9 * 3_600_000),
+            )?;
+            let mut v = FakeCandles.fetch(pair, interval, shifted)?;
+            v.retain(|c| range.contains(c.open_time));
+            Ok(v)
+        }
+    }
+
+    #[test]
+    fn only_closed_candles_are_saved_and_other_sources_are_kept() {
+        let db = Db::open_in_memory().unwrap();
+        // 先に CSV で取り込んだ確定済みの足
+        db.conn()
+            .execute_batch(
+                "INSERT INTO exchanges (exchange, name) VALUES ('bitbank', 'bitbank');
+                 INSERT INTO assets (asset) VALUES ('BTC');
+                 INSERT INTO instruments (exchange, pair, base) VALUES ('bitbank', 'btc_jpy', 'BTC');",
+            )
+            .unwrap();
+        let csv = Candle {
+            open_time: t("2026-01-10T09:00:00+09:00"),
+            open: dec("1"),
+            high: dec("1"),
+            low: dec("1"),
+            close: dec("1"),
+            volume: dec("1"),
+        };
+        crate::storage::candles::upsert_candles(
+            db.conn(),
+            "bitbank",
+            "btc_jpy",
+            Interval::Day1,
+            std::slice::from_ref(&csv),
+            "csv",
+            t("2026-02-01"),
+        )
+        .unwrap();
+        // 今は 8 時半なので、昨日の 9 時に始まった足はまだ形成中
+        let now = t("2026-03-01T08:30:00+09:00");
+        let r = run(db.conn(), &bitbank(), &UtcDayCandles, &plan(&[]), now).unwrap();
+        let last: i64 = db
+            .conn()
+            .query_row(
+                "SELECT MAX(open_time) FROM candles WHERE pair = 'btc_jpy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(Timestamp(last), t("2026-02-27T09:00:00+09:00"));
+        assert_eq!(r.candles, [("btc_jpy".to_string(), 58)]);
+        let source: String = db
+            .conn()
+            .query_row(
+                "SELECT source FROM candles WHERE pair = 'btc_jpy' AND open_time = ?1",
+                [csv.open_time.ms()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(source, "csv");
+    }
+
+    #[test]
+    fn fee_gaps_in_the_period_are_reported() {
+        let db = Db::open_in_memory().unwrap();
+        // 開始日より後から始まる行がすでにある（--since では既存の行を覆わない）
+        crate::catalog::import::import_str(
+            db.conn(),
+            r#"
+[[exchanges]]
+exchange = "bitbank"
+name = "bitbank"
+[[assets]]
+asset = "BTC"
+[[instruments]]
+exchange = "bitbank"
+pair = "btc_jpy"
+base = "BTC"
+[[fee_schedules]]
+exchange = "bitbank"
+pair = "btc_jpy"
+effective_from = "2026-02-01"
+maker_rate = "0"
+taker_rate = "0.001"
+"#,
+        )
+        .unwrap();
+        let r = run(
+            db.conn(),
+            &bitbank(),
+            &FakeCandles,
+            &plan(&[]),
+            t("2026-03-01T10:00:00+09:00"),
+        )
+        .unwrap();
+        assert_eq!(r.fee_problems.len(), 1, "{:?}", r.fee_problems);
+        assert!(r.fee_problems[0].contains("btc_jpy"));
+    }
+
+    #[test]
+    fn an_existing_watchlist_with_other_assets_is_rejected() {
+        let db = Db::open_in_memory().unwrap();
+        let now = t("2026-03-01T10:00:00+09:00");
+        run(db.conn(), &bitbank(), &FakeCandles, &plan(&["ETH"]), now).unwrap();
+        // 同じ銘柄ならやり直せる。違う銘柄なら、均等保有に取得しない銘柄が混ざるので止める
+        run(db.conn(), &bitbank(), &FakeCandles, &plan(&["eth"]), now).unwrap();
+        let e = run(db.conn(), &bitbank(), &FakeCandles, &plan(&[]), now)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("main"), "{e}");
+    }
+
+    #[test]
+    fn a_disabled_pair_is_rejected_even_if_registered() {
+        let db = Db::open_in_memory().unwrap();
+        let now = t("2026-03-01T10:00:00+09:00");
+        run(db.conn(), &bitbank(), &FakeCandles, &plan(&["ETH"]), now).unwrap();
+        let mut api = bitbank();
+        for p in &mut api.pairs {
+            if p.pair == "eth_jpy" {
+                p.enabled = false;
+            }
+        }
+        let e = run(db.conn(), &api, &FakeCandles, &plan(&["ETH"]), now)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("eth_jpy"), "{e}");
+    }
+
+    #[test]
+    fn names_are_written_as_toml_strings() {
+        let name = "long term \"a\"\\b\nc";
+        let p = SetupPlan {
+            watchlist: name.into(),
+            benchmarks: vec![format!("equal_weight:{name}"), "cash".into()],
+            ..plan(&[])
+        };
+        let text = run_config_toml(&p, t("2026-03-01"));
+        let v: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(v["run"]["watchlist"].as_str(), Some(name));
+        assert_eq!(
+            v["run"]["benchmarks"][0].as_str(),
+            Some(format!("equal_weight:{name}").as_str())
+        );
+        assert!(check_benchmarks(&p).is_ok());
     }
 
     #[test]
