@@ -276,9 +276,12 @@ fn fee_rows_for<'a>(
 
 /// 確かめられていない期間を読み、`changed` の期間が補われたかを決める。
 ///
-/// 補ったとみなすのは、期間を記録した後に足された行（ID が記録した時点の最大値より大きい行）のうち、
-/// 適用開始が期間の中にあり、その時刻に `fee_at` が実際に選ぶ行があるとき（ペア個別の行に覆われた
-/// 取引所全体の行や、記録した時点ですでにあった行では補わない。PR #52 のレビュー）。
+/// 補ったとみなすのは、次のどちらかのとき（PR #52 のレビュー）。
+/// - 期間を記録した後に足された行（ID が記録した時点の最大値より大きい行）のうち、適用開始が期間の中に
+///   あり、その時刻に `fee_at` が実際に選ぶ行があるとき（ペア個別の行に覆われた取引所全体の行や、
+///   記録した時点ですでにあった行では補わない）
+/// - 期間の始まりに `fee_at` が選ぶ行の料率が、記録した旧料率と違うとき（期間の始まりから改定後だった
+///   として、その行を直したか、同じ時刻から始まる行を足した）
 fn load_unverified_fees(
     conn: &Connection,
     fees: &HashMap<ExchangeId, Vec<Period<FeeRow>>>,
@@ -316,6 +319,7 @@ fn load_unverified_fees(
         let (exchange, pair, kind, from, to, detected, [om, ot, nm, nt], max_id) = row?;
         let (from, to) = (Timestamp(from), Timestamp(to));
         let changed = kind == "changed";
+        let (old, new) = (pair_of(om, ot)?, pair_of(nm, nt)?);
         let rows = fees.get(&exchange).map(Vec::as_slice).unwrap_or(&[]);
         let resolved = changed
             && fee_rows_for(rows, &pair).any(|p| {
@@ -323,7 +327,10 @@ fn load_unverified_fees(
                     && from < p.from
                     && p.from < to
                     && select_fee(rows, &pair, p.from).map(|s| s.value.id) == Some(p.value.id)
-            });
+            })
+            || changed
+                && old.is_some()
+                && select_fee(rows, &pair, from).map(|s| (s.value.maker, s.value.taker)) != old;
         out.push(UnverifiedFeePeriod {
             exchange,
             pair,
@@ -331,8 +338,8 @@ fn load_unverified_fees(
             from,
             to,
             detected_at: Timestamp(detected),
-            old: pair_of(om, ot)?,
-            new: pair_of(nm, nt)?,
+            old,
+            new,
             resolved,
         });
     }
@@ -340,8 +347,18 @@ fn load_unverified_fees(
 }
 
 impl Catalog {
-    /// DB から条件をすべて読み込む。
+    /// DB から条件をすべて読み込む。すべての表を 1 つの読み取りのスナップショットで読む（途中で
+    /// `catalog sync` が書き込んでも、改定期間と新しい行の片方だけを読まないように。PR #52 のレビュー）。
+    /// 呼び出し側のトランザクションの中でも使えるように、セーブポイントにする。
     pub fn load(conn: &Connection) -> Result<Self> {
+        conn.execute_batch("SAVEPOINT catalog_load")?;
+        let result = Self::load_tables(conn);
+        // 読むだけなので、成否にかかわらず解放する
+        conn.execute_batch("RELEASE catalog_load")?;
+        result
+    }
+
+    fn load_tables(conn: &Connection) -> Result<Self> {
         let mut c = Catalog::default();
 
         let mut stmt =

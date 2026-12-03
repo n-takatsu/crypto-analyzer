@@ -43,6 +43,7 @@ target/release/crypto-analyzer catalog gaps --exchange bitbank --pair btc_jpy --
 - `catalog sync` が登録した行はペアごとの行です。ペア名（`pair`）のない行は、その時点を覆うペアごとの行がないときにしか使われないので、`catalog sync` の行を直したり、改定日を補ったりするには、必ず `pair = "btc_jpy"` のようにペアを書きます。
   - `catalog sync` が登録した料率そのものを直すときは、既存の行と同じ `effective_from` で書くと、その行を置き換えます。
   - 改定日が分からない期間（`catalog gaps` に出る「改定」の期間）は、その期間の中の改定日から始まる、ペアを書いた行を足すと、補ったとみなして止めなくなります。
+  - 改定日が期間の始まりと同じだった（期間の始まりから、もう改定後の料率だった）ときは、期間の始まりから始まる行の料率を、改定後の料率に直します（既存の行と同じ `effective_from` で書けば置き換わります）。これでも補ったとみなします。
 
 ```bash
 cp examples/catalog.bitbank.template.toml catalog/bitbank.toml

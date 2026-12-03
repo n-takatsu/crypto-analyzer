@@ -419,14 +419,15 @@ pub fn apply(
             continue;
         };
         let cur = current_fee(&tx, ex, &p.pair, now)?;
-        let prev: Option<(i64, i64)> = tx
+        let prev: Option<(i64, i64, String, String)> = tx
             .query_row(
-                "SELECT fee_schedule_id, checked_at FROM fee_checks WHERE exchange = ?1 AND pair = ?2",
+                "SELECT fee_schedule_id, checked_at, maker_rate, taker_rate FROM fee_checks
+                 WHERE exchange = ?1 AND pair = ?2",
                 params![ex, p.pair],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        if let Some((_, at)) = prev
+        if let Some((_, at, _, _)) = prev
             && at >= now.ms()
         {
             // 同じデータベースで、これより後の時刻の照合がすでに済んでいる（重なって走った照合が
@@ -438,11 +439,19 @@ pub fn apply(
             ));
             continue;
         }
+        // 今有効な行を、今と同じ料率のまま前に確かめた時刻。行の料率を同じ ID のまま直した後は、
+        // 前の照合はその料率を確かめたものではないので当てにしない（PR #52 のレビュー）
+        let mut same_prev = None;
+        if let (Some((pid, at, pm, pt)), Some((id, _, m, t))) = (&prev, cur)
+            && *pid == id
+            && (parse_dec(pm)?, parse_dec(pt)?) == (m, t)
+        {
+            same_prev = Some(*at);
+        }
         let checked_id = match cur {
             Some((id, _, m, t)) if (m, t) == fee => {
                 // 値は同じ。同じ行を前に確かめてから長く空いていれば、その間を記録する
-                if let Some((pid, at)) = prev
-                    && pid == id
+                if let Some(at) = same_prev
                     && now.ms() - at >= opts.unchecked_after_ms
                 {
                     report.periods.push(record_period(
@@ -460,12 +469,9 @@ pub fn apply(
                 id
             }
             _ => {
-                if let Some((id, from, m, t)) = cur {
+                if let Some((_, from, m, t)) = cur {
                     // 改定された。前に確かめた時刻（この行を確かめていなければ行の適用開始）から今回までのどこか
-                    let start = match prev {
-                        Some((pid, at)) if pid == id => Timestamp(at),
-                        _ => from,
-                    };
+                    let start = same_prev.map_or(from, Timestamp);
                     if start < now {
                         report.periods.push(record_period(
                             &tx,
@@ -526,10 +532,12 @@ pub fn apply(
             }
         };
         tx.execute(
-            "INSERT INTO fee_checks (exchange, pair, fee_schedule_id, checked_at) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO fee_checks (exchange, pair, fee_schedule_id, checked_at, maker_rate, taker_rate)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (exchange, pair) DO UPDATE SET fee_schedule_id = excluded.fee_schedule_id,
-               checked_at = excluded.checked_at",
-            params![ex, p.pair, checked_id, now.ms()],
+               checked_at = excluded.checked_at, maker_rate = excluded.maker_rate,
+               taker_rate = excluded.taker_rate",
+            params![ex, p.pair, checked_id, now.ms(), fmt_dec(fee.0), fmt_dec(fee.1)],
         )?;
     }
     tx.commit()?;
@@ -825,6 +833,70 @@ taker_rate = "0.0012"
         )
         .unwrap();
         assert!(!blocked(&Catalog::load(db.conn()).unwrap()));
+    }
+
+    #[test]
+    fn correcting_the_row_at_the_period_start_fills_the_period() {
+        let db = Db::open_in_memory().unwrap();
+        apply(db.conn(), &bitbank(), t("2026-01-01"), &register()).unwrap();
+        let api = with_fee(bitbank(), "btc_jpy", "-0.0002", "0.0012");
+        apply(db.conn(), &api, t("2026-03-01"), &SyncOptions::default()).unwrap();
+        // 期間の始まり（2026-01-01）から、もう改定後だった。同じ effective_from で行を直す
+        crate::catalog::import::import_str(
+            db.conn(),
+            r#"
+[[fee_schedules]]
+exchange = "bitbank"
+pair = "btc_jpy"
+effective_from = "2026-01-01"
+maker_rate = "-0.0002"
+taker_rate = "0.0012"
+"#,
+        )
+        .unwrap();
+        let c = Catalog::load(db.conn()).unwrap();
+        assert_eq!(
+            c.fee_at("bitbank", "btc_jpy", t("2026-02-01"))
+                .unwrap()
+                .taker,
+            dec("0.0012")
+        );
+    }
+
+    #[test]
+    fn a_check_of_other_rates_is_not_trusted_after_the_row_is_corrected() {
+        let db = Db::open_in_memory().unwrap();
+        apply(db.conn(), &bitbank(), t("2026-01-01"), &register()).unwrap();
+        apply(
+            db.conn(),
+            &bitbank(),
+            t("2026-01-20"),
+            &SyncOptions::default(),
+        )
+        .unwrap();
+        // 同じ行（同じ ID）の料率を直す。2026-01-20 の照合は、この料率を確かめたものではない
+        crate::catalog::import::import_str(
+            db.conn(),
+            r#"
+[[fee_schedules]]
+exchange = "bitbank"
+pair = "btc_jpy"
+effective_from = "2026-01-01"
+maker_rate = "0"
+taker_rate = "0.0015"
+"#,
+        )
+        .unwrap();
+        let r = apply(
+            db.conn(),
+            &bitbank(),
+            t("2026-03-01"),
+            &SyncOptions::default(),
+        )
+        .unwrap();
+        let p = r.periods.iter().find(|u| u.pair == "btc_jpy").unwrap();
+        assert!(p.changed);
+        assert_eq!(p.from, t("2026-01-01"));
     }
 
     #[test]

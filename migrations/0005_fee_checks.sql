@@ -9,6 +9,9 @@ CREATE TABLE IF NOT EXISTS fee_checks (
     pair            TEXT NOT NULL,
     fee_schedule_id INTEGER NOT NULL REFERENCES fee_schedules(fee_schedule_id),
     checked_at      INTEGER NOT NULL,           -- 最後に確かめた時刻（UTC ms）
+    -- 確かめた料率。条件ファイルで行の料率を同じ ID のまま直したときは、前の照合を当てにしない
+    maker_rate      TEXT NOT NULL,
+    taker_rate      TEXT NOT NULL,
     PRIMARY KEY (exchange, pair)
 );
 
