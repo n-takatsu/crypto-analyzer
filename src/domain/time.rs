@@ -54,6 +54,20 @@ impl Timestamp {
     pub fn to_utc(self) -> Option<DateTime<Utc>> {
         Utc.timestamp_millis_opt(self.0).single()
     }
+
+    /// その時刻を含む JST の日の 0 時。
+    pub fn jst_day_start(self) -> Self {
+        let offset = i64::from(JST_OFFSET_SECS) * 1000;
+        Timestamp((self.0 + offset).div_euclid(DAY_MS) * DAY_MS - offset)
+    }
+
+    /// JST の日付（`YYYY-MM-DD`。`parse` で同じ日の 0 時に戻る）。
+    pub fn to_jst_date(self) -> String {
+        match Utc.timestamp_millis_opt(self.0).single() {
+            Some(dt) => dt.with_timezone(&jst()).format("%Y-%m-%d").to_string(),
+            None => format!("{}ms", self.0),
+        }
+    }
 }
 
 fn jst() -> FixedOffset {

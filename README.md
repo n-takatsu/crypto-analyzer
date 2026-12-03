@@ -25,53 +25,36 @@
 cargo build --release
 ```
 
-### 2. データベースを作る
+### 2. 初回セットアップを行う
 
-既定の場所は `data/crypto-analyzer.db` です（`--db` で変えられます）。
+`setup` が、質問に答えて選んだ取引所・銘柄・比較基準・開始日で、次のことを続けて行います。API キーは要りません。
+
+- データベースを作る（既定の場所は `data/crypto-analyzer.db`。`--db` で変えられます）。
+- 取引所の公開 API から、売買ペア・最小注文数量・現在の手数料を取得して登録し、選んだ銘柄で銘柄リストを作る。
+- 開始日から昨日までの日足を取得する。
+- 実行設定ファイル `run.local.toml` を作る（戦略は「保有し続ける」で、比較の起点です。`*.local.toml` は `.gitignore` 済み）。
 
 ```bash
-target/release/crypto-analyzer db init
+target/release/crypto-analyzer setup
 ```
 
-### 3. 取引所の条件を登録する
+- `[ ]` の中は既定値で、何も入れずに Enter で使います。BTC は常に含まれます（比較基準 `hold:BTC` に使うため）。どの銘柄を入れるかは利用者が決めます。
+- 公開 API で分かるのは現在の手数料だけです。開始日から今まで手数料は変わっていないとみなして登録し、「確かめていない期間」として記録します（バックテストの前に知らせます）。改定の履歴を正確に入れるときは、条件ファイルで足します（[手数料の履歴を補う](docs/usage.md#手数料の履歴を補う)）。
+- 質問せずに行うときは、`--exchange`・`--asset`・`--since` などを指定して `--yes` を付けます（`setup --help`）。
+- 途中で止まっても、やり直せば続きから同じ結果になります（登録や足は重複しません）。同じ名前の銘柄リストに違う銘柄が入っているときは、別の名前を指定します。
+- 開始日から今までに手数料を当てられない期間があると（すでに登録した行が開始日より後から始まる場合など）、その期間を示して、実行設定ファイルを作らずに止まります。
+- 1 つずつコマンドで行う手順は、[初回の手順を個別のコマンドで行う](docs/usage.md#初回の手順を個別のコマンドで行う)にあります。
 
-- ローソク足を取得するより先に、取引所と売買ペアを登録します。
-- `catalog sync` で、取引所の公開 API から売買ペア・最小注文数量・現在の手数料を取得して登録します。API キーは要りません。
-- 公開 API で分かるのは現在の手数料だけです。過去の期間を検証するには、`--since` で「この日から手数料は変わっていない」とみなす日を指定します。指定した日から今までは「確かめていない期間」として記録され、バックテストの前に知らせます。改定の履歴を正確に入れるときは、条件ファイルで足します（[使い方](docs/usage.md#手数料の履歴を補う)）。
-- `--watchlist` と `--asset` で、検証する銘柄のリストを作ります。どの銘柄を入れるかは利用者が決めます。
-
-```bash
-target/release/crypto-analyzer catalog sync --exchange bitbank --pair btc_jpy --pair eth_jpy \
-  --since 2023-01-01 --watchlist main --asset BTC --asset ETH
-```
-
-### 4. ローソク足を取得する
-
-- 検証したい期間を決めて取得します。公開 API を使うので、API キーは要りません。
-- 銘柄リスト `main` の ETH も判断の対象にするなら、`eth_jpy` も取得します。足のない銘柄は判断から外れます。設定例の比較基準 `hold:ETH`・`equal_weight:main` も ETH の足を使います。
+### 3. バックテストを実行する
 
 ```bash
-target/release/crypto-analyzer fetch --pair btc_jpy --interval 1day --from 2023-01-01 --to 2025-01-01
-target/release/crypto-analyzer fetch --pair eth_jpy --interval 1day --from 2023-01-01 --to 2025-01-01
-```
-
-CSV から取り込むこともできます。
-
-```bash
-target/release/crypto-analyzer import-csv --exchange bitbank --pair btc_jpy --interval 1day btc_jpy.csv
-```
-
-### 5. バックテストを実行する
-
-- 設定例をコピーし（`*.local.toml` は `.gitignore` 済み）、`[run]` の `from`・`to` を、ローソク足を取得した期間の中にします。
-- 実行の前に、手数料の行がない期間と、確かめていない期間があれば警告します。行がない期間の手数料を使うと、「…時点で有効な手数料（fee_schedules）」が見つからないというエラーで止まります。その場合は [手数料の履歴を補う](docs/usage.md#手数料の履歴を補う) の手順で行を足します。
-
-```bash
-cp examples/run.hold_btc.example.toml run.local.toml
 target/release/crypto-analyzer backtest --config run.local.toml
 ```
 
-### 6. 結果を見る
+- 実行の前に、手数料の行がない期間と、確かめていない期間があれば警告します。行がない期間の手数料を使うと、「…時点で有効な手数料（fee_schedules）」が見つからないというエラーで止まります。その場合は [手数料の履歴を補う](docs/usage.md#手数料の履歴を補う) の手順で行を足します。
+- ほかの戦略を試すときは、`examples/run.*.example.toml` を参照して `run.local.toml` の `[strategy]` を書き換えます。
+
+### 4. 結果を見る
 
 要約を表示し、記録を CSV で書き出します。ブラウザで見るときは [記録を見る](docs/viewer.md) を参照してください。
 
