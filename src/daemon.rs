@@ -179,6 +179,12 @@ pub fn lock_run(db: &Path, run_id: i64) -> Result<FileLock> {
     })
 }
 
+/// 実行のロックを、ほかのプロセスが持っているか（動いているか）。`db` は正規化した場所。
+/// 確かめるためにロックを取ったら、すぐに手放す（デモの起動・再開を妨げないように）。
+pub fn run_is_locked(db: &Path, run_id: i64) -> Result<bool> {
+    Ok(try_lock_exclusive(&run_lock_path(db, run_id))?.is_none())
+}
+
 /// 登録したばかりの実行のロックを取り、その実行がまだ `running` で残っていることを確かめる（#32）。
 ///
 /// 実行の登録（COMMIT）からロックを取るまでの間に、`runs delete` がその実行を消していることがある。
