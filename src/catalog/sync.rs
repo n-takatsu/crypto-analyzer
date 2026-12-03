@@ -457,7 +457,7 @@ pub fn apply(
                 // 値は同じ。前に確かめた時刻（この行をこの料率で確かめていなければ行の適用開始）から
                 // 長く空いていれば、その間を記録する
                 let since = same_prev.map_or(from, Timestamp);
-                if now.ms() - since.ms() >= opts.unchecked_after_ms {
+                if since < now && now.ms() - since.ms() >= opts.unchecked_after_ms {
                     report.periods.push(record_period(
                         &tx, ex, &p.pair, false, since, now, None, None,
                     )?);
@@ -926,6 +926,39 @@ taker_rate = "0.0015"
         let p = r.periods.iter().find(|u| u.pair == "btc_jpy").unwrap();
         assert!(!p.changed);
         assert_eq!((p.from, p.to), (t("2026-01-01"), t("2026-03-01")));
+    }
+
+    #[test]
+    fn no_empty_unchecked_period_with_a_zero_threshold() {
+        let db = Db::open_in_memory().unwrap();
+        // 確かめる時刻と同じ時刻から始まる、まだ確かめていない行
+        crate::catalog::import::import_str(
+            db.conn(),
+            r#"
+[[exchanges]]
+exchange = "bitbank"
+name = "bitbank"
+[[assets]]
+asset = "BTC"
+[[instruments]]
+exchange = "bitbank"
+pair = "btc_jpy"
+base = "BTC"
+[[fee_schedules]]
+exchange = "bitbank"
+pair = "btc_jpy"
+effective_from = "2026-01-01"
+maker_rate = "0"
+taker_rate = "0.001"
+"#,
+        )
+        .unwrap();
+        let opts = SyncOptions {
+            unchecked_after_ms: 0,
+            ..SyncOptions::default()
+        };
+        let r = apply(db.conn(), &bitbank(), t("2026-01-01"), &opts).unwrap();
+        assert_eq!((r.confirmed, r.periods.len()), (1, 0));
     }
 
     #[test]
