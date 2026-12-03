@@ -50,6 +50,9 @@ flowchart LR
     subgraph 閲覧（必要時のみ起動）
         UI[Datasette / Jupyter 等<br/>localhost・読み取り専用]
     end
+    subgraph 操作画面（必要時のみ起動、#51、#55〜#57 で予定）
+        OPS[crypto-analyzer ui<br/>localhost・設定とバックテスト]
+    end
 
     BB --> MD
     EX -.-> MD
@@ -66,6 +69,8 @@ flowchart LR
     REC --> DB
     DB --> RPT
     DB -.読み取り専用.-> UI
+    OPS <-.設定・バックテスト.-> DB
+    UI -.リンク.- OPS
 ```
 
 手数料・廃止告知・利回りサービスの条件・市場イベントは API で取れないことが多いため、TOML などのファイルに書いて `catalog import` で取り込む（§12.2）。
@@ -1003,6 +1008,15 @@ pub struct Position {
   - 板の画面（`14_book.sql`）は浮動小数で計算する。`book-stats`（`report::book`）と同じ値になることも、同じテストで確かめる。
 - 閲覧用のビューは足していない（クエリはファイルに置き、スキーマを変えない）。
 
+### 10.5 操作画面（#51、予定: #55〜#57）
+
+設定とバックテストを行う画面を、本体の `ui` コマンドとして足す（決めた理由と線引きは docs/design.md の「画面と入り口」）。閲覧ツールは読み取り専用のまま残す。
+
+- 取引プロセスとは別のプロセスで、`127.0.0.1` だけで待ち受ける。取引のアカウントで動かし、起動している間はデータベースのロックを共有で持つ。
+- `Host` の確認、書き込みの要求の `Origin` と起動ごとの合言葉の確認で、ほかのサイトからの書き込みと DNS リバインディングを防ぐ。
+- 画面から行う処理は、コマンドと同じ lib の関数を呼ぶ（`catalog::sync`・`catalog::import`・`engine`・`report`）。画面のために処理を二重に持たない。
+- デモの開始・停止、バックアップ・復元、記録の削除、スキーマの移行は画面から行わない。
+
 ---
 
 ## 11. 採用候補クレート
@@ -1083,6 +1097,8 @@ source_url = "https://..."
 | `paper --config <file> [--until] [--max-ticks] [--settle-secs] [--retries] [--retry-secs] [--snapshot-levels] [--no-fee-check] [--unchecked-hours]` | デモ運用（§6.1）。起動時に公開 API で手数料を照合する（§4.4、#47） | #12 / #47 |
 | `book-stats --exchange --pair [--notional]` | 記録した板の集計（半スプレッド率・滑り率） | #12 |
 | `backtest --config a.toml --config b.toml ...` / `paper --config ... --config ...` | 複数パターンを並べて実行（§6.2） | #19 |
+| `setup`（予定） | 対話式の初回セットアップ（取引所・銘柄・比較基準・期間を選び、条件の取得・ローソク足の取得・実行設定ファイルの作成まで） | #51 / #54 |
+| `ui [--port]`（予定） | 操作画面（§10.5） | #51 / #55〜#57 |
 | `risk [--run <id> ...] [--children-of <id>] [--window-days N] [--as-of 時刻] [--bucket-by 指標] [--levels a,b] [--sort 順] [--exclude-gaps] [--min-days N] [--out csv]` | 損益とリスクで並べる（リスク区分は利用者の閾値。デモの中断した区間を除いた指標と実績の下限、§6.5） | #19 / #20 |
 
 ### 12.4 本番移行時の安全装置（将来）
