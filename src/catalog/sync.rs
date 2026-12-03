@@ -306,8 +306,10 @@ fn record_period(
     let (o, n) = (text(old), text(new));
     conn.execute(
         "INSERT INTO fee_unverified_periods (exchange, pair, kind, period_from, period_to, detected_at,
-                                             old_maker_rate, old_taker_rate, new_maker_rate, new_taker_rate)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9)",
+                                             old_maker_rate, old_taker_rate, new_maker_rate, new_taker_rate,
+                                             max_fee_schedule_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9,
+                 (SELECT COALESCE(MAX(fee_schedule_id), 0) FROM fee_schedules))",
         params![
             exchange,
             pair,
@@ -424,6 +426,18 @@ pub fn apply(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        if let Some((_, at)) = prev
+            && at >= now.ms()
+        {
+            // 同じデータベースで、これより後の時刻の照合がすでに済んでいる（重なって走った照合が
+            // 後から書き込み、照合した時刻を巻き戻さないようにする）
+            report.skipped.push(format!(
+                "{}: これより新しい照合（{}）がすでにあるため照合しません",
+                p.pair,
+                Timestamp(at).to_jst_string()
+            ));
+            continue;
+        }
         let checked_id = match cur {
             Some((id, _, m, t)) if (m, t) == fee => {
                 // 値は同じ。同じ行を前に確かめてから長く空いていれば、その間を記録する
@@ -779,6 +793,58 @@ taker_rate = "0.0012"
                 .iter()
                 .all(|u| !u.blocks())
         );
+    }
+
+    #[test]
+    fn an_exchange_wide_row_does_not_fill_a_pair_revision() {
+        let db = Db::open_in_memory().unwrap();
+        apply(db.conn(), &bitbank(), t("2026-01-01"), &register()).unwrap();
+        let api = with_fee(bitbank(), "btc_jpy", "-0.0002", "0.0012");
+        apply(db.conn(), &api, t("2026-03-01"), &SyncOptions::default()).unwrap();
+        let blocked = |c: &Catalog| c.fee_at("bitbank", "btc_jpy", t("2026-02-01")).is_err();
+
+        // ペア個別の行（sync が登録した行）が覆う時刻なので、取引所全体の行は fee_at に選ばれない。
+        // これでは改定日を補ったことにならない（PR #52 のレビュー）
+        let wide = r#"
+[[fee_schedules]]
+exchange = "bitbank"
+effective_from = "2026-02-10"
+maker_rate = "-0.0002"
+taker_rate = "0.0012"
+"#;
+        crate::catalog::import::import_str(db.conn(), wide).unwrap();
+        assert!(blocked(&Catalog::load(db.conn()).unwrap()));
+
+        // ペアを書いた行なら補える
+        crate::catalog::import::import_str(
+            db.conn(),
+            &wide.replace(
+                "exchange = \"bitbank\"",
+                "exchange = \"bitbank\"\npair = \"btc_jpy\"",
+            ),
+        )
+        .unwrap();
+        assert!(!blocked(&Catalog::load(db.conn()).unwrap()));
+    }
+
+    #[test]
+    fn an_older_check_does_not_move_the_check_time_back() {
+        let db = Db::open_in_memory().unwrap();
+        apply(db.conn(), &bitbank(), t("2026-01-05"), &register()).unwrap();
+        // 先に始まった照合が、後から書き込もうとする
+        let api = with_fee(bitbank(), "btc_jpy", "-0.0002", "0.0012");
+        let r = apply(db.conn(), &api, t("2026-01-03"), &SyncOptions::default()).unwrap();
+        assert_eq!((r.confirmed, r.added.len(), r.periods.len()), (0, 0, 0));
+        assert_eq!(r.skipped.len(), 2);
+        let at: i64 = db
+            .conn()
+            .query_row(
+                "SELECT checked_at FROM fee_checks WHERE pair = 'btc_jpy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(Timestamp(at), t("2026-01-05"));
     }
 
     #[test]

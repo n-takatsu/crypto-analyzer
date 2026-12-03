@@ -250,6 +250,21 @@ fn opt_dec(s: Option<String>) -> Result<Option<Decimal>> {
     s.as_deref().map(parse_dec).transpose()
 }
 
+/// 時刻 t に `pair` に当てる手数料の行（ペア個別の指定を優先し、なければ取引所の全ペアへの指定。
+/// それぞれ適用開始が最も新しいもの）。`Catalog::fee_at` と、改定日を補ったかの判定で同じ選び方を使う。
+fn select_fee<'a>(
+    rows: &'a [Period<FeeRow>],
+    pair: &str,
+    t: Timestamp,
+) -> Option<&'a Period<FeeRow>> {
+    let pick = |want_pair: Option<&str>| {
+        rows.iter()
+            .filter(|p| p.contains(t) && p.value.pair.as_deref() == want_pair)
+            .max_by_key(|p| p.from)
+    };
+    pick(Some(pair)).or_else(|| pick(None))
+}
+
 /// 手数料の行のうち、ペア `pair` に当たるもの（ペア個別の指定と、取引所の全ペアへの指定）。
 fn fee_rows_for<'a>(
     rows: &'a [Period<FeeRow>],
@@ -259,14 +274,18 @@ fn fee_rows_for<'a>(
         .filter(move |p| p.value.pair.as_deref().is_none_or(|q| q == pair))
 }
 
-/// 確かめられていない期間を読み、`changed` の期間が補われたか（期間の中に適用開始のある行があるか）を決める。
+/// 確かめられていない期間を読み、`changed` の期間が補われたかを決める。
+///
+/// 補ったとみなすのは、期間を記録した後に足された行（ID が記録した時点の最大値より大きい行）のうち、
+/// 適用開始が期間の中にあり、その時刻に `fee_at` が実際に選ぶ行があるとき（ペア個別の行に覆われた
+/// 取引所全体の行や、記録した時点ですでにあった行では補わない。PR #52 のレビュー）。
 fn load_unverified_fees(
     conn: &Connection,
     fees: &HashMap<ExchangeId, Vec<Period<FeeRow>>>,
 ) -> Result<Vec<UnverifiedFeePeriod>> {
     let mut stmt = conn.prepare(
         "SELECT exchange, pair, kind, period_from, period_to, detected_at,
-                old_maker_rate, old_taker_rate, new_maker_rate, new_taker_rate
+                old_maker_rate, old_taker_rate, new_maker_rate, new_taker_rate, max_fee_schedule_id
          FROM fee_unverified_periods ORDER BY exchange, pair, period_from, period_id",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -283,6 +302,7 @@ fn load_unverified_fees(
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
             ],
+            r.get::<_, i64>(10)?,
         ))
     })?;
     let pair_of = |a: Option<String>, b: Option<String>| -> Result<Option<(Decimal, Decimal)>> {
@@ -293,12 +313,17 @@ fn load_unverified_fees(
     };
     let mut out = Vec::new();
     for row in rows {
-        let (exchange, pair, kind, from, to, detected, [om, ot, nm, nt]) = row?;
+        let (exchange, pair, kind, from, to, detected, [om, ot, nm, nt], max_id) = row?;
         let (from, to) = (Timestamp(from), Timestamp(to));
         let changed = kind == "changed";
+        let rows = fees.get(&exchange).map(Vec::as_slice).unwrap_or(&[]);
         let resolved = changed
-            && fee_rows_for(fees.get(&exchange).map(Vec::as_slice).unwrap_or(&[]), &pair)
-                .any(|p| from < p.from && p.from < to);
+            && fee_rows_for(rows, &pair).any(|p| {
+                p.value.id > max_id
+                    && from < p.from
+                    && p.from < to
+                    && select_fee(rows, &pair, p.from).map(|s| s.value.id) == Some(p.value.id)
+            });
         out.push(UnverifiedFeePeriod {
             exchange,
             pair,
@@ -552,7 +577,7 @@ impl Catalog {
         }) {
             return Err(Error::Invalid(format!(
                 "{exchange} {pair} の手数料は、{}〜{} のどこかで{}変わっています（公開 API で {} に見つけました）。\
-                 改定日を公式のお知らせで確かめ、その日からの行を条件ファイルに足して取り込んでください\
+                 改定日を公式のお知らせで確かめ、その日からの行を、ペア（pair = \"{pair}\"）を書いて条件ファイルに足し、取り込んでください\
                  （確かめられていない期間は `catalog gaps` で一覧できます）",
                 u.from.to_jst_string(),
                 u.to.to_jst_string(),
@@ -570,12 +595,7 @@ impl Catalog {
             )));
         }
         let rows = self.fees.get(exchange).map(Vec::as_slice).unwrap_or(&[]);
-        let pick = |want_pair: Option<&str>| {
-            rows.iter()
-                .filter(|p| p.contains(t) && p.value.pair.as_deref() == want_pair)
-                .max_by_key(|p| p.from)
-        };
-        let row = pick(Some(pair)).or_else(|| pick(None)).ok_or_else(|| {
+        let row = select_fee(rows, pair, t).ok_or_else(|| {
             Error::NotFound(format!(
                 "{exchange} {pair} の {} 時点で有効な手数料（fee_schedules）",
                 t.to_jst_string()

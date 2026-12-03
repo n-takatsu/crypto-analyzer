@@ -40,7 +40,9 @@ target/release/crypto-analyzer catalog gaps --exchange bitbank --pair btc_jpy --
 
 - 改定日と料率を、取引所の公式のお知らせで確かめます。
 - ひな形（`examples/catalog.bitbank.template.toml`）の `[[fee_schedules]]` の書き方で、改定日からの行を書きます。行は新しい順に書き足してよく、`effective_to` は通常要りません。取り込み直しても重複しません。
-- 改定日が分からない期間は、その期間の中に適用開始のある行を足すと、補ったとみなして止めなくなります。
+- `catalog sync` が登録した行はペアごとの行です。ペア名（`pair`）のない行は、その時点を覆うペアごとの行がないときにしか使われないので、`catalog sync` の行を直したり、改定日を補ったりするには、必ず `pair = "btc_jpy"` のようにペアを書きます。
+  - `catalog sync` が登録した料率そのものを直すときは、既存の行と同じ `effective_from` で書くと、その行を置き換えます。
+  - 改定日が分からない期間（`catalog gaps` に出る「改定」の期間）は、その期間の中の改定日から始まる、ペアを書いた行を足すと、補ったとみなして止めなくなります。
 
 ```bash
 cp examples/catalog.bitbank.template.toml catalog/bitbank.toml

@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS fee_checks (
 -- 手数料を確かめられていない期間。
 --   changed:   公開 API の値が登録済みの行と違った。前に確かめた時刻（なければその行の適用開始）から
 --              今回確かめた時刻までのどこかで改定された。この期間にかかるバックテストは止める。
---              期間の中に適用開始のある行を条件ファイルで足すと、止めなくなる（改定日を補ったとみなす）。
+--              記録した後に足した行のうち、期間の中に適用開始があり、その時点で fee_at が選ぶ行
+--              （ペア個別の行。ペア個別の行がなければ取引所全体の行）があると、止めなくなる（改定日を補ったとみなす）。
 --   unchecked: 前に確かめてから、しきい値より長く確かめていなかった（値は同じ）。その間に改定されて
 --              元の値へ戻った場合は検出できないため、記録して知らせるだけにする（バックテストは止めない）。
 CREATE TABLE IF NOT EXISTS fee_unverified_periods (
@@ -30,6 +31,9 @@ CREATE TABLE IF NOT EXISTS fee_unverified_periods (
     old_taker_rate  TEXT,
     new_maker_rate  TEXT,
     new_taker_rate  TEXT,
+    -- 記録した時点の fee_schedules の ID の最大値。これより後に足された行だけを、改定日を補った行とみなす
+    -- （記録した時点ですでにあった行で、期間を補ったことにしない）
+    max_fee_schedule_id INTEGER NOT NULL,
     CHECK (period_to > period_from)
 );
 CREATE INDEX IF NOT EXISTS idx_fee_unverified_periods ON fee_unverified_periods (exchange, pair, period_from);

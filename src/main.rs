@@ -858,6 +858,11 @@ fn run(cli: Cli) -> Result<()> {
                 .transpose()?
                 .unwrap_or(now);
             let from = from.as_deref().map(Timestamp::parse).transpose()?;
+            if let Some(f) = from
+                && f >= to
+            {
+                bail!("--from には --to（省略時は現在）より前の時刻を指定してください");
+            }
             let pairs: Vec<(String, String)> = db
                 .conn()
                 .prepare(
@@ -1089,9 +1094,15 @@ fn run(cli: Cli) -> Result<()> {
             let mut candidates = load_candidates(&config, "デモ運用", Some(range))?;
             let exchange = candidates[0].cfg.exchange.clone();
             let interval = candidates[0].cfg.interval;
-            // 最初の判断の前に、公開 API で現在の手数料を確かめる（#47）。違えば今から始まる行を足して続ける
+            // 最初の判断の前に、公開 API で現在の手数料を確かめる（#47）。違えば今から始まる行を足して続ける。
+            // 照合した時刻を実行の期間の始まり（now）にそろえ、最初の判断が確かめられていない期間に入らないようにする
             if !no_fee_check {
-                check_fees_on_start(db.conn(), &exchange, i64::from(unchecked_hours) * 3_600_000);
+                check_fees_on_start(
+                    db.conn(),
+                    &exchange,
+                    now,
+                    i64::from(unchecked_hours) * 3_600_000,
+                );
             }
             let catalog = Catalog::load(db.conn())?;
             let candles = market_data::public_source(&exchange)?;
@@ -1566,8 +1577,12 @@ fn sync_lines(exchange: &str, r: &sync::SyncReport) -> Vec<String> {
 
 /// デモの起動時に、公開 API で現在の手数料を確かめる（#47）。登録済みのペアだけを照合し、違えば今から
 /// 始まる行を足す。取得・照合に失敗しても、警告してデモは続ける（次に確かめたときに、その間を記録する）。
-fn check_fees_on_start(conn: &rusqlite::Connection, exchange: &str, unchecked_after_ms: i64) {
-    let now = Timestamp(chrono::Utc::now().timestamp_millis());
+fn check_fees_on_start(
+    conn: &rusqlite::Connection,
+    exchange: &str,
+    now: Timestamp,
+    unchecked_after_ms: i64,
+) {
     let result = sync::fetch(exchange).and_then(|api| {
         sync::apply(
             conn,
