@@ -4,6 +4,10 @@
 # 「要確認」のまま取り込むとエラーになる。本ツールは手数料などの既定値を持たない。
 # GMOコインには「販売所」と「取引所（板取引）」があり、本ツールが扱うのは取引所（板取引）の現物。
 #
+# 売買ペアと現在の手数料は、公開 API から取得して登録できる（このファイルがなくても始められる）:
+#   crypto-analyzer catalog sync --exchange gmocoin
+# このファイルは、API で取れない過去の手数料の改定・送金手数料・廃止告知・利回りサービス・銘柄リストを補うために使う。
+#
 # 取り込み:
 #   cp examples/catalog.gmocoin.template.toml catalog/gmocoin.toml   # コピーして「要確認」を記入する
 #   crypto-analyzer catalog import catalog/gmocoin.toml

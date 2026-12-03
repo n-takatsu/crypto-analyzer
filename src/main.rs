@@ -12,10 +12,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use crypto_analyzer::catalog::{Catalog, import};
+use crypto_analyzer::catalog::{Catalog, UnverifiedFeePeriod, import, sync};
 use crypto_analyzer::config::RunFile;
 use crypto_analyzer::daemon;
-use crypto_analyzer::domain::{Interval, TimeRange, Timestamp, parse_dec};
+use crypto_analyzer::domain::{Interval, TimeRange, Timestamp, fmt_dec, parse_dec};
 use crypto_analyzer::engine::grid::run_grid;
 use crypto_analyzer::engine::set::{Candidate, SetResult, run_backtest_set, run_paper_set};
 use crypto_analyzer::engine::walk_forward;
@@ -128,6 +128,13 @@ enum Command {
         /// 実行が期間の終わりまで終えたら（finished）消す
         #[arg(long, conflicts_with_all = ["resume", "force_running"])]
         state_file: Option<PathBuf>,
+        /// 起動時に公開 API で現在の手数料を確かめない（既定では、最初の判断の前に確かめ、登録済みの値と
+        /// 違えば新しい行を足して続ける。取得に失敗しても警告して続ける）
+        #[arg(long)]
+        no_fee_check: bool,
+        /// 起動時の確かめで、前に確かめてからこの時間（時間単位）より長く空いていれば、その期間を記録して知らせる
+        #[arg(long, default_value_t = 24)]
+        unchecked_hours: u32,
     },
     /// デモ運用で記録した板から、半スプレッド率と成行の滑り率を集計する
     BookStats {
@@ -344,7 +351,47 @@ enum RunsAction {
 
 #[derive(Subcommand)]
 enum CatalogAction {
+    /// 条件ファイル（TOML）を取り込む
     Import { file: PathBuf },
+    /// 取引所の公開 API から、売買ペア・最小注文数量・刻み・現在の手数料を取得して登録する（API キー不要）。
+    /// 登録済みの手数料と違えば、今回確かめた時刻から始まる行を足し、改定日が分からない期間を記録する
+    Sync {
+        /// 取引所（bitbank / gmocoin）
+        #[arg(long, default_value = "bitbank")]
+        exchange: String,
+        /// 登録するペア（例: btc_jpy。複数指定可。省略すると JPY 建てのペアすべて）
+        #[arg(long = "pair")]
+        pairs: Vec<String>,
+        /// 銘柄リストの名前。--asset の銘柄を加える（なければ作る。加えた銘柄はいつの時点でもリストにあるものとする）
+        #[arg(long, requires = "assets")]
+        watchlist: Option<String>,
+        /// 銘柄リストに加える銘柄（例: BTC。複数指定可）
+        #[arg(long = "asset", requires = "watchlist")]
+        assets: Vec<String>,
+        /// 前に確かめてから、この時間（時間単位）より長く空いていれば、その期間を「確かめていない期間」として記録する
+        #[arg(long, default_value_t = 24)]
+        unchecked_hours: u32,
+        /// 手数料の行がまだないペアについて、取得した手数料をこの日時から有効な行として登録する
+        /// （この日時から変わっていないとみなす場合。その間は「確かめていない期間」として記録する。
+        /// YYYY-MM-DD は JST の 0 時、または RFC 3339）。省略すると今から
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// 手数料の行がない期間と、確かめられていない期間（公開 API で改定を見つけた期間など）を一覧にする
+    Gaps {
+        /// 取引所（省略するとすべて）
+        #[arg(long)]
+        exchange: Option<String>,
+        /// ペア（例: btc_jpy。省略すると登録済みのペアすべて）
+        #[arg(long)]
+        pair: Option<String>,
+        /// 調べる期間の開始（YYYY-MM-DD は JST の 0 時、または RFC 3339）。省略するとそのペアの最も古いローソク足から
+        #[arg(long)]
+        from: Option<String>,
+        /// 調べる期間の終わり（この時刻を含まない）。省略すると現在
+        #[arg(long)]
+        to: Option<String>,
+    },
 }
 
 /// ログの出力先を用意する。標準エラー出力には常に出し、`--log-file` があればファイルにも追記する。
@@ -753,6 +800,132 @@ fn run(cli: Cli) -> Result<()> {
                 s.inserted, s.updated, s.masters
             );
         }
+        Command::Catalog {
+            action:
+                CatalogAction::Sync {
+                    exchange,
+                    pairs,
+                    watchlist,
+                    assets,
+                    unchecked_hours,
+                    since,
+                },
+        } => {
+            let db = Db::open(&cli.db)?;
+            let api = sync::fetch(&exchange)?;
+            let now = Timestamp(chrono::Utc::now().timestamp_millis());
+            let opts = sync::SyncOptions {
+                register: true,
+                pairs: (!pairs.is_empty()).then_some(pairs),
+                unchecked_after_ms: i64::from(unchecked_hours) * 3_600_000,
+                since: since.as_deref().map(Timestamp::parse).transpose()?,
+            };
+            let r = sync::apply(db.conn(), &api, now, &opts)?;
+            println!(
+                "{exchange} の公開 API から、売買ペア {} 件を登録しました（手数料: 一致 {} 件、新しい行 {} 件）",
+                r.instruments,
+                r.confirmed,
+                r.added.len()
+            );
+            for line in sync_lines(&exchange, &r) {
+                println!("  {line}");
+            }
+            if let Some(name) = watchlist {
+                let n = sync::add_to_watchlist(db.conn(), &name, &assets)?;
+                println!("銘柄リスト {name} に {n} 件を加えました");
+            }
+            if r.periods.iter().any(|u| u.changed) {
+                println!(
+                    "改定日が分からない期間は、その期間にかかるバックテストを止めます。改定日を公式のお知らせで確かめ、その日からの行を条件ファイルに足して `catalog import` で取り込んでください"
+                );
+            }
+        }
+        Command::Catalog {
+            action:
+                CatalogAction::Gaps {
+                    exchange,
+                    pair,
+                    from,
+                    to,
+                },
+        } => {
+            let db = Db::open(&cli.db)?;
+            let catalog = Catalog::load(db.conn())?;
+            let now = Timestamp(chrono::Utc::now().timestamp_millis());
+            let to = to
+                .as_deref()
+                .map(Timestamp::parse)
+                .transpose()?
+                .unwrap_or(now);
+            let from = from.as_deref().map(Timestamp::parse).transpose()?;
+            if let Some(f) = from
+                && f >= to
+            {
+                bail!("--from には --to（省略時は現在）より前の時刻を指定してください");
+            }
+            let pairs: Vec<(String, String)> = db
+                .conn()
+                .prepare(
+                    "SELECT exchange, pair FROM instruments
+                     WHERE (?1 IS NULL OR exchange = ?1) AND (?2 IS NULL OR pair = ?2)
+                     ORDER BY exchange, pair",
+                )?
+                .query_map(rusqlite::params![exchange, pair], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if pairs.is_empty() {
+                bail!(
+                    "登録済みの売買ペアがありません（先に catalog sync か catalog import で登録してください）"
+                );
+            }
+            let mut found = 0usize;
+            for (ex, p) in &pairs {
+                // 調べ始め: 指定がなければ、そのペアの最も古いローソク足から（足がなければ行がない期間は調べない）
+                let start = match from {
+                    Some(f) => Some(f),
+                    None => db
+                        .conn()
+                        .query_row(
+                            "SELECT MIN(open_time) FROM candles WHERE exchange = ?1 AND pair = ?2",
+                            [ex, p],
+                            |r| r.get::<_, Option<i64>>(0),
+                        )?
+                        .map(Timestamp),
+                };
+                let mut lines = Vec::new();
+                if let Some(s) = start.filter(|s| *s < to) {
+                    for (a, b) in catalog.missing_fee_periods(ex, p, s, to) {
+                        lines.push(format!(
+                            "手数料の行がない期間 {}〜{}",
+                            a.to_jst_string(),
+                            b.to_jst_string()
+                        ));
+                    }
+                }
+                for u in catalog.unverified_fee_periods(
+                    Some(ex),
+                    Some(p),
+                    start.unwrap_or(Timestamp(i64::MIN)),
+                    to,
+                ) {
+                    lines.push(unverified_line(u));
+                }
+                if !lines.is_empty() {
+                    println!("{ex} {p}:");
+                    for l in &lines {
+                        println!("  {l}");
+                    }
+                    found += lines.len();
+                }
+            }
+            if found == 0 {
+                println!(
+                    "手数料の行がない期間・確かめられていない期間は見つかりませんでした（{} ペア）",
+                    pairs.len()
+                );
+            }
+        }
         Command::Fetch {
             exchange,
             pair,
@@ -799,11 +972,15 @@ fn run(cli: Cli) -> Result<()> {
             let catalog = Catalog::load(db.conn())?;
             if config.len() == 1 {
                 let (_, cfg, mut strategy) = load_candidate(&config[0], "バックテスト")?;
+                warn_fee_gaps(&catalog, &cfg, strategy.as_ref());
                 let r = run_backtest(&db, &catalog, strategy.as_mut(), &cfg)?;
                 println!("実行 {} を記録しました（判断 {} 回）\n", r.run_id, r.ticks);
                 print!("{}", report::summary(db.conn(), r.run_id)?);
             } else {
                 let mut candidates = load_candidates(&config, "バックテスト", None)?;
+                for c in &candidates {
+                    warn_fee_gaps(&catalog, &c.cfg, c.strategy.as_ref());
+                }
                 let r = run_backtest_set(&db, &catalog, &mut candidates)?;
                 print_set_result(&r);
                 if r.all_failed() {
@@ -833,6 +1010,8 @@ fn run(cli: Cli) -> Result<()> {
             resume,
             force_running,
             state_file,
+            no_fee_check,
+            unchecked_hours,
         } => {
             let db = Db::open(&cli.db)?;
             if (resume.is_some() || state_file.is_some()) && config.len() != 1 {
@@ -915,6 +1094,16 @@ fn run(cli: Cli) -> Result<()> {
             let mut candidates = load_candidates(&config, "デモ運用", Some(range))?;
             let exchange = candidates[0].cfg.exchange.clone();
             let interval = candidates[0].cfg.interval;
+            // 最初の判断の前に、公開 API で現在の手数料を確かめる（#47）。違えば今から始まる行を足して続ける。
+            // 照合した時刻を実行の期間の始まり（now）にそろえ、最初の判断が確かめられていない期間に入らないようにする
+            if !no_fee_check {
+                check_fees_on_start(
+                    db.conn(),
+                    &exchange,
+                    now,
+                    i64::from(unchecked_hours) * 3_600_000,
+                );
+            }
             let catalog = Catalog::load(db.conn())?;
             let candles = market_data::public_source(&exchange)?;
             let books = market_data::public_book_source(&exchange)?;
@@ -1326,6 +1515,116 @@ fn ensure_instrument(db: &Db, exchange: &str, pair: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// 確かめられていない期間 1 つを、一覧の 1 行にする（#47）。
+fn unverified_line(u: &UnverifiedFeePeriod) -> String {
+    let span = format!("{}〜{}", u.from.to_jst_string(), u.to.to_jst_string());
+    if !u.changed {
+        return format!(
+            "手数料を確かめていない期間 {span}（この間に改定されていても検出できません。改定されて元に戻った場合も含みます）"
+        );
+    }
+    let values = match (u.old, u.new) {
+        (Some((om, ot)), Some((nm, nt))) => format!(
+            "maker {} / taker {} → maker {} / taker {}",
+            fmt_dec(om),
+            fmt_dec(ot),
+            fmt_dec(nm),
+            fmt_dec(nt)
+        ),
+        _ => "値の記録なし".to_string(),
+    };
+    if u.resolved {
+        format!("改定日を補った期間 {span}（{values}）")
+    } else {
+        format!(
+            "改定日が分からない期間 {span}（{values}。この期間にかかるバックテストは止まります。改定日からの行を条件ファイルに足してください）"
+        )
+    }
+}
+
+/// 公開 API との照合の結果を、知らせる行にする（#47）。
+fn sync_lines(exchange: &str, r: &sync::SyncReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for a in &r.added {
+        lines.push(match a.old {
+            Some((om, ot)) => format!(
+                "{exchange} {}: 手数料が登録済みの値（maker {} / taker {}）と違うため、今から maker {} / taker {} の行を足しました",
+                a.pair,
+                fmt_dec(om),
+                fmt_dec(ot),
+                fmt_dec(a.new.0),
+                fmt_dec(a.new.1)
+            ),
+            None => format!(
+                "{exchange} {}: 手数料 maker {} / taker {} を {} から有効な行として登録しました（これより前の期間は条件ファイルで補ってください）",
+                a.pair,
+                fmt_dec(a.new.0),
+                fmt_dec(a.new.1),
+                a.from.to_jst_string()
+            ),
+        });
+    }
+    for u in &r.periods {
+        lines.push(format!("{exchange} {}: {}", u.pair, unverified_line(u)));
+    }
+    for s in &r.skipped {
+        lines.push(format!("{exchange} {s}"));
+    }
+    lines
+}
+
+/// デモの起動時に、公開 API で現在の手数料を確かめる（#47）。登録済みのペアだけを照合し、違えば今から
+/// 始まる行を足す。取得・照合に失敗しても、警告してデモは続ける（次に確かめたときに、その間を記録する）。
+fn check_fees_on_start(
+    conn: &rusqlite::Connection,
+    exchange: &str,
+    now: Timestamp,
+    unchecked_after_ms: i64,
+) {
+    let result = sync::fetch(exchange).and_then(|api| {
+        sync::apply(
+            conn,
+            &api,
+            now,
+            &sync::SyncOptions {
+                register: false,
+                pairs: None,
+                unchecked_after_ms,
+                since: None,
+            },
+        )
+    });
+    match result {
+        Ok(r) => {
+            tracing::info!(
+                "{exchange} の手数料を公開 API で確かめました（一致 {} 件、新しい行 {} 件）",
+                r.confirmed,
+                r.added.len()
+            );
+            for line in sync_lines(exchange, &r) {
+                tracing::warn!("{line}");
+            }
+        }
+        Err(e) => tracing::warn!(
+            "{exchange} の手数料を公開 API で確かめられませんでした（登録済みの値で続けます）: {e}"
+        ),
+    }
+}
+
+/// バックテストの前に、手数料の行がない期間と確かめられていない期間を知らせる（#47）。
+fn warn_fee_gaps(catalog: &Catalog, cfg: &RunConfig, strategy: &dyn Strategy) {
+    let lines = crypto_analyzer::engine::fee_warnings(catalog, cfg, strategy);
+    if lines.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        "この実行の期間に、手数料の行がない期間か、確かめられていない期間があります（行がない期間と改定日が分からない期間は、その時点の手数料を使うと止まります。`catalog gaps` で一覧できます）"
+    );
+    for l in lines {
+        tracing::warn!("  {l}");
+    }
 }
 
 /// 実行設定ファイルを読み、候補の名前（ファイル名）・実行設定・戦略を返す。

@@ -561,6 +561,104 @@ struct Runner<'a> {
     exchange_haircut_done: bool,
 }
 
+/// 比較基準の名前（BTC の保有を先頭に、重ねて指定したものは 1 つにする）。
+fn benchmark_names(cfg: &RunConfig) -> Vec<String> {
+    let mut benchmarks: Vec<String> = vec![format!("hold:{BTC}")];
+    for b in &cfg.benchmarks {
+        if !benchmarks.contains(b) {
+            benchmarks.push(b.clone());
+        }
+    }
+    benchmarks
+}
+
+/// 実行で読む銘柄: 期間中に銘柄リストに入ったもの ＋ BTC ＋ 比較基準の銘柄。
+fn run_assets(
+    catalog: &Catalog,
+    cfg: &RunConfig,
+    benchmarks: &[String],
+    deposit: Option<&DepositPlan>,
+) -> Result<BTreeSet<Asset>> {
+    let mut assets: BTreeSet<Asset> = catalog
+        .watchlist_ever(&cfg.watchlist, cfg.range.from, cfg.range.to.plus_ms(1))?
+        .into_iter()
+        .collect();
+    assets.insert(BTC.to_string());
+    for b in benchmarks {
+        if let Some(a) = b.strip_prefix("hold:") {
+            assets.insert(a.to_uppercase());
+        } else if let Some(w) = b.strip_prefix("equal_weight:") {
+            assets.extend(catalog.watchlist_ever(w, cfg.range.from, cfg.range.to.plus_ms(1))?);
+        } else if let Some(a) = b.strip_prefix("lump:") {
+            assets.insert(a.to_uppercase());
+        } else if b == "dca:first_day" {
+            if let Some(p) = deposit {
+                assets.extend(p.targets.iter().map(|(a, _)| a.clone()));
+            }
+        } else if b != "cash" {
+            return Err(Error::Invalid(format!("未対応の比較基準です: {b}")));
+        }
+    }
+    Ok(assets)
+}
+
+/// バックテストの前に、使う手数料の行がない期間と、確かめられていない期間を並べる（#47）。
+///
+/// 実行の期間と、実行で読む銘柄の売買ペアについて調べる（手数料を `fee_exchange` の体系で当てる
+/// 設定なら、その取引所のペア）。固定の料率で当てる実行や、比較基準の指定の誤りなど実行の準備で
+/// 止まる設定では何も返さない（準備のエラーをそのまま出すため）。並べた期間のうち、行がない期間と
+/// 改定日が分からない期間は、その時点の手数料を使えば実行が止まる。確かめていないだけの期間は
+/// 知らせるだけ。
+pub fn fee_warnings(catalog: &Catalog, cfg: &RunConfig, strategy: &dyn Strategy) -> Vec<String> {
+    let FeeMode::Historical { fee_exchange } = &cfg.fee else {
+        return Vec::new();
+    };
+    let deposit = strategy.deposit_plan();
+    let Ok(assets) = run_assets(catalog, cfg, &benchmark_names(cfg), deposit.as_ref()) else {
+        return Vec::new();
+    };
+    let ex = fee_exchange.as_deref().unwrap_or(&cfg.exchange);
+    // 期間の終わり（判断時刻を含む）までを調べる。表示は、終わりまで続く期間なら期間の終わりの時刻にする
+    let (from, to) = (cfg.range.from, cfg.range.to.plus_ms(1));
+    let span = |a: Timestamp, b: Timestamp| {
+        let end = if b >= to { cfg.range.to } else { b };
+        format!("{}〜{}", a.to_jst_string(), end.to_jst_string())
+    };
+    let mut out = Vec::new();
+    for asset in &assets {
+        // その取引所で扱っていない銘柄は売買しない
+        if catalog.instrument(&cfg.exchange, asset).is_none() {
+            continue;
+        }
+        let Some(inst) = catalog.instrument(ex, asset) else {
+            continue;
+        };
+        for (a, b) in catalog.missing_fee_periods(ex, &inst.pair, from, to) {
+            out.push(format!(
+                "{ex} {}: 手数料の行がない期間 {}",
+                inst.pair,
+                span(a, b)
+            ));
+        }
+        for u in catalog.unverified_fee_periods(Some(ex), Some(&inst.pair), from, to) {
+            if u.blocks() {
+                out.push(format!(
+                    "{ex} {}: 改定日が分からない期間 {}（公開 API で改定を見つけました。改定日からの行を足すまで、この期間の手数料は使えません）",
+                    inst.pair,
+                    span(u.from, u.to)
+                ));
+            } else if !u.changed {
+                out.push(format!(
+                    "{ex} {}: 手数料を確かめていない期間 {}（この間に改定されていても検出できません。改定されて元に戻った場合も含みます）",
+                    inst.pair,
+                    span(u.from, u.to)
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// 実行の条件（手数料・送金手数料・利回りサービス・銘柄と上場廃止の記録・銘柄リスト）の要約値（#17）。
 /// 再開したときに、元の実行から条件が変わったかを知らせるために使う（市場イベントは `market_events_digest`）。
 fn conditions_digest(
@@ -672,38 +770,8 @@ impl<'a> Runner<'a> {
                 "比較基準 {b} は、段階の切替で入金をやめる実行では使えません（一括購入は入金の予定の全額で始めるため。dca:first_day と比べてください）"
             )));
         }
-        let mut benchmarks: Vec<String> = vec![format!("hold:{BTC}")];
-        for b in &cfg.benchmarks {
-            if !benchmarks.contains(b) {
-                benchmarks.push(b.clone());
-            }
-        }
-
-        // 読み込む銘柄: 期間中に銘柄リストに入ったもの ＋ BTC ＋ 比較基準の銘柄
-        let mut assets: BTreeSet<Asset> = catalog
-            .watchlist_ever(&cfg.watchlist, cfg.range.from, cfg.range.to.plus_ms(1))?
-            .into_iter()
-            .collect();
-        assets.insert(BTC.to_string());
-        for b in &benchmarks {
-            if let Some(a) = b.strip_prefix("hold:") {
-                assets.insert(a.to_uppercase());
-            } else if let Some(w) = b.strip_prefix("equal_weight:") {
-                assets.extend(catalog.watchlist_ever(
-                    w,
-                    cfg.range.from,
-                    cfg.range.to.plus_ms(1),
-                )?);
-            } else if let Some(a) = b.strip_prefix("lump:") {
-                assets.insert(a.to_uppercase());
-            } else if b == "dca:first_day" {
-                if let Some(p) = &deposit {
-                    assets.extend(p.targets.iter().map(|(a, _)| a.clone()));
-                }
-            } else if b != "cash" {
-                return Err(Error::Invalid(format!("未対応の比較基準です: {b}")));
-            }
-        }
+        let benchmarks = benchmark_names(cfg);
+        let assets = run_assets(catalog, cfg, &benchmarks, deposit.as_ref())?;
 
         let iv = cfg.interval;
         // 期間の最初の判断に必要な足から読む。範囲を除外する予定イベントは、期間の終わりまでに

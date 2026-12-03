@@ -3,6 +3,10 @@
 # 値は必ず bitbank の公式情報（手数料ページ・お知らせ・API ドキュメント）で確認して記入すること。
 # 「要確認」のまま取り込むとエラーになる。本ツールは手数料などの既定値を持たない。
 #
+# 売買ペアと現在の手数料は、公開 API から取得して登録できる（このファイルがなくても始められる）:
+#   crypto-analyzer catalog sync --exchange bitbank
+# このファイルは、API で取れない過去の手数料の改定・送金手数料・廃止告知・利回りサービス・銘柄リストを補うために使う。
+#
 # 取り込み:
 #   cp examples/catalog.bitbank.template.toml catalog/bitbank.toml   # コピーして「要確認」を記入する
 #   crypto-analyzer catalog import catalog/bitbank.toml
