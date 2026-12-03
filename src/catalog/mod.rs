@@ -280,15 +280,17 @@ fn fee_rows_for<'a>(
 /// - 期間を記録した後に足された行（ID が記録した時点の最大値より大きい行）のうち、適用開始が期間の中に
 ///   あり、その時刻に `fee_at` が実際に選ぶ行があるとき（ペア個別の行に覆われた取引所全体の行や、
 ///   記録した時点ですでにあった行では補わない）
-/// - 期間の始まりに `fee_at` が選ぶ行の料率が、記録した旧料率と違うとき（期間の始まりから改定後だった
-///   として、その行を直したか、同じ時刻から始まる行を足した）
+/// - 期間の始まりに `fee_at` が選ぶ行の料率が、記録した時点で期間の始まりに選んでいた行の料率と違うとき
+///   （期間の始まりから改定後だったとして、その行を直したか、同じ時刻から始まる行を足した。記録した時点で
+///   すでにあった料率の差では補わない）
 fn load_unverified_fees(
     conn: &Connection,
     fees: &HashMap<ExchangeId, Vec<Period<FeeRow>>>,
 ) -> Result<Vec<UnverifiedFeePeriod>> {
     let mut stmt = conn.prepare(
         "SELECT exchange, pair, kind, period_from, period_to, detected_at,
-                old_maker_rate, old_taker_rate, new_maker_rate, new_taker_rate, max_fee_schedule_id
+                old_maker_rate, old_taker_rate, new_maker_rate, new_taker_rate, max_fee_schedule_id,
+                start_maker_rate, start_taker_rate
          FROM fee_unverified_periods ORDER BY exchange, pair, period_from, period_id",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -306,6 +308,10 @@ fn load_unverified_fees(
                 r.get::<_, Option<String>>(9)?,
             ],
             r.get::<_, i64>(10)?,
+            [
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, Option<String>>(12)?,
+            ],
         ))
     })?;
     let pair_of = |a: Option<String>, b: Option<String>| -> Result<Option<(Decimal, Decimal)>> {
@@ -316,10 +322,10 @@ fn load_unverified_fees(
     };
     let mut out = Vec::new();
     for row in rows {
-        let (exchange, pair, kind, from, to, detected, [om, ot, nm, nt], max_id) = row?;
+        let (exchange, pair, kind, from, to, detected, [om, ot, nm, nt], max_id, [sm, st]) = row?;
         let (from, to) = (Timestamp(from), Timestamp(to));
         let changed = kind == "changed";
-        let (old, new) = (pair_of(om, ot)?, pair_of(nm, nt)?);
+        let (old, new, start) = (pair_of(om, ot)?, pair_of(nm, nt)?, pair_of(sm, st)?);
         let rows = fees.get(&exchange).map(Vec::as_slice).unwrap_or(&[]);
         let resolved = changed
             && fee_rows_for(rows, &pair).any(|p| {
@@ -329,8 +335,7 @@ fn load_unverified_fees(
                     && select_fee(rows, &pair, p.from).map(|s| s.value.id) == Some(p.value.id)
             })
             || changed
-                && old.is_some()
-                && select_fee(rows, &pair, from).map(|s| (s.value.maker, s.value.taker)) != old;
+                && select_fee(rows, &pair, from).map(|s| (s.value.maker, s.value.taker)) != start;
         out.push(UnverifiedFeePeriod {
             exchange,
             pair,

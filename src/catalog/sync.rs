@@ -304,12 +304,14 @@ fn record_period(
 ) -> Result<UnverifiedFeePeriod> {
     let text = |v: Option<(Decimal, Decimal)>| v.map(|(m, t)| (fmt_dec(m), fmt_dec(t)));
     let (o, n) = (text(old), text(new));
+    // 期間の始まりに当てていた行の料率（後で、利用者が直したかを見分けるため）
+    let start = text(current_fee(conn, exchange, pair, from)?.map(|(_, _, m, t)| (m, t)));
     conn.execute(
         "INSERT INTO fee_unverified_periods (exchange, pair, kind, period_from, period_to, detected_at,
                                              old_maker_rate, old_taker_rate, new_maker_rate, new_taker_rate,
-                                             max_fee_schedule_id)
+                                             max_fee_schedule_id, start_maker_rate, start_taker_rate)
          VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9,
-                 (SELECT COALESCE(MAX(fee_schedule_id), 0) FROM fee_schedules))",
+                 (SELECT COALESCE(MAX(fee_schedule_id), 0) FROM fee_schedules), ?10, ?11)",
         params![
             exchange,
             pair,
@@ -320,6 +322,8 @@ fn record_period(
             o.as_ref().map(|v| &v.1),
             n.as_ref().map(|v| &v.0),
             n.as_ref().map(|v| &v.1),
+            start.as_ref().map(|v| &v.0),
+            start.as_ref().map(|v| &v.1),
         ],
     )?;
     Ok(UnverifiedFeePeriod {
@@ -449,20 +453,13 @@ pub fn apply(
             same_prev = Some(*at);
         }
         let checked_id = match cur {
-            Some((id, _, m, t)) if (m, t) == fee => {
-                // 値は同じ。同じ行を前に確かめてから長く空いていれば、その間を記録する
-                if let Some(at) = same_prev
-                    && now.ms() - at >= opts.unchecked_after_ms
-                {
+            Some((id, from, m, t)) if (m, t) == fee => {
+                // 値は同じ。前に確かめた時刻（この行をこの料率で確かめていなければ行の適用開始）から
+                // 長く空いていれば、その間を記録する
+                let since = same_prev.map_or(from, Timestamp);
+                if now.ms() - since.ms() >= opts.unchecked_after_ms {
                     report.periods.push(record_period(
-                        &tx,
-                        ex,
-                        &p.pair,
-                        false,
-                        Timestamp(at),
-                        now,
-                        None,
-                        None,
+                        &tx, ex, &p.pair, false, since, now, None, None,
                     )?);
                 }
                 report.confirmed += 1;
@@ -897,6 +894,38 @@ taker_rate = "0.0015"
         let p = r.periods.iter().find(|u| u.pair == "btc_jpy").unwrap();
         assert!(p.changed);
         assert_eq!(p.from, t("2026-01-01"));
+    }
+
+    #[test]
+    fn a_corrected_row_matching_the_api_is_unchecked_from_its_start() {
+        let db = Db::open_in_memory().unwrap();
+        apply(db.conn(), &bitbank(), t("2026-01-01"), &register()).unwrap();
+        apply(
+            db.conn(),
+            &bitbank(),
+            t("2026-01-20"),
+            &SyncOptions::default(),
+        )
+        .unwrap();
+        // 同じ行の料率を直し、API もその料率を返す。2026-01-20 の照合は直した料率を確かめていない
+        crate::catalog::import::import_str(
+            db.conn(),
+            r#"
+[[fee_schedules]]
+exchange = "bitbank"
+pair = "btc_jpy"
+effective_from = "2026-01-01"
+maker_rate = "0"
+taker_rate = "0.0015"
+"#,
+        )
+        .unwrap();
+        let api = with_fee(bitbank(), "btc_jpy", "0", "0.0015");
+        let r = apply(db.conn(), &api, t("2026-03-01"), &SyncOptions::default()).unwrap();
+        assert!(r.added.is_empty());
+        let p = r.periods.iter().find(|u| u.pair == "btc_jpy").unwrap();
+        assert!(!p.changed);
+        assert_eq!((p.from, p.to), (t("2026-01-01"), t("2026-03-01")));
     }
 
     #[test]

@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS fee_unverified_periods (
     -- 記録した時点の fee_schedules の ID の最大値。これより後に足された行だけを、改定日を補った行とみなす
     -- （記録した時点ですでにあった行で、期間を補ったことにしない）
     max_fee_schedule_id INTEGER NOT NULL,
+    -- 記録した時点で、期間の始まり（period_from）に当てていた行の料率（行がなければ NULL）。
+    -- 期間の始まりに当てる行の料率がこれと違ってきたら、利用者が直したとみなす
+    start_maker_rate TEXT,
+    start_taker_rate TEXT,
     CHECK (period_to > period_from)
 );
 CREATE INDEX IF NOT EXISTS idx_fee_unverified_periods ON fee_unverified_periods (exchange, pair, period_from);
