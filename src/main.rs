@@ -1640,11 +1640,20 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
     use crypto_analyzer::setup;
 
     // 実行設定ファイルの書き出し先がデータベースと同じなら、--force でも断る（データベースを壊さないように）
-    let same_db = same_target(&a.out, db_path)
-        || matches!((a.out.canonicalize(), db_path.canonicalize()), (Ok(x), Ok(y)) if x == y);
+    // データベースに付くファイル（-wal・-shm・-journal・ロック）も同じ扱いにする
+    let mut db_files = vec![db_path.to_path_buf(), daemon::db_lock_path(db_path)];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = db_path.as_os_str().to_owned();
+        s.push(suffix);
+        db_files.push(PathBuf::from(s));
+    }
+    let same_db = db_files.iter().any(|f| {
+        same_target(&a.out, f)
+            || matches!((a.out.canonicalize(), f.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    });
     if same_db {
         bail!(
-            "実行設定ファイルの書き出し先 {} は、データベースと同じファイルです。--out で別の名前を指定してください",
+            "実行設定ファイルの書き出し先 {} は、データベース（とそれに付くファイル）と同じです。--out で別の名前を指定してください",
             a.out.display()
         );
     }
@@ -1800,9 +1809,25 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
         "実行設定 {} を作りました（戦略は「保有し続ける」。ほかの戦略は examples/run.*.example.toml を参照して書き換えます）",
         a.out.display()
     );
+    // 空白を含むパスも 1 つの引数になるように表示する
+    let arg = |p: &std::path::Path| {
+        let s = p.display().to_string();
+        if s.contains(char::is_whitespace) {
+            format!("\"{s}\"")
+        } else {
+            s
+        }
+    };
     println!("\n次は、バックテストを実行して結果を見ます:");
-    println!("  crypto-analyzer backtest --config {}", a.out.display());
-    println!("  crypto-analyzer report --run <実行 ID>");
+    println!(
+        "  crypto-analyzer --db {} backtest --config {}",
+        arg(db_path),
+        arg(&a.out)
+    );
+    println!(
+        "  crypto-analyzer --db {} report --run <実行 ID>",
+        arg(db_path)
+    );
     Ok(())
 }
 

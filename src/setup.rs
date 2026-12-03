@@ -120,7 +120,8 @@ pub fn pair_for<'a>(api: &'a ApiConditions, asset: &str) -> Option<&'a ApiPair> 
         .find(|p| p.base.eq_ignore_ascii_case(asset))
 }
 
-/// 銘柄リスト `name` の、今入っている銘柄（なければ `None`）。
+/// 銘柄リスト `name` に入ったことのある銘柄（なければ `None`）。除外した銘柄は「（除外済み）」を付ける
+/// （バックテストは期間の中の時点ごとの銘柄を読むので、除外済みの銘柄も入ることがある）。
 fn watchlist_members(conn: &Connection, name: &str) -> Result<Option<Vec<String>>> {
     use rusqlite::OptionalExtension;
     let id: Option<i64> = conn
@@ -132,11 +133,18 @@ fn watchlist_members(conn: &Connection, name: &str) -> Result<Option<Vec<String>
         .optional()?;
     let Some(id) = id else { return Ok(None) };
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT asset FROM watchlist_members
-         WHERE watchlist_id = ?1 AND removed_at IS NULL ORDER BY asset",
+        "SELECT asset, MAX(removed_at IS NOT NULL) FROM watchlist_members
+         WHERE watchlist_id = ?1 GROUP BY asset ORDER BY asset",
     )?;
     let members = stmt
-        .query_map([id], |r| r.get(0))?
+        .query_map([id], |r| {
+            let (a, removed): (String, bool) = (r.get(0)?, r.get(1)?);
+            Ok(if removed {
+                format!("{a}（除外済み）")
+            } else {
+                a
+            })
+        })?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     Ok(Some(members))
 }
@@ -249,6 +257,14 @@ pub fn run(
     for pair in &pairs {
         let mut got = candles.fetch(pair, INTERVAL, range)?;
         got.retain(|c| c.close_time(INTERVAL) <= now);
+        // 作る実行設定の期間（`to` まで）の中で確定する足がなければ、バックテストできない
+        if !got.iter().any(|c| c.close_time(INTERVAL) <= to) {
+            return Err(Error::Invalid(format!(
+                "{pair} の日足で、{}〜{} の間に確定したものがありません。開始日をもっと前にしてください",
+                plan.since.to_jst_date(),
+                to.to_jst_date()
+            )));
+        }
         batch.push((pair.clone(), got));
     }
     store_refreshed_candles(conn, &plan.exchange, INTERVAL, &batch, &source, now)?;
@@ -257,15 +273,19 @@ pub fn run(
     // 期間の中で手数料を当てられない時点があれば知らせる（行は自動では補わない）
     let catalog = Catalog::load(conn)?;
     let mut fee_problems = Vec::new();
+    // バックテストは期間の終わりの時刻も判断に使うので、終わりの時刻まで含めて確かめる
+    let check_to = to.plus_ms(1);
     for pair in &pairs {
-        for (f, t) in catalog.missing_fee_periods(&plan.exchange, pair, plan.since, to) {
+        for (f, t) in catalog.missing_fee_periods(&plan.exchange, pair, plan.since, check_to) {
             fee_problems.push(format!(
                 "{pair}: 手数料の行がない期間 {}〜{}",
                 f.to_jst_string(),
                 t.to_jst_string()
             ));
         }
-        for u in catalog.unverified_fee_periods(Some(&plan.exchange), Some(pair), plan.since, to) {
+        for u in
+            catalog.unverified_fee_periods(Some(&plan.exchange), Some(pair), plan.since, check_to)
+        {
             if u.blocks() {
                 fee_problems.push(format!(
                     "{pair}: 手数料の改定日が分からない期間 {}〜{}",
@@ -613,6 +633,44 @@ taker_rate = "0.001"
             Some(format!("equal_weight:{name}").as_str())
         );
         assert!(check_benchmarks(&p).is_ok());
+    }
+
+    #[test]
+    fn no_closed_candle_in_the_period_is_rejected() {
+        let db = Db::open_in_memory().unwrap();
+        // 開始日が昨日で、日足の区切りが JST の 9 時。今は 8 時半なので、期間の中で確定した足がない
+        let p = SetupPlan {
+            since: t("2026-02-28"),
+            ..plan(&[])
+        };
+        let e = run(
+            db.conn(),
+            &bitbank(),
+            &UtcDayCandles,
+            &p,
+            t("2026-03-01T08:30:00+09:00"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("開始日をもっと前"), "{e}");
+    }
+
+    #[test]
+    fn a_watchlist_with_a_removed_member_is_rejected() {
+        let db = Db::open_in_memory().unwrap();
+        let now = t("2026-03-01T10:00:00+09:00");
+        run(db.conn(), &bitbank(), &FakeCandles, &plan(&["ETH"]), now).unwrap();
+        // ETH を除外した銘柄リストは、期間の中では ETH を含むことがあるので使わない
+        db.conn()
+            .execute(
+                "UPDATE watchlist_members SET removed_at = 1 WHERE asset = 'ETH'",
+                [],
+            )
+            .unwrap();
+        let e = run(db.conn(), &bitbank(), &FakeCandles, &plan(&[]), now)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("除外済み"), "{e}");
     }
 
     #[test]
