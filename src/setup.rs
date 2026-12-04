@@ -5,8 +5,9 @@
 //! 実行設定ファイルの中身の作成までを続けて行う。対話式の `setup` コマンドと、操作画面（#56）の
 //! 初回セットアップの両方から呼ぶ。
 //!
-//! 作る実行設定は「保有し続ける」（`hold`）戦略で、比較の起点にするためのもの。ほかの戦略は
-//! `examples/run.*.example.toml` を参照して書き換える（本ツールは戦略を推奨しない）。
+//! 作る実行設定は「保有し続ける」（`hold`）戦略で、比較の起点にするためのもの。保有する銘柄は、
+//! BTC 以外で最初に選んだ銘柄（BTC だけなら BTC。BTC の保有は比較基準 `hold:BTC` に常に入るため）。
+//! ほかの戦略は `examples/run.*.example.toml` を参照して書き換える（本ツールは戦略を推奨しない）。
 
 use rusqlite::Connection;
 use rust_decimal::Decimal;
@@ -41,6 +42,15 @@ pub struct SetupPlan {
 }
 
 impl SetupPlan {
+    /// 作る実行設定の「保有し続ける」戦略の銘柄。BTC 以外で最初に選んだ銘柄で、BTC だけなら BTC
+    /// （BTC の保有は比較基準 `hold:BTC` に常に入るので、ほかの銘柄を選んだなら、その銘柄と比べる）。
+    pub fn hold_asset(&self) -> &str {
+        self.assets
+            .iter()
+            .find(|a| a.as_str() != REQUIRED_ASSET)
+            .map_or(REQUIRED_ASSET, String::as_str)
+    }
+
     /// 銘柄を大文字にそろえ、重複を除き、BTC がなければ先頭に足す。
     pub fn new(
         exchange: &str,
@@ -314,7 +324,7 @@ pub fn run_config_toml(plan: &SetupPlan, to: Timestamp) -> String {
 #
 #   crypto-analyzer backtest --config <このファイル>
 #
-# 戦略は「保有し続ける」（hold）で、比較の起点にするためのもの。ほかの戦略を試すときは
+# 戦略は「保有し続ける」（hold。銘柄は BTC 以外で最初に選んだもの）で、比較の起点にするためのもの。ほかの戦略を試すときは
 # examples/run.*.example.toml を参照して [strategy] を書き換える（本ツールは戦略を推奨しない）。
 
 [run]
@@ -347,7 +357,7 @@ delist_slippage_rate = "0.02"
         watchlist = quote(&plan.watchlist),
         initial = fmt_dec(plan.initial_jpy),
         benchmarks = benchmarks.join(", "),
-        asset = quote(&plan.assets[0]),
+        asset = quote(plan.hold_asset()),
     )
 }
 
@@ -434,6 +444,12 @@ mod tests {
         assert_eq!(p.assets, ["BTC", "ETH"]);
         assert_eq!(p.benchmarks, ["hold:ETH", "equal_weight:main", "cash"]);
         assert_eq!(plan(&[]).benchmarks, ["cash"]);
+        // 保有する銘柄は、BTC 以外で最初に選んだ銘柄（BTC だけなら BTC）
+        assert_eq!(p.hold_asset(), "ETH");
+        assert_eq!(plan(&["xrp", "btc", "eth"]).hold_asset(), "XRP");
+        assert_eq!(plan(&["btc"]).hold_asset(), "BTC");
+        assert_eq!(plan(&[]).hold_asset(), "BTC");
+        assert!(run_config_toml(&p, t("2026-02-01")).contains("asset = \"ETH\""));
         assert!(SetupPlan::new("bitbank", &[], "", vec![], t("2026-01-01"), dec("1")).is_err());
         assert!(SetupPlan::new("bitbank", &[], "m", vec![], t("2026-01-01"), dec("0")).is_err());
     }

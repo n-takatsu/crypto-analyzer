@@ -1747,8 +1747,9 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
         publish_new_file(&a.out, text.as_bytes())?;
     }
     println!(
-        "実行設定 {} を作りました（戦略は「保有し続ける」。ほかの戦略は examples/run.*.example.toml を参照して書き換えます）",
-        a.out.display()
+        "実行設定 {} を作りました（戦略は「{} を保有し続ける」。ほかの戦略は examples/run.*.example.toml を参照して書き換えます）",
+        a.out.display(),
+        plan.hold_asset()
     );
     // 空白を含むパスも 1 つの引数になるように表示する
     let arg = |p: &std::path::Path| {
