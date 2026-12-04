@@ -470,7 +470,7 @@ impl App {
         b.push_str(&self.form(
             "backtest/config",
             &format!(
-                "<p><label>実行設定ファイル <input name=\"name\" value=\"run.ui.toml\" size=\"20\"></label></p>\
+                "<p><label>実行設定ファイル <input name=\"name\" value=\"{name}\" size=\"20\"></label></p>\
                  <p><label>取引所 <select name=\"exchange\">{ex}</select></label> \
                  <label>足の間隔 <select name=\"interval\">{iv}</select></label> \
                  <label>銘柄リスト <select name=\"watchlist\">{wl}</select></label></p>\
@@ -495,6 +495,7 @@ impl App {
                 iv = options(&intervals, Some("1day")),
                 wl = options(&wl_refs, Some("main")),
                 st = options(&STRATEGIES, None),
+                name = esc(&self.free_config_name("run.ui")),
             ),
             "実行設定ファイルを作る",
         ));

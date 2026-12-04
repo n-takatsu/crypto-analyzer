@@ -392,6 +392,20 @@ impl App {
     }
 
     /// 初回セットアップのフォーム（`setup` と同じ処理）。
+    /// 実行設定ファイルの名前の既定値（`<stem>.toml` か、それがあれば `<stem>-2.toml` などのまだない名前）。
+    pub(super) fn free_config_name(&self, stem: &str) -> String {
+        (1..100)
+            .map(|n| {
+                if n == 1 {
+                    format!("{stem}.toml")
+                } else {
+                    format!("{stem}-{n}.toml")
+                }
+            })
+            .find(|n| !self.out_dir.join(n).exists())
+            .unwrap_or_else(|| format!("{stem}.toml"))
+    }
+
     pub(super) fn setup_page(&self) -> Result<String> {
         let year_ago = now().plus_ms(-365 * 86_400_000).to_jst_date();
         let mut b = String::from(
@@ -412,9 +426,10 @@ impl App {
                  <span class=\"note\">hold:BTC は常に含まれます。選べるのは hold:&lt;選んだ銘柄&gt;・equal_weight:&lt;銘柄リスト&gt;・cash。空なら、BTC 以外の銘柄の hold、銘柄が 2 つ以上なら equal_weight、cash を使います。</span></p>\
                  <p><label>開始日（YYYY-MM-DD） <input name=\"since\" value=\"{year_ago}\" size=\"12\"></label> \
                  <label>元手（円） <input name=\"initial_jpy\" value=\"{}\" size=\"10\"></label></p>\
-                 <p><label>実行設定ファイル <input name=\"out\" value=\"run.local.toml\" size=\"20\"></label></p>",
+                 <p><label>実行設定ファイル <input name=\"out\" value=\"{}\" size=\"20\"></label></p>",
                 options(&EXCHANGES, None),
-                setup::DEFAULT_INITIAL_JPY
+                setup::DEFAULT_INITIAL_JPY,
+                esc(&self.free_config_name("run.local")),
             ),
             "セットアップする",
         ));
@@ -718,9 +733,10 @@ impl App {
         files::publish_new_file(&out, setup::run_config_toml(&plan, r.to).as_bytes())?;
         let _ = write!(
             b,
-            "<p>実行設定 {} を作りました（比較基準 hold:BTC, {}）。バックテストは、今はコマンドで行います: <code>crypto-analyzer --db {} backtest --config {}</code></p>",
+            "<p>実行設定 {} を作りました（比較基準 hold:BTC, {}）。<a href=\"{}\">バックテストのページ</a>で選んで実行できます（コマンドなら <code>crypto-analyzer --db {} backtest --config {}</code>）。</p>",
             esc(&out.display().to_string()),
             esc(&plan.benchmarks.join(", ")),
+            self.link("backtest"),
             esc(&self.db_label),
             esc(out_name)
         );
@@ -1091,6 +1107,17 @@ source_url = "https://example.com/fee"
         let (s, body) = post(&mut e.app, "setup", &fields);
         assert_eq!(s, 200, "{body}");
         assert!(body.contains("実行設定"), "{body}");
+        // 結果から、バックテストのページへ進める
+        assert!(
+            body.contains(&format!("href=\"{}\"", e.app.link("backtest"))),
+            "{body}"
+        );
+        // 既定のファイル名は、まだない名前にする
+        let page = String::from_utf8(get(&mut e.app, "setup").body).unwrap();
+        assert!(page.contains("value=\"run.local.toml\""), "{page}");
+        std::fs::write(e.dir.join("run.local.toml"), "").unwrap();
+        let page = String::from_utf8(get(&mut e.app, "setup").body).unwrap();
+        assert!(page.contains("value=\"run.local-2.toml\""), "{page}");
         let text = std::fs::read_to_string(e.dir.join("run.test.toml")).unwrap();
         // コマンドと同じ処理で作ったもの
         let cmd = Db::open_in_memory().unwrap();
