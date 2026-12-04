@@ -469,7 +469,7 @@ impl App {
 body {{ font-family: system-ui, sans-serif; margin: 0; color: #1d232a; background: #f7f8fa; }}
 header {{ background: #1d3557; color: #fff; padding: 0.6rem 1rem; display: flex; gap: 1.2rem; align-items: baseline; flex-wrap: wrap; }}
 header a {{ color: #fff; }}
-main {{ padding: 1rem; max-width: 72rem; }}
+main {{ padding: 1rem; max-width: 100rem; }}
 table {{ border-collapse: collapse; background: #fff; }}
 th, td {{ border: 1px solid #d0d5dc; padding: 0.3rem 0.6rem; text-align: left; vertical-align: top; }}
 th {{ background: #eef1f5; }}
@@ -480,8 +480,10 @@ form {{ background: #fff; border: 1px solid #d0d5dc; padding: 0.5rem 0.8rem; mar
 td form {{ border: 0; padding: 0; margin: 0; background: none; }}
 input, select, button {{ font: inherit; }}
 .wide {{ overflow-x: auto; }}
+.wide th, .wide td {{ white-space: nowrap; }}
 svg {{ background: #fff; border: 1px solid #d0d5dc; }}
-.legend {{ list-style: none; padding: 0; display: flex; gap: 1rem; flex-wrap: wrap; }}
+.legend {{ list-style: none; padding: 0; display: flex; gap: 0.4rem 1.4rem; flex-wrap: wrap; }}
+.swatch {{ display: inline-block; width: 2rem; vertical-align: middle; margin-right: 0.4rem; }}
 </style>
 </head>
 <body>
