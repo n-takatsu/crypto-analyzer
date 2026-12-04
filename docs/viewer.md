@@ -38,6 +38,18 @@ viewer/.venv/bin/pip install -r viewer/requirements.txt
 viewer/.venv/bin/python viewer/serve.py --db data/crypto-analyzer.db
 ```
 
+### Windows（PowerShell）
+
+venv の中のプログラムは `viewer\.venv\Scripts\` にあります。リポジトリのフォルダで実行します。
+
+```powershell
+python -m venv viewer\.venv
+viewer\.venv\Scripts\pip install -r viewer\requirements.txt
+viewer\.venv\Scripts\python viewer\serve.py --db data\crypto-analyzer.db
+```
+
+Windows では、`serve.py` が Datasette を子のプロセスで動かし、終わるまでデータベースのロックを持って待ちます（`Ctrl+C` で両方止まります）。
+
 ## 画面
 
 画面のクエリは `viewer/queries/*.sql` にあります。データベースの名前のページの「Queries」から開きます。

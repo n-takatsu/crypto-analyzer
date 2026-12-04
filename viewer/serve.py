@@ -23,13 +23,20 @@
 
 import argparse
 import errno
-import fcntl
 import sqlite3
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+if os.name == "nt":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+else:
+    import fcntl
 
 HERE = Path(__file__).resolve().parent
 QUERIES = HERE / "queries"
@@ -66,9 +73,10 @@ def hold_db_lock(db: Path):
     """データベースのロック（`<DB>.lock`）を共有で取り、取った記述子を返す。復元の最中（占有で
     持たれている）なら None。
 
-    crypto-analyzer（Rust）と同じく flock で取る。`db` は正規化した場所（シンボリックリンクを
-    たどった実体）を渡す。記述子は Datasette に引き継ぐ（exec の後も閉じない）ので、閲覧ツールが
-    終わるまでロックを持ち続ける。
+    crypto-analyzer（Rust の `File::try_lock_shared`）と同じく、Unix では flock、Windows では
+    LockFileEx で取る。`db` は正規化した場所（シンボリックリンクをたどった実体）を渡す。Unix では
+    記述子を Datasette に引き継ぐ（exec の後も閉じない）。Windows では Datasette を子プロセスで
+    動かし、このプロセスが終わるまで持つ。どちらも、閲覧ツールが終わるまでロックを持ち続ける。
 
     閲覧専用のアカウント（データの置き場に書き込めない、#43）でも取れるよう、書き込みで開けなければ
     読み取りだけで開く（flock は読み取りだけで開いたファイルでも取れる）。そのアカウントはロックの
@@ -83,15 +91,53 @@ def hold_db_lock(db: Path):
             raise
         fd = os.open(path, os.O_RDONLY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        return None
+        if not lock_shared_nb(fd):
+            os.close(fd)
+            return None
     except BaseException:
         os.close(fd)
         raise
-    os.set_inheritable(fd, True)
+    if os.name != "nt":
+        os.set_inheritable(fd, True)
     return fd
+
+
+def lock_shared_nb(fd: int) -> bool:
+    """共有のロックを待たずに取る。ほかが占有で持っていれば False。"""
+    if os.name != "nt":
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+    # Rust の Windows 版と同じく、先頭から全範囲を LockFileEx で取る（占有と共有の組み合わせが同じに働く）
+    LOCKFILE_FAIL_IMMEDIATELY = 0x1
+    ERROR_LOCK_VIOLATION = 33
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    lock_file_ex = kernel32.LockFileEx
+    lock_file_ex.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    lock_file_ex.restype = wintypes.BOOL
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_void_p),
+            ("InternalHigh", ctypes.c_void_p),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+
+    ov = Overlapped()
+    handle = msvcrt.get_osfhandle(fd)
+    if lock_file_ex(handle, LOCKFILE_FAIL_IMMEDIATELY, 0, 0xFFFFFFFF, 0xFFFFFFFF, ctypes.byref(ov)):
+        return True
+    err = ctypes.get_last_error()
+    if err == ERROR_LOCK_VIOLATION:
+        return False
+    raise ctypes.WinError(err)
 
 
 def schema_version(db: Path):
@@ -184,7 +230,8 @@ def main() -> int:
 
     meta = tempfile.NamedTemporaryFile("w", suffix=".json", prefix="crypto-analyzer-viewer-", delete=False, encoding="utf-8")
     with meta:
-        json.dump(metadata(db), meta, ensure_ascii=False)
+        # ASCII だけで書く（Datasette は既定の文字コードで読むので、Windows の cp932 でも読めるように）
+        json.dump(metadata(db), meta, ensure_ascii=True)
 
     cmd = [
         sys.executable, "-m", "datasette", "serve", str(db),
@@ -200,7 +247,16 @@ def main() -> int:
         "--setting", "suggest_facets", "off",
     ]
     print(f"http://{HOST}:{args.port}/ で開きます（Ctrl+C で止める）", file=sys.stderr)
-    os.execv(sys.executable, cmd)
+    if os.name != "nt":
+        os.execv(sys.executable, cmd)
+    # Windows の execv は新しいプロセスを作ってこのプロセスを終える（ロックが外れる）ので、
+    # 子プロセスで動かし、終わるまでロックを持って待つ。Ctrl+C は子にも届くので、子の終わりを待つ
+    with subprocess.Popen(cmd) as proc:
+        while True:
+            try:
+                return proc.wait()
+            except KeyboardInterrupt:
+                continue
 
 
 if __name__ == "__main__":
