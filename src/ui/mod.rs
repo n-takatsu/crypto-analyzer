@@ -30,6 +30,7 @@ use crate::{Error, Result};
 
 mod backtest;
 mod conditions;
+mod refill;
 
 pub use conditions::EXCHANGES;
 
@@ -450,6 +451,11 @@ impl App {
             "backtest/run" => ("backtest", self.post_backtest_run(form)),
             _ => return self.not_found(),
         };
+        if let Err(e) = &result
+            && let Some(r) = self.refilled_error(back, path, form, e)
+        {
+            return r;
+        }
         let back = format!("<p><a href=\"{}\">戻る</a></p>", self.link(back));
         match result {
             Ok(body) => Response::html(200, self.page("結果", &format!("{body}{back}"))),
@@ -461,6 +467,40 @@ impl App {
                 ),
             ),
         }
+    }
+
+    /// 断った送信の元のページを出し直す: 送ったフォームに値を入れ直し、その直前に理由を置く
+    /// （入れ直さずに直せるように）。フォームが見つからない（同じ送り先が複数ある）ときは `None`。
+    fn refilled_error(&self, back: &str, path: &str, form: &Form, e: &Error) -> Option<Response> {
+        let (title, page) = match back {
+            "conditions" => ("取引所・銘柄", self.conditions_page()),
+            "fees" => ("手数料", self.fees_page()),
+            "candles" => ("ローソク足", self.candles_page()),
+            "setup" => ("初回セットアップ", self.setup_page()),
+            "backtest" => ("バックテスト", self.backtest_page()),
+            _ => return None,
+        };
+        let msg = e.to_string();
+        let msg = msg.strip_prefix("不正なデータ: ").unwrap_or(&msg);
+        let notice = format!(
+            "<p id=\"err\" class=\"stopped\">{}</p><p class=\"note\">入れた値は残っています。直してから、もう一度送ってください。</p>",
+            esc(msg)
+        );
+        let filled = refill::refill(
+            &page.ok()?,
+            &format!("/{}/{path}", self.token),
+            form,
+            &notice,
+        )?;
+        Some(Response::html(
+            400,
+            self.page(
+                title,
+                &format!(
+                    "<p class=\"stopped\">できませんでした（<a href=\"#err\">理由と、入れた値を残したフォームへ</a>）。</p>{filled}"
+                ),
+            ),
+        ))
     }
 
     fn not_found(&self) -> Response {

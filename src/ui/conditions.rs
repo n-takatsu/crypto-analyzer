@@ -1011,6 +1011,53 @@ pub(super) mod tests {
         out
     }
 
+    /// 断った送信は、元のページを出し直し、送った値を入れたフォームの直前に理由を置く。
+    #[test]
+    fn rejected_forms_keep_the_values() {
+        let mut e = env("refill");
+        let app = &mut e.app;
+        let (s, body) = post(
+            app,
+            "setup",
+            &[
+                ("exchange", "bitbank"),
+                ("assets", "ETH"),
+                ("watchlist", "w2"),
+                ("benchmarks", "cash"),
+                ("since", "not-a-date"),
+                ("initial_jpy", "12345"),
+                ("out", "run.x.toml"),
+            ],
+        );
+        assert_eq!(s, 400, "{body}");
+        assert!(body.contains("<h1>初回セットアップ</h1>"), "{body}");
+        assert!(body.contains("id=\"err\""), "{body}");
+        assert!(body.contains("入れた値は残っています"), "{body}");
+        for v in [
+            "name=\"assets\" value=\"ETH\"",
+            "value=\"w2\"",
+            "value=\"cash\" name=\"benchmarks\"",
+            "value=\"not-a-date\"",
+            "value=\"12345\"",
+            "value=\"run.x.toml\"",
+        ] {
+            assert!(body.contains(v), "{v}: {body}");
+        }
+        assert!(!e.dir.join("run.x.toml").exists());
+        // ローソク足の取得も、送った値を残す
+        let (s, body) = post(
+            app,
+            "candles/fetch",
+            &[
+                ("pair", "bitbank:btc_jpy"),
+                ("interval", "1day"),
+                ("from", "x"),
+            ],
+        );
+        assert_eq!(s, 400, "{body}");
+        assert!(body.contains("value=\"x\""), "{body}");
+    }
+
     /// 銘柄・比較基準は、登録済みの銘柄から選べ（チェックボックス・プルダウン）、選んだ値と欄に打った値を
     /// 合わせて受け取る（重なりは 1 つにする）。
     #[test]
