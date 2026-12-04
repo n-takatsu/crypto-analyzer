@@ -424,6 +424,22 @@ impl App {
                 ),
             );
         }
+        // 実行設定の作成は、断ったときに入れた値を残してフォームを出し直す
+        if path == "backtest/config" {
+            return match self.post_backtest_config(form) {
+                Ok(body) => Response::html(
+                    200,
+                    self.page(
+                        "結果",
+                        &format!(
+                            "{body}<p><a href=\"{}\">戻る</a></p>",
+                            self.link("backtest")
+                        ),
+                    ),
+                ),
+                Err(e) => self.config_error_response(form, &e),
+            };
+        }
         let (back, result) = match path {
             "sync" => ("conditions", self.post_sync(form)),
             "watchlist/add" => ("conditions", self.post_watchlist_add(form)),
@@ -431,7 +447,6 @@ impl App {
             "fees/add" => ("fees", self.post_fee_add(form)),
             "candles/fetch" => ("candles", self.post_candles_fetch(form)),
             "setup" => ("setup", self.post_setup(form)),
-            "backtest/config" => ("backtest", self.post_backtest_config(form)),
             "backtest/run" => ("backtest", self.post_backtest_run(form)),
             _ => return self.not_found(),
         };
