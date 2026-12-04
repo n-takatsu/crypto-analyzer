@@ -221,8 +221,9 @@ impl App {
             &format!(
                 "<p><label>取引所 <select name=\"exchange\">{}</select></label> \
                  <label>開始日（任意。YYYY-MM-DD） <input name=\"since\" size=\"12\"></label></p>\
-                 <p><label>銘柄リスト（任意） <input name=\"watchlist\" size=\"10\"></label></p>\
-                 <p>加える銘柄（任意）: {}</p>",
+                 <p>銘柄リストに加える（任意）: <label>銘柄リストの名前 <input name=\"watchlist\" value=\"main\" size=\"10\"></label><br>\
+                 加える銘柄: {}<br>\
+                 <span class=\"note\">銘柄を選ばなければ、銘柄リストは変えません（売買ペアと手数料の登録だけ行います）。</span></p>",
                 options(&EXCHANGES, None),
                 asset_picker(conn, "assets", &[], "")?
             ),
@@ -539,16 +540,21 @@ impl App {
     pub(super) fn post_sync(&mut self, f: &Form) -> Result<String> {
         let exchange = supported(f.required("exchange", "取引所")?)?;
         let since = f.get("since").map(Timestamp::parse).transpose()?;
-        let watchlist = f.get("watchlist");
         let assets = f
             .joined("assets")
             .map(|a| split_assets(&a))
             .unwrap_or_default();
-        if watchlist.is_some() != !assets.is_empty() {
-            return Err(Error::Invalid(
-                "銘柄リストに加えるときは、銘柄リストの名前と銘柄の両方を入れてください".into(),
-            ));
-        }
+        // 銘柄を選ばなければ、銘柄リストの名前が入っていても銘柄リストは変えない
+        let watchlist = if assets.is_empty() {
+            None
+        } else {
+            Some(f.get("watchlist").ok_or_else(|| {
+                Error::Invalid(
+                    "銘柄を加える銘柄リストの名前を入れてください（銘柄リストに加えないなら、銘柄の選択を外してください）"
+                        .into(),
+                )
+            })?)
+        };
         let api = self.public.conditions(exchange)?;
         let opts = sync::SyncOptions {
             register: true,
@@ -1018,8 +1024,18 @@ pub(super) mod tests {
             "{page}"
         );
         assert!(page.contains("name=\"assets\" value=\"BTC\""), "{page}");
-        let (s, body) = post(app, "sync", &[("exchange", "bitbank")]);
+        // 銘柄を選ばなければ、銘柄リストの名前（既定の main）があっても登録だけ行う
+        let (s, body) = post(
+            app,
+            "sync",
+            &[("exchange", "bitbank"), ("watchlist", "main")],
+        );
         assert_eq!(s, 200, "{body}");
+        assert!(!body.contains("銘柄リスト main に"), "{body}");
+        // 銘柄を選んで、銘柄リストの名前がなければ断る
+        let (s, body) = post(app, "sync", &[("exchange", "bitbank"), ("assets", "ETH")]);
+        assert_eq!(s, 400, "{body}");
+        assert!(body.contains("銘柄リストの名前を入れてください"), "{body}");
         let page = String::from_utf8(get(app, "setup").body).unwrap();
         assert!(
             page.contains("name=\"assets\" value=\"BTC\" checked>"),
