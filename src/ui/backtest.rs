@@ -584,6 +584,24 @@ impl App {
         )))
     }
 
+    /// 銘柄リストの今の銘柄（銘柄リストがなければ `None`）。
+    fn watchlist_assets(&self, name: &str) -> Option<Vec<String>> {
+        let conn = self.db.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.asset FROM watchlist_members m JOIN watchlists w USING (watchlist_id)
+                 WHERE w.name = ?1 AND (m.removed_at IS NULL OR m.removed_at > ?2)
+                 GROUP BY m.asset ORDER BY m.asset",
+            )
+            .ok()?;
+        let assets: Vec<String> = stmt
+            .query_map(rusqlite::params![name, now().ms()], |r| r.get(0))
+            .ok()?
+            .filter_map(|r| r.ok())
+            .collect();
+        (!assets.is_empty()).then_some(assets)
+    }
+
     /// 操作画面を起動したフォルダーの `*.toml`（名前と、使えるなら内容の要約、使えなければその理由）。
     fn config_files(&self) -> Vec<(String, std::result::Result<String, String>)> {
         let Ok(dir) = std::fs::read_dir(&self.out_dir) else {
@@ -609,14 +627,37 @@ impl App {
                             ));
                         }
                         let r = &file.run;
+                        // 保有・積立の銘柄（どの銘柄を買う戦略か分かるように）
+                        let st = &file.strategy;
+                        let mut strategy = st.name.clone();
+                        let targets: Vec<&str> =
+                            st.targets.iter().map(|t| t.asset.as_str()).collect();
+                        if let Some(a) = &st.asset {
+                            strategy.push_str(&format!("（銘柄 {a}）"));
+                        } else if !targets.is_empty() {
+                            strategy.push_str(&format!("（銘柄 {}）", targets.join("・")));
+                        }
+                        if !file.phases.is_empty() {
+                            strategy.push_str("（段階の切替あり）");
+                        }
+                        let members = self
+                            .watchlist_assets(&r.watchlist)
+                            .map(|m| format!("（{}）", m.join("・")))
+                            .unwrap_or_else(|| "（データベースにありません）".into());
+                        let mut benchmarks = vec!["hold:BTC".to_string()];
+                        for b in &r.benchmarks {
+                            if !benchmarks.contains(b) {
+                                benchmarks.push(b.clone());
+                            }
+                        }
                         Ok(format!(
-                            "{} / {} / {} / {}〜{} / 銘柄リスト {} / 元手 {} 円",
-                            file.strategy.name,
+                            "{strategy} / {} / {} / {}〜{} / 銘柄リスト {}{members} / 比較基準 {} / 元手 {} 円",
                             r.exchange,
                             r.interval,
                             r.from,
                             r.to,
                             r.watchlist,
+                            benchmarks.join("・"),
                             r.initial_jpy
                         ))
                     })
@@ -1164,6 +1205,10 @@ mod tests {
         assert!(!e.dir.join("run.bad.toml").exists());
         let page = String::from_utf8(get(&mut e.app, "backtest").body).unwrap();
         assert!(page.contains("value=\"run.hold.toml\""), "{page}");
+        // 内容の欄に、保有する銘柄・銘柄リストの銘柄・比較基準を出す
+        assert!(page.contains("hold（銘柄 BTC）"), "{page}");
+        assert!(page.contains("銘柄リスト main（BTC・ETH）"), "{page}");
+        assert!(page.contains("比較基準 hold:BTC・hold:ETH・cash"), "{page}");
         assert!(page.contains("value=\"run.mom.toml\""), "{page}");
 
         // 2 つ選ぶと、複数パターンの比較として動かす
