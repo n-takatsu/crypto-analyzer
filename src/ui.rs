@@ -514,41 +514,63 @@ fn single_header<'a>(rq: &'a tiny_http::Request, name: &str) -> Option<&'a str> 
     it.next().is_none().then(|| first.value.as_str())
 }
 
-/// `stop` が立つまで、要求を 1 つずつ処理する。
+/// 応答を返す（返せなくても、ブラウザが先に切ったなどなので、待ち受けは続ける）。
+fn respond(rq: tiny_http::Request, resp: Response) {
+    let headers = resp.headers();
+    let mut out = tiny_http::Response::from_data(resp.body).with_status_code(resp.status);
+    for (k, v) in headers {
+        if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            out.add_header(h);
+        }
+    }
+    let _ = rq.respond(out);
+}
+
+/// 本文を読み終えた要求（画面の処理に渡すもの）。
+struct Received {
+    rq: tiny_http::Request,
+    body: Vec<u8>,
+}
+
+/// `stop` が立つまで、要求を処理する。
+///
+/// 本文は、要求ごとのスレッドで読み終えてから、画面の処理（1 つずつ順に）に渡す。`tiny_http` は
+/// 1024 バイトを超える本文を、読む側が読むときに接続から読み（時間切れはない）、読み残した本文は
+/// 要求を手放すときに読み切ろうとする。画面の処理の中で読むと、本文を送らない要求 1 つで
+/// （合言葉を知らないプロセスからでも）画面全体が止まるため。
 pub fn serve(app: &mut App, server: &tiny_http::Server, stop: &AtomicBool) -> Result<()> {
+    let (tx, rx) = std::sync::mpsc::channel::<Received>();
     while !stop.load(Ordering::SeqCst) {
-        let Some(mut rq) = server.recv_timeout(Duration::from_millis(300))? else {
-            continue;
-        };
-        let mut body = Vec::new();
-        let too_large = match rq.as_reader().take(MAX_BODY + 1).read_to_end(&mut body) {
-            Ok(n) => n as u64 > MAX_BODY,
-            Err(_) => true,
-        };
-        let resp = if too_large {
-            Response::empty(413)
-        } else {
+        // 読み終えた要求を処理する
+        while let Ok(Received { rq, body }) = rx.try_recv() {
             let method = rq.method().as_str().to_string();
             let url = rq.url().to_string();
             let host = single_header(&rq, "Host").map(str::to_string);
             let origin = single_header(&rq, "Origin").map(str::to_string);
-            app.handle(&Request {
+            let resp = app.handle(&Request {
                 method: &method,
                 url: &url,
                 host: host.as_deref(),
                 origin: origin.as_deref(),
                 body: &body,
-            })
-        };
-        let mut out =
-            tiny_http::Response::from_data(resp.body.clone()).with_status_code(resp.status);
-        for (k, v) in resp.headers() {
-            if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
-                out.add_header(h);
-            }
+            });
+            respond(rq, resp);
         }
-        // 応答を返せなくても（ブラウザが先に切ったなど）、待ち受けは続ける
-        let _ = rq.respond(out);
+        let Some(mut rq) = server.recv_timeout(Duration::from_millis(50))? else {
+            continue;
+        };
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut body = Vec::new();
+            match rq.as_reader().take(MAX_BODY + 1).read_to_end(&mut body) {
+                Ok(n) if n as u64 <= MAX_BODY => {
+                    // 画面の処理が終わっていれば（止めた後）、要求は捨てる
+                    let _ = tx.send(Received { rq, body });
+                }
+                Ok(_) => respond(rq, Response::empty(413)),
+                Err(_) => respond(rq, Response::empty(400)),
+            }
+        });
     }
     Ok(())
 }
@@ -802,6 +824,15 @@ mod tests {
             c.read_to_string(&mut s).unwrap();
             s
         };
+        // 本文を送らない書き込みの要求（合言葉なし）があっても、ほかの要求は止まらない
+        let mut stalled = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            stalled,
+            "POST / HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Length: 5000\r\n\r\n"
+        )
+        .unwrap();
+        stalled.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
         let ok = send(&format!("localhost:{port}"), &format!("/{token}/"));
         assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
         assert!(
@@ -815,6 +846,7 @@ mod tests {
         assert!(!bad.contains("操作画面"));
         stop.store(true, Ordering::SeqCst);
         th.join().unwrap().unwrap();
+        drop(stalled);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
