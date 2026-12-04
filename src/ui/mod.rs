@@ -372,6 +372,7 @@ impl App {
         let (title, body) = match path {
             "" => ("ホーム", self.home(host)),
             "backtest" => ("バックテスト", self.backtest_page()),
+            "runs" => ("実行結果", self.runs_page(query)),
             "run" => return backtest::run_response(self, query, host),
             "conditions" => ("取引所・銘柄", self.conditions_page()),
             "fees" => ("手数料", self.fees_page()),
@@ -487,7 +488,7 @@ svg {{ background: #fff; border: 1px solid #d0d5dc; }}
 </style>
 </head>
 <body>
-<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/backtest">バックテスト</a><a href="/{token}/export">条件ファイルに書き出す</a></header>
+<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/backtest">バックテスト</a><a href="/{token}/runs">実行結果</a><a href="/{token}/export">条件ファイルに書き出す</a></header>
 <main>
 <h1>{title}</h1>
 {body}
@@ -510,6 +511,11 @@ svg {{ background: #fff; border: 1px solid #d0d5dc; }}
             esc(&self.db_label)
         );
         b.push_str(&self.interrupted_html()?);
+        // ふだん見る実行結果へ、ホームからすぐ行けるように
+        b.push_str("<h2>最近の実行結果</h2>");
+        let (table, _) = self.runs_table_html(backtest::HOME_RUNS, 0)?;
+        b.push_str(&table);
+        b.push_str(&self.all_runs_link());
         b.push_str("<h2>デモの状態</h2>");
         b.push_str(&self.demo_status(conn)?);
         // 閲覧ツールへのリンク（合言葉を含まない URL。同じ名前の別のポート）
