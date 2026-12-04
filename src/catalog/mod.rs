@@ -3,6 +3,8 @@
 //! すべての問い合わせは「時刻 t で有効なもの」を返す。実行開始時に DB から読み込み、
 //! tick ごとに DB を引かない。予定外の市場イベントを返す口は設けない（§13）。
 
+pub mod export;
+pub mod gaps;
 pub mod import;
 pub mod sync;
 
@@ -171,6 +173,33 @@ pub struct UnverifiedFeePeriod {
 }
 
 impl UnverifiedFeePeriod {
+    /// 利用者に示す説明（`catalog gaps`・`catalog sync`・操作画面で同じ文を使う）。
+    pub fn describe(&self) -> String {
+        let span = format!("{}〜{}", self.from.to_jst_string(), self.to.to_jst_string());
+        if !self.changed {
+            return format!(
+                "手数料を確かめていない期間 {span}（この間に改定されていても検出できません。改定されて元に戻った場合も含みます）"
+            );
+        }
+        let values = match (self.old, self.new) {
+            (Some((om, ot)), Some((nm, nt))) => format!(
+                "maker {} / taker {} → maker {} / taker {}",
+                crate::domain::fmt_dec(om),
+                crate::domain::fmt_dec(ot),
+                crate::domain::fmt_dec(nm),
+                crate::domain::fmt_dec(nt)
+            ),
+            _ => "値の記録なし".to_string(),
+        };
+        if self.resolved {
+            format!("改定日を補った期間 {span}（{values}）")
+        } else {
+            format!(
+                "改定日が分からない期間 {span}（{values}。この期間にかかるバックテストは止まります。改定日からの行を条件ファイルに足してください）"
+            )
+        }
+    }
+
     /// この期間のせいでバックテストを止めるか（改定日を補っていない `changed`）。
     pub fn blocks(&self) -> bool {
         self.changed && !self.resolved

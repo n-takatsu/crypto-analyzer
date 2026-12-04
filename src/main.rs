@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use crypto_analyzer::catalog::{Catalog, UnverifiedFeePeriod, import, sync};
+use crypto_analyzer::catalog::{Catalog, gaps, import, sync};
 use crypto_analyzer::config::RunFile;
 use crypto_analyzer::daemon;
 use crypto_analyzer::domain::{Interval, TimeRange, Timestamp, fmt_dec, parse_dec};
@@ -22,6 +22,7 @@ use crypto_analyzer::engine::walk_forward;
 use crypto_analyzer::engine::{
     PaperOptions, ResumeOptions, RunConfig, resume_paper, run_backtest, run_paper,
 };
+use crypto_analyzer::files::{publish_new_file, replace_file};
 use crypto_analyzer::market_data;
 use crypto_analyzer::report;
 use crypto_analyzer::storage::{self, Db, candles::upsert_candles};
@@ -417,6 +418,14 @@ enum CatalogAction {
         /// YYYY-MM-DD は JST の 0 時、または RFC 3339）。省略すると今から
         #[arg(long)]
         since: Option<String>,
+    },
+    /// 登録済みの条件を、条件ファイル（TOML。catalog import で取り込める）に書き出す
+    ///
+    /// 公開 API で確かめた記録と、確かめられていない期間は含みません。
+    Export {
+        /// 書き出すファイル（既にあれば上書きしない）。省略すると標準出力
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// 手数料の行がない期間と、確かめられていない期間（公開 API で改定を見つけた期間など）を一覧にする
     Gaps {
@@ -868,7 +877,7 @@ fn run(cli: Cli) -> Result<()> {
                 r.confirmed,
                 r.added.len()
             );
-            for line in sync_lines(&exchange, &r) {
+            for line in sync::report_lines(&exchange, &r) {
                 println!("  {line}");
             }
             if let Some(name) = watchlist {
@@ -879,6 +888,20 @@ fn run(cli: Cli) -> Result<()> {
                 println!(
                     "改定日が分からない期間は、その期間にかかるバックテストを止めます。改定日を公式のお知らせで確かめ、その日からの行を条件ファイルに足して `catalog import` で取り込んでください"
                 );
+            }
+        }
+        Command::Catalog {
+            action: CatalogAction::Export { out },
+        } => {
+            let db = Db::open(&cli.db)?;
+            let now = Timestamp(chrono::Utc::now().timestamp_millis());
+            let text = crypto_analyzer::catalog::export::export_toml(db.conn(), now)?;
+            match out {
+                Some(p) => {
+                    publish_new_file(&p, text.as_bytes())?;
+                    println!("条件ファイル {} に書き出しました", p.display());
+                }
+                None => print!("{text}"),
             }
         }
         Command::Catalog {
@@ -899,71 +922,29 @@ fn run(cli: Cli) -> Result<()> {
                 .transpose()?
                 .unwrap_or(now);
             let from = from.as_deref().map(Timestamp::parse).transpose()?;
-            if let Some(f) = from
-                && f >= to
-            {
-                bail!("--from には --to（省略時は現在）より前の時刻を指定してください");
-            }
-            let pairs: Vec<(String, String)> = db
-                .conn()
-                .prepare(
-                    "SELECT exchange, pair FROM instruments
-                     WHERE (?1 IS NULL OR exchange = ?1) AND (?2 IS NULL OR pair = ?2)
-                     ORDER BY exchange, pair",
-                )?
-                .query_map(rusqlite::params![exchange, pair], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            if pairs.is_empty() {
+            let r = gaps::fee_gaps(
+                db.conn(),
+                &catalog,
+                exchange.as_deref(),
+                pair.as_deref(),
+                from,
+                to,
+            )?;
+            if r.pairs == 0 {
                 bail!(
                     "登録済みの売買ペアがありません（先に catalog sync か catalog import で登録してください）"
                 );
             }
-            let mut found = 0usize;
-            for (ex, p) in &pairs {
-                // 調べ始め: 指定がなければ、そのペアの最も古いローソク足から（足がなければ行がない期間は調べない）
-                let start = match from {
-                    Some(f) => Some(f),
-                    None => db
-                        .conn()
-                        .query_row(
-                            "SELECT MIN(open_time) FROM candles WHERE exchange = ?1 AND pair = ?2",
-                            [ex, p],
-                            |r| r.get::<_, Option<i64>>(0),
-                        )?
-                        .map(Timestamp),
-                };
-                let mut lines = Vec::new();
-                if let Some(s) = start.filter(|s| *s < to) {
-                    for (a, b) in catalog.missing_fee_periods(ex, p, s, to) {
-                        lines.push(format!(
-                            "手数料の行がない期間 {}〜{}",
-                            a.to_jst_string(),
-                            b.to_jst_string()
-                        ));
-                    }
-                }
-                for u in catalog.unverified_fee_periods(
-                    Some(ex),
-                    Some(p),
-                    start.unwrap_or(Timestamp(i64::MIN)),
-                    to,
-                ) {
-                    lines.push(unverified_line(u));
-                }
-                if !lines.is_empty() {
-                    println!("{ex} {p}:");
-                    for l in &lines {
-                        println!("  {l}");
-                    }
-                    found += lines.len();
+            for g in &r.found {
+                println!("{} {}:", g.exchange, g.pair);
+                for l in &g.lines {
+                    println!("  {l}");
                 }
             }
-            if found == 0 {
+            if r.found.is_empty() {
                 println!(
                     "手数料の行がない期間・確かめられていない期間は見つかりませんでした（{} ペア）",
-                    pairs.len()
+                    r.pairs
                 );
             }
         }
@@ -1003,18 +984,8 @@ fn run(cli: Cli) -> Result<()> {
             let db = Db::open(&cli.db)?;
             let iv = Interval::parse(&interval)?;
             let range = TimeRange::new(Timestamp::parse(&from)?, Timestamp::parse(&to)?)?;
-            ensure_instrument(&db, &exchange, &pair)?;
-            let candles = src.fetch(&pair, iv, range)?;
             let now = Timestamp(chrono::Utc::now().timestamp_millis());
-            let n = upsert_candles(
-                db.conn(),
-                &exchange,
-                &pair,
-                iv,
-                &candles,
-                &format!("{exchange}_public"),
-                now,
-            )?;
+            let n = market_data::fetch_and_store(db.conn(), src.as_ref(), &pair, iv, range, now)?;
             println!("{exchange} {pair} {interval}: {n} 本を保存しました");
         }
         Command::ImportCsv {
@@ -1025,7 +996,7 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let db = Db::open(&cli.db)?;
             let iv = Interval::parse(&interval)?;
-            ensure_instrument(&db, &exchange, &pair)?;
+            market_data::ensure_instrument(db.conn(), &exchange, &pair)?;
             let f =
                 File::open(&file).with_context(|| format!("{} を開けません", file.display()))?;
             let candles = crypto_analyzer::market_data::csv::read_candles(BufReader::new(f))?;
@@ -1569,48 +1540,6 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn ensure_instrument(db: &Db, exchange: &str, pair: &str) -> Result<()> {
-    let n: i64 = db.conn().query_row(
-        "SELECT COUNT(*) FROM instruments WHERE exchange = ?1 AND pair = ?2",
-        [exchange, pair],
-        |r| r.get(0),
-    )?;
-    if n == 0 {
-        bail!(
-            "{exchange} の {pair} が登録されていません。先に `catalog import` で instruments に登録してください"
-        );
-    }
-    Ok(())
-}
-
-/// 確かめられていない期間 1 つを、一覧の 1 行にする（#47）。
-fn unverified_line(u: &UnverifiedFeePeriod) -> String {
-    let span = format!("{}〜{}", u.from.to_jst_string(), u.to.to_jst_string());
-    if !u.changed {
-        return format!(
-            "手数料を確かめていない期間 {span}（この間に改定されていても検出できません。改定されて元に戻った場合も含みます）"
-        );
-    }
-    let values = match (u.old, u.new) {
-        (Some((om, ot)), Some((nm, nt))) => format!(
-            "maker {} / taker {} → maker {} / taker {}",
-            fmt_dec(om),
-            fmt_dec(ot),
-            fmt_dec(nm),
-            fmt_dec(nt)
-        ),
-        _ => "値の記録なし".to_string(),
-    };
-    if u.resolved {
-        format!("改定日を補った期間 {span}（{values}）")
-    } else {
-        format!(
-            "改定日が分からない期間 {span}（{values}。この期間にかかるバックテストは止まります。改定日からの行を条件ファイルに足してください）"
-        )
-    }
-}
-
-/// 公開 API との照合の結果を、知らせる行にする（#47）。
 struct SetupArgs {
     exchange: Option<String>,
     assets: Vec<String>,
@@ -1786,7 +1715,7 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
         r.sync.confirmed,
         r.sync.added.len()
     );
-    for line in sync_lines(&plan.exchange, &r.sync) {
+    for line in sync::report_lines(&plan.exchange, &r.sync) {
         println!("  {line}");
     }
     println!(
@@ -1843,36 +1772,6 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
     Ok(())
 }
 
-fn sync_lines(exchange: &str, r: &sync::SyncReport) -> Vec<String> {
-    let mut lines = Vec::new();
-    for a in &r.added {
-        lines.push(match a.old {
-            Some((om, ot)) => format!(
-                "{exchange} {}: 手数料が登録済みの値（maker {} / taker {}）と違うため、今から maker {} / taker {} の行を足しました",
-                a.pair,
-                fmt_dec(om),
-                fmt_dec(ot),
-                fmt_dec(a.new.0),
-                fmt_dec(a.new.1)
-            ),
-            None => format!(
-                "{exchange} {}: 手数料 maker {} / taker {} を {} から有効な行として登録しました（これより前の期間は条件ファイルで補ってください）",
-                a.pair,
-                fmt_dec(a.new.0),
-                fmt_dec(a.new.1),
-                a.from.to_jst_string()
-            ),
-        });
-    }
-    for u in &r.periods {
-        lines.push(format!("{exchange} {}: {}", u.pair, unverified_line(u)));
-    }
-    for s in &r.skipped {
-        lines.push(format!("{exchange} {s}"));
-    }
-    lines
-}
-
 /// デモの起動時に、公開 API で現在の手数料を確かめる（#47）。登録済みのペアだけを照合し、違えば今から
 /// 始まる行を足す。取得・照合に失敗しても、警告してデモは続ける（次に確かめたときに、その間を記録する）。
 fn check_fees_on_start(
@@ -1901,7 +1800,7 @@ fn check_fees_on_start(
                 r.confirmed,
                 r.added.len()
             );
-            for line in sync_lines(exchange, &r) {
+            for line in sync::report_lines(exchange, &r) {
                 tracing::warn!("{line}");
             }
         }
@@ -2089,71 +1988,6 @@ fn run_ui(db_path: &std::path::Path, port: u16, viewer_port: u16) -> Result<()> 
     drop(url_file);
     println!("操作画面を止めました");
     Ok(())
-}
-
-/// 中身を同じフォルダーの一時ファイルに書き終えてから、`path` を置き換える（上書きを確かめた後に使う）。
-/// 途中で失敗しても、`path` に書きかけのファイルを残さない。
-fn replace_file(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    let dir = match path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-        _ => std::path::PathBuf::from("."),
-    };
-    let name = path
-        .file_name()
-        .with_context(|| format!("{} はファイル名ではありません", path.display()))?;
-    let tmp = dir.join(format!(
-        ".{}.{}.tmp",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let mut f =
-        File::create_new(&tmp).with_context(|| format!("{} を作成できません", tmp.display()))?;
-    let result = (|| -> anyhow::Result<()> {
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    drop(f);
-    let result = result.and_then(|()| {
-        std::fs::rename(&tmp, path).with_context(|| format!("{} を書けません", path.display()))
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// 中身を同じフォルダーの一時ファイルに書き終えてから、`path` として公開する（既にあれば上書きしない）。
-/// 途中で失敗したら一時ファイルだけを消し、`path` に書きかけのファイルを残さない。
-fn publish_new_file(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    let dir = match path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-        _ => std::path::PathBuf::from("."),
-    };
-    let name = path
-        .file_name()
-        .with_context(|| format!("{} はファイル名ではありません", path.display()))?;
-    let tmp = dir.join(format!(
-        ".{}.{}.tmp",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let mut f =
-        File::create_new(&tmp).with_context(|| format!("{} を作成できません", tmp.display()))?;
-    let result = (|| -> anyhow::Result<()> {
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        // ハードリンクは、同じ名前のファイルがあれば失敗する（上書きしない）
-        std::fs::hard_link(&tmp, path)
-            .with_context(|| format!("{} を作成できません", path.display()))?;
-        Ok(())
-    })();
-    drop(f);
-    // 自分で作った一時ファイルだけを消す
-    let _ = std::fs::remove_file(&tmp);
-    result
 }
 
 fn print_vacuum(r: &storage::runs::VacuumResult) {
