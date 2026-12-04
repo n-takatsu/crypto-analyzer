@@ -409,7 +409,7 @@ impl App {
     pub(super) fn setup_page(&self) -> Result<String> {
         let year_ago = now().plus_ms(-365 * 86_400_000).to_jst_date();
         let mut b = String::from(
-            "<p class=\"note\"><code>setup</code> コマンドと同じ処理です。取引所の公開 API から条件を登録し、選んだ銘柄で銘柄リストを作り、開始日から昨日までの日足を取得して、実行設定ファイル（戦略は「保有し続ける」で、比較の起点）を作ります。BTC は常に含まれます。取得が終わるまで画面は応答しません。</p>",
+            "<p class=\"note\"><code>setup</code> コマンドと同じ処理です。取引所の公開 API から条件を登録し、選んだ銘柄で銘柄リストを作り、開始日から昨日までの日足を取得して、実行設定ファイル（戦略は「保有し続ける」で、比較の起点）を作ります。BTC は常に含まれます。保有する銘柄は、BTC 以外で最初に選んだ銘柄です（BTC だけなら BTC）。取得が終わるまで画面は応答しません。</p>",
         );
         let _ = write!(
             b,
@@ -733,8 +733,9 @@ impl App {
         files::publish_new_file(&out, setup::run_config_toml(&plan, r.to).as_bytes())?;
         let _ = write!(
             b,
-            "<p>実行設定 {} を作りました（比較基準 hold:BTC, {}）。<a href=\"{}\">バックテストのページ</a>で選んで実行できます（コマンドなら <code>crypto-analyzer --db {} backtest --config {}</code>）。</p>",
+            "<p>実行設定 {} を作りました（戦略は「{} を保有し続ける」、比較基準 hold:BTC, {}）。<a href=\"{}\">バックテストのページ</a>で選んで実行できます（コマンドなら <code>crypto-analyzer --db {} backtest --config {}</code>）。</p>",
             esc(&out.display().to_string()),
+            esc(plan.hold_asset()),
             esc(&plan.benchmarks.join(", ")),
             self.link("backtest"),
             esc(&self.db_label),
@@ -1106,7 +1107,7 @@ source_url = "https://example.com/fee"
         ];
         let (s, body) = post(&mut e.app, "setup", &fields);
         assert_eq!(s, 200, "{body}");
-        assert!(body.contains("実行設定"), "{body}");
+        assert!(body.contains("戦略は「ETH を保有し続ける」"), "{body}");
         // 結果から、バックテストのページへ進める
         assert!(
             body.contains(&format!("href=\"{}\"", e.app.link("backtest"))),

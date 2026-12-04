@@ -1206,7 +1206,7 @@ mod tests {
         let page = String::from_utf8(get(&mut e.app, "backtest").body).unwrap();
         assert!(page.contains("value=\"run.hold.toml\""), "{page}");
         // 内容の欄に、保有する銘柄・銘柄リストの銘柄・比較基準を出す
-        assert!(page.contains("hold（銘柄 BTC）"), "{page}");
+        assert!(page.contains("hold（銘柄 ETH）"), "{page}");
         assert!(page.contains("銘柄リスト main（BTC・ETH）"), "{page}");
         assert!(page.contains("比較基準 hold:BTC・hold:ETH・cash"), "{page}");
         assert!(page.contains("value=\"run.mom.toml\""), "{page}");

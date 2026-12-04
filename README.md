@@ -33,7 +33,7 @@ cargo build --release
 - データベースを作る（既定の場所は `data/crypto-analyzer.db`。`--db` で変えられます）。
 - 取引所の公開 API から、売買ペア・最小注文数量・現在の手数料を取得して登録し、選んだ銘柄で銘柄リストを作る。
 - 開始日から昨日までの日足を取得する。
-- 実行設定ファイル `run.local.toml` を作る（戦略は「保有し続ける」で、比較の起点です。`*.local.toml` は `.gitignore` 済み）。
+- 実行設定ファイル `run.local.toml` を作る（戦略は「保有し続ける」で、比較の起点です。保有する銘柄は、BTC 以外で最初に選んだ銘柄です（BTC だけなら BTC）。`*.local.toml` は `.gitignore` 済み）。
 
 ```bash
 target/release/crypto-analyzer setup
