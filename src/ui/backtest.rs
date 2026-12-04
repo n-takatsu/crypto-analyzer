@@ -1,0 +1,1281 @@
+//! 操作画面: バックテストの実行と比較（#57。設計は docs/design.md「画面と入り口」、architecture.md §10.5）。
+//!
+//! - 実行設定ファイル（`*.toml`）を画面で作り、操作画面を起動したフォルダーに置く（上書きしない）。
+//! - バックテストは、操作画面のプロセスの中の別のスレッドで動かす（同時には 1 つだけ。複数の実行設定を
+//!   選ぶと、`backtest` コマンドと同じく複数パターンの比較として順に動かす）。
+//! - 要求には、実行を登録したらすぐに実行 ID を返す。画面は `runs.status` を読み直して状態を示す
+//!   （状態は `runs.status` を正とし、進み具合は参考）。同じ要求を自動では送り直さない。
+//! - 実行は、コマンドと同じく実行のロックを持つ（`engine::lock_backtest_run`）。`running` のまま残り、
+//!   ロックが取れる実行は「中断」として示し、比較には含めない（片付けは `runs delete` で行う）。
+//! - 比較は、`compare`・`risk` コマンドと同じ表と、比較基準との推移のグラフ（SVG）を示す。
+//!   総当たり（`grid`）・評価分析（`evaluate`）の結果は見るだけ（実行はコマンドで行う）。
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+
+use rusqlite::{Connection, OptionalExtension};
+
+use super::conditions::{EXCHANGES, config_file_name, now, options, split_list};
+use super::{App, Form, Response, esc};
+use crate::catalog::Catalog;
+use crate::config::RunFile;
+use crate::domain::{Interval, Timestamp};
+use crate::engine::set::{Candidate, run_backtest_set_with_progress};
+use crate::engine::{self, RunConfig, run_backtest_with_progress};
+use crate::report;
+use crate::storage::Db;
+use crate::storage::runs::interrupted_backtests;
+use crate::strategy::Strategy;
+use crate::{Error, Result, files};
+
+/// 画面で選べる戦略（ほかの戦略・積立・段階の切替などは、実行設定ファイルを直接書く）。
+const STRATEGIES: [&str; 3] = ["hold", "momentum_rotation", "mean_reversion"];
+/// 並べる実行設定ファイルの数の上限。
+const MAX_CONFIGS: usize = 200;
+/// 読む実行設定ファイルの大きさの上限。
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
+/// 最近の実行として並べる数。
+const RECENT_RUNS: i64 = 20;
+/// グラフに描く実行の数の上限と、1 本の線の点の数の上限。
+const CHART_RUNS: usize = 8;
+const CHART_POINTS: usize = 1000;
+/// 実行中のページを読み直す間隔（秒）。
+pub(super) const REFRESH_SECS: u32 = 2;
+
+/// 操作画面で動かしているバックテスト（同時には 1 つだけ）。
+#[derive(Debug, Default)]
+pub(super) struct Job {
+    /// 実行 ID（複数の候補なら親）。登録するまでは `None`
+    run_id: Option<i64>,
+    /// 実行ごとの進み具合（処理した数・全体の数。親では終えた候補の数・候補の数）
+    progress: BTreeMap<i64, (usize, usize)>,
+    /// 終えたか（成否は `runs.status` で見る）
+    done: bool,
+}
+
+pub(super) type JobSlot = Arc<Mutex<Option<Job>>>;
+
+fn lock_job(j: &JobSlot) -> MutexGuard<'_, Option<Job>> {
+    j.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 実行設定ファイルの中身を、バックテストに使う実行設定と戦略にする（`backtest` コマンドと同じ確かめ）。
+pub(super) fn load_run_config(text: &str) -> Result<(RunConfig, Box<dyn Strategy>)> {
+    let file = RunFile::parse(text)?;
+    if file.grid.is_some() || file.split.is_some() {
+        return Err(Error::Invalid(
+            "[grid] / [split] を含む設定ファイルはバックテストに使えません（grid コマンドで実行してください）"
+                .into(),
+        ));
+    }
+    let cfg = file.to_run_config(option_env!("CRYPTO_ANALYZER_GIT_HASH").map(str::to_string))?;
+    let strategy = file.build_strategy()?;
+    Ok((cfg, strategy))
+}
+
+/// 実行設定ファイルを読む（大きすぎるファイルは読まない）。
+fn read_config(path: &Path) -> Result<String> {
+    if std::fs::metadata(path)?.len() > MAX_CONFIG_BYTES {
+        return Err(Error::Invalid(format!(
+            "{} は大きすぎます",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )));
+    }
+    Ok(std::fs::read_to_string(path)?)
+}
+
+/// 実行の状態の表示。
+fn status_text(status: &str, interrupted: bool) -> &str {
+    match status {
+        "running" if interrupted => {
+            "中断（動かしていたプロセスが止まり、running のまま残っています）"
+        }
+        "running" => "実行中",
+        "finished" => "終了",
+        "failed" => "失敗",
+        "aborted" => "中断（止めました）",
+        s => s,
+    }
+}
+
+/// コマンドの表（` | ` で区切った行）を、HTML の表にする。表でない行は注記にする。
+pub(super) fn report_html(text: &str) -> String {
+    fn flush(rows: &mut Vec<&str>, out: &mut String) {
+        if rows.is_empty() {
+            return;
+        }
+        out.push_str("<div class=\"wide\"><table>");
+        for (i, r) in rows.iter().enumerate() {
+            let tag = if i == 0 { "th" } else { "td" };
+            out.push_str("<tr>");
+            for c in r.split(" | ") {
+                let _ = write!(out, "<{tag}>{}</{tag}>", esc(c.trim()));
+            }
+            out.push_str("</tr>");
+        }
+        out.push_str("</table></div>");
+        rows.clear();
+    }
+    let mut out = String::new();
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        if line.contains(" | ") {
+            rows.push(line);
+        } else {
+            flush(&mut rows, &mut out);
+            if !line.trim().is_empty() {
+                let _ = write!(out, "<p class=\"note\">{}</p>", esc(line));
+            }
+        }
+    }
+    flush(&mut rows, &mut out);
+    out
+}
+
+/// グラフの 1 本の線。
+struct Series {
+    label: String,
+    /// 比較基準（破線で描く）
+    benchmark: bool,
+    points: Vec<(i64, f64)>,
+}
+
+/// 評価額と比較基準の推移のグラフ（SVG。スクリプトを使わない）。点がなければ空。
+fn chart_svg(conn: &Connection, run_ids: &[i64]) -> Result<String> {
+    let mut series = Vec::new();
+    let read = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<(i64, f64)>> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut v = Vec::new();
+        for row in rows {
+            let (ts, s) = row?;
+            if let Ok(x) = s.parse::<f64>() {
+                v.push((ts, x));
+            }
+        }
+        Ok(v)
+    };
+    for id in run_ids.iter().take(CHART_RUNS) {
+        series.push(Series {
+            label: format!("実行 {id}"),
+            benchmark: false,
+            points: read(
+                "SELECT ts, total_jpy FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts",
+                &[id],
+            )?,
+        });
+    }
+    // 比較基準は最初の実行のもの（比べる候補は、取引所・期間・元手をそろえている）
+    if let Some(first) = run_ids.first() {
+        let mut stmt =
+            conn.prepare("SELECT benchmark FROM benchmarks WHERE run_id = ?1 ORDER BY benchmark")?;
+        let names: Vec<String> = stmt
+            .query_map([first], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        for name in names {
+            series.push(Series {
+                points: read(
+                    "SELECT ts, value_jpy FROM benchmark_snapshots WHERE run_id = ?1 AND benchmark = ?2 ORDER BY ts",
+                    &[first, &name],
+                )?,
+                label: name,
+                benchmark: true,
+            });
+        }
+    }
+    series.retain(|s| !s.points.is_empty());
+    let all = series.iter().flat_map(|s| s.points.iter());
+    let (mut x0, mut x1, mut y0, mut y1) = (i64::MAX, i64::MIN, f64::MAX, f64::MIN);
+    for (x, y) in all {
+        x0 = x0.min(*x);
+        x1 = x1.max(*x);
+        y0 = y0.min(*y);
+        y1 = y1.max(*y);
+    }
+    if series.is_empty() {
+        return Ok(String::new());
+    }
+    if x1 == x0 {
+        x1 = x0 + 1;
+    }
+    if (y1 - y0).abs() < f64::EPSILON {
+        y0 -= 1.0;
+        y1 += 1.0;
+    }
+    const COLORS: [&str; 10] = [
+        "#1d3557", "#e63946", "#2a9d8f", "#f4a261", "#6a4c93", "#8d99ae", "#bc6c25", "#264653",
+        "#b5179e", "#577590",
+    ];
+    let (w, h, left, right, top, bottom) = (760.0, 320.0, 96.0, 12.0, 12.0, 28.0);
+    let px = |x: i64| left + (x - x0) as f64 / (x1 - x0) as f64 * (w - left - right);
+    let py = |y: f64| top + (y1 - y) / (y1 - y0) * (h - top - bottom);
+    let mut svg = format!(
+        "<svg viewBox=\"0 0 {w} {h}\" width=\"{w}\" height=\"{h}\" role=\"img\" aria-label=\"評価額と比較基準の推移\">\
+         <line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{yb}\" stroke=\"#999\"/>\
+         <line x1=\"{left}\" y1=\"{yb}\" x2=\"{xr}\" y2=\"{yb}\" stroke=\"#999\"/>\
+         <text x=\"{tl}\" y=\"{ty0}\" text-anchor=\"end\" font-size=\"12\">{ymax}</text>\
+         <text x=\"{tl}\" y=\"{ty1}\" text-anchor=\"end\" font-size=\"12\">{ymin}</text>\
+         <text x=\"{left}\" y=\"{tx}\" font-size=\"12\">{from}</text>\
+         <text x=\"{xr}\" y=\"{tx}\" text-anchor=\"end\" font-size=\"12\">{to}</text>",
+        yb = h - bottom,
+        xr = w - right,
+        tl = left - 6.0,
+        ty0 = top + 10.0,
+        ty1 = h - bottom,
+        tx = h - 8.0,
+        ymax = esc(&yen(y1)),
+        ymin = esc(&yen(y0)),
+        from = esc(&Timestamp(x0).to_jst_date()),
+        to = esc(&Timestamp(x1).to_jst_date()),
+    );
+    let mut legend = String::from("<ul class=\"legend\">");
+    for (i, s) in series.iter().enumerate() {
+        let color = COLORS[i % COLORS.len()];
+        let step = s.points.len().div_ceil(CHART_POINTS).max(1);
+        let mut pts: Vec<(i64, f64)> = s.points.iter().step_by(step).copied().collect();
+        if let Some(last) = s.points.last()
+            && pts.last() != Some(last)
+        {
+            pts.push(*last);
+        }
+        let points: Vec<String> = pts
+            .iter()
+            .map(|(x, y)| format!("{:.1},{:.1}", px(*x), py(*y)))
+            .collect();
+        let dash = if s.benchmark {
+            " stroke-dasharray=\"6 4\""
+        } else {
+            ""
+        };
+        let _ = write!(
+            svg,
+            "<polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"1.6\"{dash} points=\"{}\"/>",
+            points.join(" ")
+        );
+        let _ = write!(
+            legend,
+            "<li><span style=\"color:{color}\">{}</span> {}</li>",
+            if s.benchmark { "- - -" } else { "———" },
+            esc(&s.label)
+        );
+    }
+    svg.push_str("</svg>");
+    legend.push_str("</ul>");
+    Ok(format!("<div class=\"wide\">{svg}</div>{legend}"))
+}
+
+/// 円の表示（グラフの目盛り。3 桁ごとに区切る）。
+fn yen(v: f64) -> String {
+    let n = v.round() as i64;
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{}{out} 円", if n < 0 { "-" } else { "" })
+}
+
+/// 実行の行（画面に出す分）。
+struct RunRow {
+    run_id: i64,
+    mode: String,
+    strategy: String,
+    status: String,
+    started_at: i64,
+    failure_reason: Option<String>,
+    note: Option<String>,
+    parent_run_id: Option<i64>,
+}
+
+fn run_row(conn: &Connection, id: i64) -> Result<Option<RunRow>> {
+    Ok(conn
+        .query_row(
+            "SELECT run_id, mode, strategy, status, started_at, failure_reason, note, parent_run_id
+             FROM runs WHERE run_id = ?1",
+            [id],
+            |r| {
+                Ok(RunRow {
+                    run_id: r.get(0)?,
+                    mode: r.get(1)?,
+                    strategy: r.get(2)?,
+                    status: r.get(3)?,
+                    started_at: r.get(4)?,
+                    failure_reason: r.get(5)?,
+                    note: r.get(6)?,
+                    parent_run_id: r.get(7)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// 画面の入力から、`[strategy]` の表を作る（入れた項目だけを書く。値の確かめは設定の読み込みで行う）。
+fn strategy_table(form: &Form) -> Result<toml::Table> {
+    let name = form.required("strategy", "戦略")?;
+    if !STRATEGIES.contains(&name) {
+        return Err(Error::Invalid(format!(
+            "戦略 {name} は画面からは選べません（{}。ほかの戦略は実行設定ファイルを直接書いてください）",
+            STRATEGIES.join("・")
+        )));
+    }
+    let mut t = toml::Table::new();
+    t.insert("name".into(), toml::Value::String(name.into()));
+    let int = |key: &str, label: &str| -> Result<Option<toml::Value>> {
+        form.get(key)
+            .map(|v| {
+                v.parse::<i64>()
+                    .map(toml::Value::Integer)
+                    .map_err(|_| Error::Invalid(format!("{label}は整数で入れてください: {v}")))
+            })
+            .transpose()
+    };
+    let text = |key: &str| form.get(key).map(|v| toml::Value::String(v.into()));
+    let mut put = |key: &str, v: Option<toml::Value>| {
+        if let Some(v) = v {
+            t.insert(key.into(), v);
+        }
+    };
+    match name {
+        "hold" => put(
+            "asset",
+            form.get("asset")
+                .map(|a| toml::Value::String(a.to_uppercase())),
+        ),
+        "momentum_rotation" => {
+            put("lookback", int("lookback", "比べる本数")?);
+            put("switch_threshold", text("switch_threshold"));
+            put("min_return", text("min_return"));
+            put(
+                "cost_aware",
+                Some(toml::Value::Boolean(form.get("cost_aware").is_some())),
+            );
+        }
+        _ => {
+            put("lookback", int("lookback", "比べる本数")?);
+            put("entry_drop", text("entry_drop"));
+            put("max_hold_bars", int("max_hold_bars", "保有の上限の本数")?);
+        }
+    }
+    Ok(t)
+}
+
+impl App {
+    // ---- 表示 ----
+
+    /// バックテストのページ（実行・実行設定の作成・最近の実行）。
+    pub(super) fn backtest_page(&self) -> Result<String> {
+        let conn = self.db.conn();
+        let mut b = String::from(
+            "<p class=\"note\">バックテストは、この操作画面のプロセスの中で 1 つずつ動かします（<code>backtest</code> コマンドと同じ処理）。始めるとすぐに実行 ID を返し、実行のページで状態（<code>runs.status</code>）を示します。操作画面を止めると、動いているバックテストは中断します。結果は検証用の参考値で、本ツールは投資助言を行いません。</p>",
+        );
+        if let Some((id, done)) = lock_job(&self.job).as_ref().map(|j| (j.run_id, j.done))
+            && !done
+        {
+            let _ = write!(
+                b,
+                "<p class=\"running\">実行中: {}</p>",
+                match id {
+                    Some(id) => format!(
+                        "<a href=\"{}\">実行 {id}</a>",
+                        self.link(&format!("run?id={id}"))
+                    ),
+                    None => "準備中".into(),
+                }
+            );
+        }
+        b.push_str(&self.interrupted_html()?);
+
+        b.push_str("<h2>バックテストを実行する</h2>");
+        let configs = self.config_files();
+        let runnable: Vec<&(String, std::result::Result<String, String>)> =
+            configs.iter().filter(|(_, s)| s.is_ok()).collect();
+        let _ = write!(
+            b,
+            "<p class=\"note\">操作画面を起動したフォルダー（{}）の実行設定ファイルから選びます。2 つ以上選ぶと、複数パターンの比較（取引所・足の間隔・期間・元手をそろえたもの）として順に動かします。</p>",
+            esc(&self.out_dir.display().to_string())
+        );
+        if runnable.is_empty() {
+            b.push_str("<p>実行できる実行設定ファイルがありません。下の「実行設定を作る」か、初回セットアップで作ってください。</p>");
+        } else {
+            let mut fields =
+                String::from("<table><tr><th>選ぶ</th><th>ファイル</th><th>内容</th></tr>");
+            for (name, summary) in &runnable {
+                let _ = write!(
+                    fields,
+                    "<tr><td><input type=\"checkbox\" name=\"file\" value=\"{n}\" id=\"f-{n}\"></td><td><label for=\"f-{n}\">{n}</label></td><td>{}</td></tr>",
+                    esc(summary.as_deref().unwrap_or_default()),
+                    n = esc(name)
+                );
+            }
+            fields.push_str("</table>");
+            b.push_str(&self.form("backtest/run", &fields, "バックテストを始める"));
+        }
+        let unusable: Vec<String> = configs
+            .iter()
+            .filter_map(|(n, s)| s.as_ref().err().map(|e| format!("{n}: {e}")))
+            .collect();
+        if !unusable.is_empty() {
+            b.push_str("<details><summary>使えない実行設定ファイル</summary><ul>");
+            for u in unusable {
+                let _ = write!(b, "<li>{}</li>", esc(&u));
+            }
+            b.push_str("</ul></details>");
+        }
+
+        b.push_str("<h2>実行設定を作る</h2>");
+        b.push_str("<p class=\"note\">ここで作れるのは、保有し続ける（hold）・モメンタム・ローテーション（momentum_rotation）・平均回帰（mean_reversion）の戦略だけです。積立・段階の切替・予定イベントのルールなどは、実行設定ファイルを直接書いてください（examples/run.*.example.toml）。パラメータに既定の値はありません。入れた値は利用者が決めたもので、本ツールが推奨する値ではありません。</p>");
+        let watchlists: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT name FROM watchlists ORDER BY name")?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let wl_refs: Vec<&str> = watchlists.iter().map(String::as_str).collect();
+        let intervals: Vec<&str> = Interval::ALL.iter().map(|i| i.as_str()).collect();
+        b.push_str(&self.form(
+            "backtest/config",
+            &format!(
+                "<p><label>実行設定ファイル <input name=\"name\" value=\"run.ui.toml\" size=\"20\"></label></p>\
+                 <p><label>取引所 <select name=\"exchange\">{ex}</select></label> \
+                 <label>足の間隔 <select name=\"interval\">{iv}</select></label> \
+                 <label>銘柄リスト <select name=\"watchlist\">{wl}</select></label></p>\
+                 <p><label>期間の開始（YYYY-MM-DD） <input name=\"from\" size=\"12\"></label> \
+                 <label>期間の終わり <input name=\"to\" size=\"12\"></label> \
+                 <label>元手（円） <input name=\"initial_jpy\" size=\"10\"></label></p>\
+                 <p><label>比較基準（任意。カンマ区切り） <input name=\"benchmarks\" size=\"40\"></label><br>\
+                 <span class=\"note\">hold:BTC は常に含まれます。例: hold:ETH、equal_weight:&lt;銘柄リスト&gt;、cash。</span></p>\
+                 <p><label>戦略 <select name=\"strategy\">{st}</select></label></p>\
+                 <p>hold: <label>銘柄 <input name=\"asset\" size=\"8\"></label></p>\
+                 <p>momentum_rotation・mean_reversion: <label>比べる本数（lookback） <input name=\"lookback\" size=\"5\"></label></p>\
+                 <p>momentum_rotation: <label>乗り換えに必要な差（switch_threshold） <input name=\"switch_threshold\" size=\"6\"></label> \
+                 <label>待機する騰落率（min_return） <input name=\"min_return\" size=\"6\"></label> \
+                 <label><input type=\"checkbox\" name=\"cost_aware\"> 往復コストを差に上乗せする（cost_aware）</label></p>\
+                 <p>mean_reversion: <label>買う下落率（entry_drop） <input name=\"entry_drop\" size=\"6\"></label> \
+                 <label>保有の上限の本数（max_hold_bars） <input name=\"max_hold_bars\" size=\"5\"></label></p>\
+                 <p>約定の見積もり: <label>片側スプレッド <input name=\"half_spread_rate\" value=\"0.0005\" size=\"7\"></label> \
+                 <label>滑り <input name=\"slippage_rate\" value=\"0.0005\" size=\"7\"></label> \
+                 <label>上場廃止時の滑り <input name=\"delist_slippage_rate\" value=\"0.02\" size=\"7\"></label><br>\
+                 <span class=\"note\">約定の見積もりの値は、初回セットアップと同じ動作確認用の例です（<code>book-stats</code> で記録した板から見積もり直せます）。手数料は登録した履歴どおり（historical）です。</span></p>",
+                ex = options(&EXCHANGES, None),
+                iv = options(&intervals, Some("1day")),
+                wl = options(&wl_refs, Some("main")),
+                st = options(&STRATEGIES, None),
+            ),
+            "実行設定ファイルを作る",
+        ));
+
+        b.push_str("<h2>最近の実行</h2>");
+        b.push_str(&self.recent_runs_html()?);
+        Ok(b)
+    }
+
+    /// 最近のバックテスト（親を持たない実行）の一覧。
+    fn recent_runs_html(&self) -> Result<String> {
+        let conn = self.db.conn();
+        let interrupted = interrupted_backtests(conn, &self.db_path, now())?;
+        let mut stmt = conn.prepare(
+            "SELECT run_id, strategy, status, started_at, note FROM runs
+             WHERE mode = 'backtest' AND parent_run_id IS NULL ORDER BY run_id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([RECENT_RUNS], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut b = String::from(
+            "<table><tr><th>実行</th><th>戦略</th><th>状態</th><th>始めた時刻</th><th>メモ</th></tr>",
+        );
+        let mut any = false;
+        for row in rows {
+            let (id, strategy, status, started, note) = row?;
+            any = true;
+            let _ = write!(
+                b,
+                "<tr><td><a href=\"{}\">{id}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                self.link(&format!("run?id={id}")),
+                esc(&strategy),
+                esc(status_text(&status, interrupted.contains(&id))),
+                esc(&Timestamp(started).to_jst_string()),
+                esc(note.as_deref().unwrap_or(""))
+            );
+        }
+        b.push_str("</table>");
+        if !any {
+            return Ok("<p>バックテストの実行はまだありません。</p>".into());
+        }
+        b.push_str("<p class=\"note\">総当たり（grid:）・評価分析（wf:）の実行は、ここでは結果を見るだけです（実行は <code>grid</code>・<code>evaluate</code> コマンドで行います）。</p>");
+        Ok(b)
+    }
+
+    /// 中断した実行の知らせ（なければ空）。
+    pub(super) fn interrupted_html(&self) -> Result<String> {
+        let ids = interrupted_backtests(self.db.conn(), &self.db_path, now())?;
+        if ids.is_empty() {
+            return Ok(String::new());
+        }
+        let list: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                format!(
+                    "<a href=\"{}\">{id}</a>",
+                    self.link(&format!("run?id={id}"))
+                )
+            })
+            .collect();
+        let args: String = ids.iter().map(|id| format!(" --run {id}")).collect();
+        Ok(format!(
+            "<h2>中断した実行</h2><p class=\"stopped\">次のバックテストは、動かしていたプロセスが止まり、running のまま残っています: {}</p>\
+             <p class=\"note\">比較には含めません。片付けるときは、コマンドで消してください（<code>--yes</code> を付けると消します。付けなければ消す対象を示すだけです）: <code>crypto-analyzer --db {} runs delete{args} --include-running</code></p>",
+            list.join("、"),
+            esc(&self.db_label)
+        ))
+    }
+
+    /// 中断した実行の知らせ（起動したときに端末に出す）。なければ `None`。
+    pub fn interrupted_notice(&self) -> Result<Option<String>> {
+        let ids = interrupted_backtests(self.db.conn(), &self.db_path, now())?;
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let list: Vec<String> = ids.iter().map(i64::to_string).collect();
+        Ok(Some(format!(
+            "中断したバックテストがあります（running のまま残っています）: 実行 {}。比較には含めません。片付けるときは runs delete --include-running で消してください",
+            list.join(", ")
+        )))
+    }
+
+    /// 操作画面を起動したフォルダーの `*.toml`（名前と、使えるなら内容の要約、使えなければその理由）。
+    fn config_files(&self) -> Vec<(String, std::result::Result<String, String>)> {
+        let Ok(dir) = std::fs::read_dir(&self.out_dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = dir
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| config_file_name(n).is_ok() && !self.is_db_file(&self.out_dir.join(n)))
+            .collect();
+        names.sort();
+        names.truncate(MAX_CONFIGS);
+        names
+            .into_iter()
+            .map(|n| {
+                let summary = read_config(&self.out_dir.join(&n))
+                    .and_then(|text| {
+                        let file = RunFile::parse(&text)?;
+                        if file.grid.is_some() || file.split.is_some() {
+                            return Err(Error::Invalid(
+                                "総当たり用の設定です（grid コマンドで実行します）".into(),
+                            ));
+                        }
+                        let r = &file.run;
+                        Ok(format!(
+                            "{} / {} / {} / {}〜{} / 銘柄リスト {} / 元手 {} 円",
+                            file.strategy.name,
+                            r.exchange,
+                            r.interval,
+                            r.from,
+                            r.to,
+                            r.watchlist,
+                            r.initial_jpy
+                        ))
+                    })
+                    .map_err(|e| e.to_string());
+                (n, summary)
+            })
+            .collect()
+    }
+
+    /// 実行のページ（状態・進み具合・比較の表とグラフ）。実行中なら読み直すよう `true` を返す。
+    pub(super) fn run_page(&self, query: &Form, host: &str) -> Result<(String, String, bool)> {
+        let id: i64 = query
+            .required("id", "実行 ID")?
+            .parse()
+            .map_err(|_| Error::Invalid("実行 ID は整数です".into()))?;
+        let conn = self.db.conn();
+        let Some(run) = run_row(conn, id)? else {
+            return Ok((
+                "実行".into(),
+                format!("<p>実行 {id} はありません（消された可能性があります）。</p>"),
+                false,
+            ));
+        };
+        let interrupted = interrupted_backtests(conn, &self.db_path, now())?;
+        let is_interrupted = interrupted.contains(&id);
+        let mut b = String::new();
+        let _ = write!(
+            b,
+            "<table><tr><th>実行</th><td>{}</td></tr><tr><th>モード</th><td>{}</td></tr><tr><th>戦略</th><td>{}</td></tr>\
+             <tr><th>状態</th><td>{}</td></tr><tr><th>始めた時刻</th><td>{}</td></tr><tr><th>メモ</th><td>{}</td></tr></table>",
+            run.run_id,
+            esc(&run.mode),
+            esc(&run.strategy),
+            esc(status_text(&run.status, is_interrupted)),
+            esc(&Timestamp(run.started_at).to_jst_string()),
+            esc(run.note.as_deref().unwrap_or("")),
+        );
+        if let Some(p) = run.parent_run_id {
+            let _ = write!(
+                b,
+                "<p>親の実行: <a href=\"{}\">{p}</a></p>",
+                self.link(&format!("run?id={p}"))
+            );
+        }
+        if let Some(reason) = &run.failure_reason {
+            let _ = write!(b, "<p class=\"stopped\">失敗の理由: {}</p>", esc(reason));
+        }
+        let running = run.status == "running" && !is_interrupted;
+        if running {
+            b.push_str(&self.progress_html(id));
+            let _ = write!(
+                b,
+                "<p class=\"note\">{REFRESH_SECS} 秒ごとに読み直します。状態はデータベースの記録（runs.status）を示します。</p>"
+            );
+            return Ok((format!("実行 {id}"), b, true));
+        }
+        if is_interrupted {
+            b.push_str(&self.interrupted_html()?);
+            return Ok((format!("実行 {id}"), b, false));
+        }
+        if run.mode != "backtest" {
+            b.push_str(
+                "<p class=\"note\">バックテストでない実行は、閲覧ツールで見てください。</p>",
+            );
+            return Ok((format!("実行 {id}"), b, false));
+        }
+        // 総当たり・評価分析は、コマンドと同じ表を見るだけ
+        if run.strategy.starts_with("grid:") {
+            b.push_str("<h2>パラメータ総当たりの結果</h2>");
+            b.push_str(&report_html(&report::grid_table(conn, id)?));
+            return Ok((format!("実行 {id}"), b, false));
+        }
+        if run.strategy.starts_with("wf:") {
+            b.push_str("<h2>評価分析の結果</h2>");
+            b.push_str(&report_html(&report::walk_forward::walk_forward_table(
+                conn, id,
+            )?));
+            return Ok((format!("実行 {id}"), b, false));
+        }
+        let ids: Vec<i64> = if run.strategy.starts_with("set:") {
+            // 中断・実行中の候補は比べない（途中の値になるため）
+            report::children_of(conn, id)?
+                .into_iter()
+                .filter(|c| {
+                    run_row(conn, *c)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|r| r.status != "running")
+                })
+                .collect()
+        } else {
+            vec![id]
+        };
+        if ids.is_empty() {
+            b.push_str("<p>比べられる実行がありません。</p>");
+            return Ok((format!("実行 {id}"), b, false));
+        }
+        b.push_str("<h2>比較（compare と同じ表）</h2>");
+        b.push_str(&report_html(&report::compare_table(conn, &ids, None)?));
+        b.push_str("<h2>リスク（risk と同じ表）</h2>");
+        b.push_str(&report_html(&report::risk::risk_table(
+            conn,
+            &ids,
+            &report::risk::RiskOptions::default(),
+        )?));
+        b.push_str("<h2>評価額と比較基準の推移</h2>");
+        let chart = chart_svg(conn, &ids)?;
+        if chart.is_empty() {
+            b.push_str("<p>描ける記録がありません。</p>");
+        } else {
+            b.push_str(&chart);
+            if ids.len() > CHART_RUNS {
+                let _ = write!(
+                    b,
+                    "<p class=\"note\">グラフには最初の {CHART_RUNS} 件の実行だけを描きます。</p>"
+                );
+            }
+        }
+        // 閲覧ツールの「比較基準との推移」（合言葉を含まない URL）
+        let name = host.rsplit_once(':').map_or(host, |(n, _)| n);
+        let db = self
+            .db_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        b.push_str("<h2>閲覧ツールで見る</h2><ul>");
+        for i in &ids {
+            let url = format!(
+                "http://{name}:{}/{}/vs_benchmark?run_id={i}",
+                self.viewer_port,
+                percent_encode(&db)
+            );
+            let _ = write!(
+                b,
+                "<li><a href=\"{u}\" rel=\"noreferrer\">実行 {i} の比較基準との推移</a></li>",
+                u = esc(&url)
+            );
+        }
+        b.push_str("</ul><p class=\"note\">閲覧ツール（Datasette）は別に起動します（docs/viewer.md）。</p>");
+        Ok((format!("実行 {id}"), b, false))
+    }
+
+    /// 操作画面で動かしている実行の進み具合（その実行でなければ空）。
+    fn progress_html(&self, id: i64) -> String {
+        let job = lock_job(&self.job);
+        let Some(job) = job.as_ref().filter(|j| j.progress.contains_key(&id)) else {
+            return "<p>実行中です（ほかのプロセスで動いている実行は、進み具合を示せません）。</p>"
+                .into();
+        };
+        let mut b = String::from("<h2>進み具合</h2><ul>");
+        let is_parent = job.run_id == Some(id) && job.progress.len() > 1;
+        for (rid, (done, total)) in &job.progress {
+            if *rid != id && !is_parent {
+                continue;
+            }
+            let what = if *rid == id && is_parent {
+                "候補"
+            } else {
+                "判断時刻"
+            };
+            let _ = write!(
+                b,
+                "<li>実行 <a href=\"{}\">{rid}</a>: {what} {done} / {total}</li>",
+                self.link(&format!("run?id={rid}"))
+            );
+        }
+        b.push_str("</ul>");
+        b
+    }
+
+    // ---- 書き込み ----
+
+    /// 実行設定ファイルを作る（画面の入力から。上書きしない）。
+    pub(super) fn post_backtest_config(&mut self, form: &Form) -> Result<String> {
+        let name = config_file_name(form.required("name", "実行設定ファイルの名前")?)?.to_string();
+        let out = self.out_dir.join(&name);
+        if self.is_db_file(&out) {
+            return Err(Error::Invalid(format!(
+                "{name} はデータベースのファイルです"
+            )));
+        }
+        if out.exists() {
+            return Err(Error::Invalid(format!(
+                "実行設定ファイル {name} は既にあります（上書きしません）。別の名前を入れてください"
+            )));
+        }
+        let s = |v: &str| toml::Value::String(v.into());
+        let mut run = toml::Table::new();
+        run.insert("exchange".into(), s(form.required("exchange", "取引所")?));
+        run.insert("interval".into(), s(form.required("interval", "足の間隔")?));
+        run.insert("from".into(), s(form.required("from", "期間の開始")?));
+        run.insert("to".into(), s(form.required("to", "期間の終わり")?));
+        run.insert(
+            "watchlist".into(),
+            s(form.required("watchlist", "銘柄リスト")?),
+        );
+        run.insert(
+            "initial_jpy".into(),
+            s(form.required("initial_jpy", "元手")?),
+        );
+        let benchmarks = split_list(form.get("benchmarks").unwrap_or(""));
+        run.insert(
+            "benchmarks".into(),
+            toml::Value::Array(benchmarks.iter().map(|b| s(b)).collect()),
+        );
+        let strategy = strategy_table(form)?;
+        let mut fees = toml::Table::new();
+        fees.insert("mode".into(), s("historical"));
+        let mut em = toml::Table::new();
+        for (key, label) in [
+            ("half_spread_rate", "片側スプレッド"),
+            ("slippage_rate", "滑り"),
+            ("delist_slippage_rate", "上場廃止時の滑り"),
+        ] {
+            em.insert(key.into(), s(form.required(key, label)?));
+        }
+        let section = |name: &str, t: &toml::Table| -> Result<String> {
+            Ok(format!(
+                "[{name}]\n{}",
+                toml::to_string(t)
+                    .map_err(|e| Error::Invalid(format!("実行設定ファイルを作れません: {e}")))?
+            ))
+        };
+        let text = format!(
+            "# crypto-analyzer の操作画面で作った実行設定（{}）。\n\
+             #\n\
+             #   crypto-analyzer backtest --config <このファイル>\n\
+             #\n\
+             # パラメータの値は利用者が入れたもので、本ツールが推奨する値ではありません（本ツールは投資助言を行いません）。\n\
+             # 約定の見積もり（[exec_model]）の既定値は動作確認用の例です。\n\n{}\n{}\n{}\n{}",
+            now().to_jst_date(),
+            section("run", &run)?,
+            section("strategy", &strategy)?,
+            section("fees", &fees)?,
+            section("exec_model", &em)?,
+        );
+        // 読み戻して、バックテストに使えることを確かめてから書く
+        let (cfg, strategy) = load_run_config(&text)?;
+        engine::validate_config(&cfg)?;
+        let catalog = Catalog::load(self.db.conn())?;
+        let warnings = engine::fee_warnings(&catalog, &cfg, strategy.as_ref());
+        files::publish_new_file(&out, text.as_bytes())?;
+        let mut b = format!(
+            "<p>実行設定ファイル {} を作りました（{}）。<a href=\"{}\">バックテストのページ</a>で選んで実行できます。</p>",
+            esc(&name),
+            esc(&self.out_dir.display().to_string()),
+            self.link("backtest")
+        );
+        b.push_str(&warnings_html(&warnings));
+        Ok(b)
+    }
+
+    /// 選んだ実行設定ファイルでバックテストを始め、実行 ID を返す（終わるのは待たない）。
+    pub(super) fn post_backtest_run(&mut self, form: &Form) -> Result<String> {
+        let names: Vec<String> = form
+            .all("file")
+            .into_iter()
+            .map(|n| config_file_name(n).map(str::to_string))
+            .collect::<Result<_>>()?;
+        if names.is_empty() {
+            return Err(Error::Invalid("実行設定ファイルを選んでください".into()));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if !names.iter().all(|n| seen.insert(n)) {
+            return Err(Error::Invalid(
+                "同じ実行設定ファイルが重なっています".into(),
+            ));
+        }
+        // 先に読んで確かめる（間違いは、始める前にこのページで示す）
+        let catalog = Catalog::load(self.db.conn())?;
+        let mut texts = Vec::with_capacity(names.len());
+        let mut warnings = Vec::new();
+        for n in &names {
+            let path = self.out_dir.join(n);
+            if self.is_db_file(&path) {
+                return Err(Error::Invalid(format!("{n} はデータベースのファイルです")));
+            }
+            let text = read_config(&path)?;
+            let (cfg, strategy) =
+                load_run_config(&text).map_err(|e| Error::Invalid(format!("{n}: {e}")))?;
+            warnings.extend(
+                engine::fee_warnings(&catalog, &cfg, strategy.as_ref())
+                    .into_iter()
+                    .map(|w| format!("{n}: {w}")),
+            );
+            texts.push((n.clone(), text));
+        }
+        {
+            let mut job = lock_job(&self.job);
+            if let Some(j) = job.as_ref().filter(|j| !j.done) {
+                return Err(Error::Invalid(format!(
+                    "ほかのバックテスト（{}）を動かしています。終わってから、もう一度始めてください",
+                    j.run_id
+                        .map(|id| format!("実行 {id}"))
+                        .unwrap_or_else(|| "準備中".into())
+                )));
+            }
+            *job = Some(Job::default());
+        }
+        let (tx, rx) = mpsc::channel::<std::result::Result<i64, String>>();
+        let slot = Arc::clone(&self.job);
+        let db_path = self.db_path.clone();
+        std::thread::spawn(move || {
+            let progress = |id: i64, done: usize, total: usize| {
+                let mut job = lock_job(&slot);
+                if let Some(j) = job.as_mut() {
+                    if j.run_id.is_none() {
+                        j.run_id = Some(id);
+                        let _ = tx.send(Ok(id));
+                    }
+                    j.progress.insert(id, (done, total));
+                }
+            };
+            let result = run_job(&db_path, texts, &progress);
+            let mut job = lock_job(&slot);
+            if let Some(j) = job.as_mut() {
+                // 登録する前に失敗したら、その理由を返す（登録した後の失敗は runs.status と理由に残る）
+                if j.run_id.is_none() {
+                    let _ = tx.send(Err(match result {
+                        Err(e) => e.to_string(),
+                        Ok(()) => "実行を登録できませんでした".into(),
+                    }));
+                }
+                j.done = true;
+            }
+        });
+        let id = match rx.recv() {
+            Ok(Ok(id)) => id,
+            Ok(Err(e)) => return Err(Error::Invalid(format!("始められませんでした: {e}"))),
+            Err(_) => return Err(Error::Invalid("始められませんでした".into())),
+        };
+        let mut b = format!(
+            "<p>実行 {id} を始めました。<a href=\"{}\">実行 {id} のページ</a>で状態と結果を見られます。</p>\
+             <p class=\"note\">このページを読み直しても、もう一度は始めません。始めたかどうかは、バックテストのページの「最近の実行」で確かめられます。</p>",
+            self.link(&format!("run?id={id}"))
+        );
+        b.push_str(&warnings_html(&warnings));
+        Ok(b)
+    }
+}
+
+/// 手数料の行がない期間・確かめられていない期間の知らせ（コマンドの警告と同じ）。
+fn warnings_html(warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        return String::new();
+    }
+    let mut b = String::from(
+        "<p class=\"stopped\">この実行の期間に、手数料の行がない期間か、確かめられていない期間があります（行がない期間と改定日が分からない期間は、その時点の手数料を使うと止まります）。</p><ul>",
+    );
+    for w in warnings {
+        let _ = write!(b, "<li>{}</li>", esc(w));
+    }
+    b.push_str("</ul>");
+    b
+}
+
+/// 別のスレッドで、データベースを開き直してバックテストを動かす。
+fn run_job(
+    db_path: &Path,
+    texts: Vec<(String, String)>,
+    progress: &(dyn Fn(i64, usize, usize) + '_),
+) -> Result<()> {
+    let db = match Db::open_without_migration(db_path)? {
+        Ok(db) => db,
+        Err(m) => return Err(Error::Invalid(super::mismatch_guidance(m, db_path))),
+    };
+    let catalog = Catalog::load(db.conn())?;
+    if texts.len() == 1 {
+        let (_, text) = &texts[0];
+        let (cfg, mut strategy) = load_run_config(text)?;
+        run_backtest_with_progress(&db, &catalog, strategy.as_mut(), &cfg, Some(progress))?;
+    } else {
+        let mut candidates = texts
+            .iter()
+            .map(|(label, text)| {
+                let (cfg, strategy) = load_run_config(text)?;
+                Ok(Candidate {
+                    label: label.clone(),
+                    strategy,
+                    cfg,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        run_backtest_set_with_progress(&db, &catalog, &mut candidates, Some(progress))?;
+    }
+    Ok(())
+}
+
+/// URL のパスの 1 区切りに入れる文字列（英数字と - . _ ~ 以外を % で表す）。
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// 画面に出す前に、HTML の応答にする（実行中なら読み直す）。
+pub(super) fn run_response(app: &App, query: &Form, host: &str) -> Response {
+    match app.run_page(query, host) {
+        Ok((title, body, refresh)) => Response::html(
+            200,
+            app.page_with(&title, &body, refresh.then_some(REFRESH_SECS)),
+        ),
+        Err(e) => Response::html(
+            400,
+            app.page(
+                "できませんでした",
+                &format!("<p>{}</p>", esc(&e.to_string())),
+            ),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::daemon;
+    use crate::domain::time::DAY_MS;
+    use crate::engine::set::run_backtest_set;
+    use crate::storage::runs::{DeleteOptions, Selection, delete_runs};
+    use crate::ui::conditions::tests::{Env, env, get, post};
+
+    /// 動かしているバックテストが終わるまで待つ。
+    fn wait(app: &App) {
+        let start = Instant::now();
+        while !lock_job(&app.job).as_ref().is_some_and(|j| j.done) {
+            assert!(start.elapsed() < Duration::from_secs(120), "終わりません");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 初回セットアップで条件と日足を入れ、保有し続ける実行設定（run.hold.toml）を作る。期間を返す。
+    fn prepare(e: &mut Env) -> (String, String) {
+        let since = now().plus_ms(-20 * DAY_MS).to_jst_date();
+        let (s, body) = post(
+            &mut e.app,
+            "setup",
+            &[
+                ("exchange", "bitbank"),
+                ("assets", "ETH"),
+                ("watchlist", "main"),
+                ("benchmarks", "hold:ETH, cash"),
+                ("since", since.as_str()),
+                ("initial_jpy", "30000"),
+                ("out", "run.hold.toml"),
+            ],
+        );
+        assert_eq!(s, 200, "{body}");
+        let file =
+            RunFile::parse(&std::fs::read_to_string(e.dir.join("run.hold.toml")).unwrap()).unwrap();
+        (file.run.from.clone(), file.run.to.clone())
+    }
+
+    fn momentum_fields<'a>(name: &'a str, from: &'a str, to: &'a str) -> Vec<(&'a str, &'a str)> {
+        vec![
+            ("name", name),
+            ("exchange", "bitbank"),
+            ("interval", "1day"),
+            ("watchlist", "main"),
+            ("from", from),
+            ("to", to),
+            ("initial_jpy", "30000"),
+            ("benchmarks", "hold:ETH, cash"),
+            ("strategy", "momentum_rotation"),
+            ("lookback", "3"),
+            ("switch_threshold", "0.1"),
+            ("min_return", "0"),
+            ("cost_aware", "on"),
+            ("half_spread_rate", "0.0005"),
+            ("slippage_rate", "0.0005"),
+            ("delist_slippage_rate", "0.02"),
+        ]
+    }
+
+    /// 始めたページから実行 ID を読む。
+    fn started(body: &str) -> i64 {
+        let rest = body.split("実行 ").nth(1).expect(body);
+        rest.split(' ').next().unwrap().parse().expect(body)
+    }
+
+    fn start(app: &mut App, files: &[&str]) -> i64 {
+        let fields: Vec<(&str, &str)> = files.iter().map(|f| ("file", *f)).collect();
+        let (s, body) = post(app, "backtest/run", &fields);
+        assert_eq!(s, 200, "{body}");
+        let id = started(&body);
+        wait(app);
+        id
+    }
+
+    fn status(app: &App, id: i64) -> String {
+        app.db
+            .conn()
+            .query_row("SELECT status FROM runs WHERE run_id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn runs_ui_configs_like_the_commands() {
+        let mut e = env("bt");
+        let (from, to) = prepare(&mut e);
+        // 実行設定ファイルを作る（上書きしない。読み戻して使えるものだけ）
+        let fields = momentum_fields("run.mom.toml", &from, &to);
+        let (s, body) = post(&mut e.app, "backtest/config", &fields);
+        assert_eq!(s, 200, "{body}");
+        let text = std::fs::read_to_string(e.dir.join("run.mom.toml")).unwrap();
+        let (cfg, strategy) = load_run_config(&text).unwrap();
+        assert_eq!(strategy.name(), "momentum_rotation");
+        assert_eq!(cfg.benchmarks, vec!["hold:ETH".to_string(), "cash".into()]);
+        let (s, body) = post(&mut e.app, "backtest/config", &fields);
+        assert_eq!(s, 400);
+        assert!(body.contains("既にあります"), "{body}");
+        for (k, v) in [
+            ("strategy", "accumulate"),
+            ("lookback", "x"),
+            ("name", "../x.toml"),
+            ("from", "not-a-date"),
+        ] {
+            let mut f = momentum_fields("run.bad.toml", &from, &to);
+            f.retain(|(n, _)| *n != k);
+            f.push((k, v));
+            let (s, body) = post(&mut e.app, "backtest/config", &f);
+            assert_eq!(s, 400, "{k}={v}: {body}");
+        }
+        assert!(!e.dir.join("run.bad.toml").exists());
+        let page = String::from_utf8(get(&mut e.app, "backtest").body).unwrap();
+        assert!(page.contains("value=\"run.hold.toml\""), "{page}");
+        assert!(page.contains("value=\"run.mom.toml\""), "{page}");
+
+        // 2 つ選ぶと、複数パターンの比較として動かす
+        let parent = start(&mut e.app, &["run.hold.toml", "run.mom.toml"]);
+        assert_eq!(status(&e.app, parent), "finished");
+        let conn = e.app.db.conn();
+        let children = report::children_of(conn, parent).unwrap();
+        assert_eq!(children.len(), 2);
+        let page = String::from_utf8(get(&mut e.app, &format!("run?id={parent}")).body).unwrap();
+        let compare = report::compare_table(e.app.db.conn(), &children, None).unwrap();
+        let risk = report::risk::risk_table(
+            e.app.db.conn(),
+            &children,
+            &report::risk::RiskOptions::default(),
+        )
+        .unwrap();
+        assert!(page.contains(&report_html(&compare)), "{page}");
+        assert!(page.contains(&report_html(&risk)), "{page}");
+        assert!(page.contains("<svg"), "{page}");
+        assert!(page.contains("vs_benchmark?run_id="), "{page}");
+        assert!(!page.contains("http-equiv=\"refresh\""), "{page}");
+        // 終えた実行のロックのファイルは残さない
+        for id in children.iter().chain([&parent]) {
+            assert!(!daemon::run_lock_path(&e.app.db_path, *id).exists());
+        }
+
+        // コマンドと同じ処理で同じ実行設定を動かすと、同じ値になる
+        let catalog = Catalog::load(e.app.db.conn()).unwrap();
+        let mut candidates: Vec<Candidate> = ["run.hold.toml", "run.mom.toml"]
+            .iter()
+            .map(|n| {
+                let (cfg, strategy) =
+                    load_run_config(&std::fs::read_to_string(e.dir.join(n)).unwrap()).unwrap();
+                Candidate {
+                    label: (*n).into(),
+                    strategy,
+                    cfg,
+                }
+            })
+            .collect();
+        let cmd = run_backtest_set(&e.app.db, &catalog, &mut candidates).unwrap();
+        let cmd_children = report::children_of(e.app.db.conn(), cmd.parent_run_id).unwrap();
+        let ui = report::compare_rows(e.app.db.conn(), &children, None).unwrap();
+        let by_cmd = report::compare_rows(e.app.db.conn(), &cmd_children, None).unwrap();
+        assert_eq!(ui.len(), by_cmd.len());
+        for (a, b) in ui.iter().zip(&by_cmd) {
+            let (a, b) = (&a.metrics, &b.metrics);
+            assert_eq!(a.strategy, b.strategy);
+            assert_eq!(a.final_total_jpy, b.final_total_jpy);
+            assert_eq!(a.total_return, b.total_return);
+            assert_eq!(a.max_drawdown, b.max_drawdown);
+            assert_eq!(a.fills, b.fills);
+            assert_eq!(a.fee_jpy, b.fee_jpy);
+        }
+        // risk の表も、実行 ID の列を除けば同じ
+        let strip = |ids: &[i64]| -> Vec<String> {
+            report::risk::risk_table(e.app.db.conn(), ids, &report::risk::RiskOptions::default())
+                .unwrap()
+                .lines()
+                .map(|l| l.split_once(" | ").map_or(l, |(_, r)| r).to_string())
+                .collect()
+        };
+        assert_eq!(strip(&children), strip(&cmd_children));
+
+        // 1 つだけ選ぶと、単独の実行
+        let single = start(&mut e.app, &["run.mom.toml"]);
+        assert_eq!(status(&e.app, single), "finished");
+        let page = String::from_utf8(get(&mut e.app, &format!("run?id={single}")).body).unwrap();
+        let compare = report::compare_table(e.app.db.conn(), &[single], None).unwrap();
+        assert!(page.contains(&report_html(&compare)), "{page}");
+        let page = String::from_utf8(get(&mut e.app, "backtest").body).unwrap();
+        assert!(page.contains(&format!("run?id={single}")), "{page}");
+        assert!(page.contains(&format!("run?id={parent}")), "{page}");
+
+        // 選んでいない・ほかの場所のファイルは断る
+        for files in [vec![], vec!["../run.mom.toml"], vec!["none.toml"]] {
+            let fields: Vec<(&str, &str)> = files.iter().map(|f| ("file", *f)).collect();
+            let (s, body) = post(&mut e.app, "backtest/run", &fields);
+            assert_eq!(s, 400, "{files:?}: {body}");
+        }
+        // ない実行・数でない ID
+        let r = get(&mut e.app, "run?id=999");
+        assert!(String::from_utf8(r.body).unwrap().contains("ありません"));
+        assert_eq!(get(&mut e.app, "run?id=x").status, 400);
+    }
+
+    #[test]
+    fn one_run_at_a_time_and_interrupted_runs() {
+        let mut e = env("bt-int");
+        prepare(&mut e);
+        // 動かしている間は、次を始めない
+        *lock_job(&e.app.job) = Some(Job::default());
+        let (s, body) = post(&mut e.app, "backtest/run", &[("file", "run.hold.toml")]);
+        assert_eq!(s, 400);
+        assert!(body.contains("終わってから"), "{body}");
+        *lock_job(&e.app.job) = None;
+
+        let id = start(&mut e.app, &["run.hold.toml"]);
+        let conn = e.app.db.conn();
+        let db_path = e.app.db_path.clone();
+        // 始めたばかり（1 分以内）の running は、中断とみなさない
+        conn.execute("UPDATE runs SET status = 'running' WHERE run_id = ?1", [id])
+            .unwrap();
+        assert!(
+            interrupted_backtests(conn, &db_path, now())
+                .unwrap()
+                .is_empty()
+        );
+        // 1 分より前に始め、ロックが取れる running は中断
+        conn.execute(
+            "UPDATE runs SET started_at = started_at - 120000 WHERE run_id = ?1",
+            [id],
+        )
+        .unwrap();
+        assert_eq!(
+            interrupted_backtests(conn, &db_path, now()).unwrap(),
+            vec![id]
+        );
+        let home = String::from_utf8(get(&mut e.app, "").body).unwrap();
+        assert!(home.contains("中断した実行"), "{home}");
+        assert!(home.contains("--include-running"), "{home}");
+        let page = String::from_utf8(get(&mut e.app, &format!("run?id={id}")).body).unwrap();
+        assert!(
+            page.contains("中断（動かしていたプロセスが止まり"),
+            "{page}"
+        );
+        assert!(!page.contains("http-equiv=\"refresh\""), "{page}");
+        assert!(e.app.interrupted_notice().unwrap().is_some());
+
+        // ロックを持つ（動いている）実行は、中断とみなさず、--include-running でも消さない
+        let lock = daemon::lock_run(&db_path, id).unwrap();
+        let conn = e.app.db.conn();
+        assert!(
+            interrupted_backtests(conn, &db_path, now())
+                .unwrap()
+                .is_empty()
+        );
+        let page = String::from_utf8(get(&mut e.app, &format!("run?id={id}")).body).unwrap();
+        assert!(page.contains("http-equiv=\"refresh\""), "{page}");
+        let sel = Selection {
+            runs: vec![id],
+            ..Default::default()
+        };
+        let opts = DeleteOptions {
+            include_paper: false,
+            include_running: true,
+        };
+        let conn = e.app.db.conn();
+        let plan = delete_runs(conn, Some(&db_path), &sel, opts, true).unwrap();
+        assert!(plan.delete.is_empty());
+        assert!(plan.kept[0].reason.contains("別のプロセスで動いている実行"));
+        drop(lock);
+        // 中断した実行は消せて、ロックのファイルも残さない
+        let plan = delete_runs(conn, Some(&db_path), &sel, opts, true).unwrap();
+        assert!(plan.applied);
+        assert!(!daemon::run_lock_path(&db_path, id).exists());
+    }
+}

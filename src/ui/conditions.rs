@@ -17,7 +17,7 @@ use crate::{Error, Result, files, market_data, setup};
 /// 画面から登録できる取引所（公開 API に対応しているもの）。
 pub const EXCHANGES: [&str; 2] = ["bitbank", market_data::gmo::EXCHANGE_ID];
 
-fn now() -> Timestamp {
+pub(super) fn now() -> Timestamp {
     Timestamp(chrono::Utc::now().timestamp_millis())
 }
 
@@ -30,7 +30,7 @@ fn split_assets(s: &str) -> Vec<String> {
 }
 
 /// 比較基準はカンマ・読点だけで分ける（`equal_weight:<名前>` の名前の空白を残すため）。
-fn split_list(s: &str) -> Vec<String> {
+pub(super) fn split_list(s: &str) -> Vec<String> {
     s.split([',', '、'])
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty())
@@ -50,7 +50,7 @@ fn supported(exchange: &str) -> Result<&str> {
         })
 }
 
-fn options(values: &[&str], selected: Option<&str>) -> String {
+pub(super) fn options(values: &[&str], selected: Option<&str>) -> String {
     values
         .iter()
         .map(|v| {
@@ -96,7 +96,7 @@ fn opt_ts(v: Option<i64>) -> String {
 
 /// 書き出す実行設定ファイルの名前（操作画面を起動したフォルダーに作る）。ほかの場所に書けないよう、
 /// フォルダーを含まない `*.toml` の名前だけを受け付ける。
-fn config_file_name(name: &str) -> Result<&str> {
+pub(super) fn config_file_name(name: &str) -> Result<&str> {
     let ok = name.ends_with(".toml")
         && name.len() > ".toml".len()
         && !name.starts_with('.')
@@ -119,7 +119,7 @@ impl App {
     }
 
     /// フォームの送り先は合言葉のパスの下に置き、確認値を埋め込む。
-    fn form(&self, action: &str, fields: &str, button: &str) -> String {
+    pub(super) fn form(&self, action: &str, fields: &str, button: &str) -> String {
         format!(
             "<form method=\"post\" action=\"/{}/{action}\">{fields}<input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">{}</button></form>",
             self.token,
@@ -728,7 +728,7 @@ impl App {
     }
 
     /// `p` がデータベースかそれに付くファイル（-wal・-shm・-journal・ロック）か。
-    fn is_db_file(&self, p: &Path) -> bool {
+    pub(super) fn is_db_file(&self, p: &Path) -> bool {
         let Some(dir) = p.parent().and_then(|d| d.canonicalize().ok()) else {
             return false;
         };
@@ -757,7 +757,7 @@ fn watchlist_note(conn: &rusqlite::Connection, name: &str) -> Result<Option<Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::catalog::sync::ApiConditions;
     use crate::daemon;
@@ -768,7 +768,7 @@ mod tests {
     use crate::ui::{PublicApi, Request};
     use rust_decimal::Decimal;
 
-    fn api() -> ApiConditions {
+    pub(in crate::ui) fn api() -> ApiConditions {
         ApiConditions {
             exchange: "bitbank".into(),
             name: "bitbank".into(),
@@ -781,7 +781,7 @@ mod tests {
     }
 
     /// 範囲の中で 1 日 1 本の日足を返す取得元。
-    struct FakeCandles;
+    pub(in crate::ui) struct FakeCandles;
 
     impl CandleSource for FakeCandles {
         fn exchange(&self) -> &str {
@@ -806,7 +806,7 @@ mod tests {
         }
     }
 
-    struct FakePublic;
+    pub(in crate::ui) struct FakePublic;
 
     impl PublicApi for FakePublic {
         fn conditions(&self, exchange: &str) -> Result<ApiConditions> {
@@ -818,9 +818,9 @@ mod tests {
         }
     }
 
-    struct Env {
-        app: App,
-        dir: std::path::PathBuf,
+    pub(in crate::ui) struct Env {
+        pub(in crate::ui) app: App,
+        pub(in crate::ui) dir: std::path::PathBuf,
     }
 
     impl Drop for Env {
@@ -829,7 +829,7 @@ mod tests {
         }
     }
 
-    fn env(tag: &str) -> Env {
+    pub(in crate::ui) fn env(tag: &str) -> Env {
         let dir = std::env::temp_dir().join(format!("ca-test-uic-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -854,7 +854,7 @@ mod tests {
     }
 
     /// 確認値を付けてフォームを送り、状態と本文を返す。
-    fn post(app: &mut App, path: &str, fields: &[(&str, &str)]) -> (u16, String) {
+    pub(in crate::ui) fn post(app: &mut App, path: &str, fields: &[(&str, &str)]) -> (u16, String) {
         let mut body = format!("csrf={}", app.csrf);
         for (k, v) in fields {
             body.push_str(&format!("&{}={}", enc(k), enc(v)));
@@ -870,7 +870,7 @@ mod tests {
         (r.status, String::from_utf8(r.body).unwrap())
     }
 
-    fn get(app: &mut App, path: &str) -> super::Response {
+    pub(in crate::ui) fn get(app: &mut App, path: &str) -> super::Response {
         let url = format!("/{}/{path}", app.token);
         app.handle(&Request {
             method: "GET",

@@ -298,6 +298,8 @@ pub fn run_walk_forward(
             note: Some("評価分析（ウォークフォワード）の親。各実行は parent_run_id で紐づく"),
         },
     )?;
+    // 親も、子を動かし終えるまで実行のロックを持つ（中断した実行と見分ける、#57）
+    let _lock = super::lock_backtest_run(conn, parent)?;
     let result = (|| -> Result<()> {
         for (n, w) in windows.iter().enumerate() {
             let periods = std::iter::once((w.train, "train")).chain(w.test.map(|t| (t, "test")));

@@ -211,6 +211,43 @@ impl BenchState {
     }
 }
 
+/// バックテストの進み具合を受け取る関数（#57）。引数は、実行 ID・処理した判断時刻の数・判断時刻の数。
+/// 複数パターンの比較の親では、親の実行 ID・終えた候補の数・候補の数。
+pub type Progress<'p> = &'p (dyn Fn(i64, usize, usize) + 'p);
+
+/// バックテストの実行のロック（`<DB>.run-<ID>.lock`、#57）。手放すときにロックのファイルも消す。
+///
+/// バックテストは再開しないので、終えた実行のロックのファイルは残さない（総当たりでは数が多くなるため）。
+/// 実行の状態を `running` 以外にしてから手放すので、消した後にロックを取ったプロセスは、状態を読み直せば
+/// 終わったと分かる（[`crate::storage::runs::interrupted_backtests`]）。
+pub struct BacktestLock(Option<crate::daemon::FileLock>);
+
+impl Drop for BacktestLock {
+    fn drop(&mut self) {
+        if let Some(l) = self.0.take() {
+            let _ = std::fs::remove_file(l.path());
+        }
+    }
+}
+
+/// 登録したばかりのバックテストの実行のロックを取る（#57）。
+///
+/// 動いている実行と、プロセスが止まって `running` のまま残った実行（中断）を見分けるのに使う。
+/// データベースがファイルでなければ（メモリー上のデータベース）取らない。取れなければ（`runs delete` と
+/// 重なって消された場合など）実行を failed にしてエラーにする。
+pub fn lock_backtest_run(conn: &Connection, run_id: i64) -> Result<BacktestLock> {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+        return Ok(BacktestLock(None));
+    };
+    match crate::daemon::lock_new_run(conn, std::path::Path::new(path), run_id) {
+        Ok(l) => Ok(BacktestLock(Some(l))),
+        Err(e) => {
+            let _ = recorder::fail_run(conn, run_id, &e.to_string());
+            Err(e)
+        }
+    }
+}
+
 /// バックテストを 1 回実行し、結果を DB に記録する。
 pub fn run_backtest(
     db: &Db,
@@ -218,8 +255,20 @@ pub fn run_backtest(
     strategy: &mut dyn Strategy,
     cfg: &RunConfig,
 ) -> Result<RunResult> {
+    run_backtest_with_progress(db, catalog, strategy, cfg, None)
+}
+
+/// バックテストを 1 回実行し、判断時刻を処理するたびに `progress` に知らせる（操作画面、#57）。
+pub fn run_backtest_with_progress(
+    db: &Db,
+    catalog: &Catalog,
+    strategy: &mut dyn Strategy,
+    cfg: &RunConfig,
+    progress: Option<Progress<'_>>,
+) -> Result<RunResult> {
     validate(cfg)?;
     let mut runner = Runner::prepare(db.conn(), catalog, strategy, cfg, true)?;
+    runner.progress = progress;
     runner.run(None)
 }
 
@@ -437,6 +486,11 @@ fn sleep_unless_stopped(wait: Duration, stop: &AtomicBool) -> bool {
     }
 }
 
+/// 実行設定を確かめる（バックテストを始めるときと同じ確かめ。操作画面で実行設定ファイルを作るときに使う）。
+pub fn validate_config(cfg: &RunConfig) -> Result<()> {
+    validate(cfg)
+}
+
 fn validate(cfg: &RunConfig) -> Result<()> {
     if let Some(t) = &cfg.tax {
         t.validate()?;
@@ -559,6 +613,8 @@ struct Runner<'a> {
     resume_note: Option<(String, Option<String>, Vec<String>)>,
     /// ストレスシナリオの取引所内資産の毀損（#15）を当てたか（1 回だけ当てる）。
     exchange_haircut_done: bool,
+    /// バックテストの進み具合を知らせる先（#57）。
+    progress: Option<Progress<'a>>,
 }
 
 /// 比較基準の名前（BTC の保有を先頭に、重ねて指定したものは 1 つにする）。
@@ -934,6 +990,7 @@ impl<'a> Runner<'a> {
             )?),
             resume_note: None,
             exchange_haircut_done: false,
+            progress: None,
         })
     }
 
@@ -987,6 +1044,16 @@ impl<'a> Runner<'a> {
         {
             let _ = recorder::fail_run(self.conn, self.run_id, &e.to_string());
             return Err(e);
+        }
+        // バックテストは、登録した直後に実行のロックを取り、終えるまで持つ（#57。中断した実行と見分ける）
+        let _backtest_lock = if paper.is_none() && self.resumed_from.is_none() {
+            Some(lock_backtest_run(self.conn, self.run_id)?)
+        } else {
+            None
+        };
+        let total = self.ticks.len();
+        if let Some(p) = self.progress {
+            p(self.run_id, 0, total);
         }
         let conn = self.conn;
         let (mut ticks, mut skipped, mut missed) = (0usize, 0usize, 0usize);
@@ -1061,6 +1128,9 @@ impl<'a> Runner<'a> {
                 Err(e) => return Err(self.fail(t, e)),
             }
             ticks += 1;
+            if let Some(p) = self.progress {
+                p(self.run_id, ticks, total);
+            }
             if paper
                 .as_ref()
                 .and_then(|o| o.max_ticks)

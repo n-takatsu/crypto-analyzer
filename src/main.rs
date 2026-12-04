@@ -359,7 +359,7 @@ enum RunsAction {
     /// 親の実行（総当たり・評価分析・複数パターンの比較）を指定すると、紐づく子の実行もまとめて消す。
     /// ローソク足・取引所の条件などの共有のデータは消さない。本番の実行は消さない。
     /// デモ（paper）の実行は --include-paper、running の実行は --include-running を付けたときだけ消す
-    /// （別のプロセスで動いているデモは消さない）。
+    /// （別のプロセスで動いているデモ・バックテストは消さない）。
     Delete {
         /// 消す実行（複数指定）。省略すると、条件（--mode・--status・--started-before・--started-after）に合うすべての実行
         #[arg(long = "run")]
@@ -1984,6 +1984,9 @@ fn run_ui(db_path: &std::path::Path, port: u16, viewer_port: u16) -> Result<()> 
         url_file.path().display()
     );
     println!("Ctrl+C で止めます。");
+    if let Some(n) = app.interrupted_notice()? {
+        println!("{n}");
+    }
     ui::serve(&mut app, &server, &stop)?;
     drop(url_file);
     println!("操作画面を止めました");

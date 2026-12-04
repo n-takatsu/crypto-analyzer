@@ -291,7 +291,7 @@ impl Selection {
 pub struct DeleteOptions {
     /// デモ（paper）の実行も消す。
     pub include_paper: bool,
-    /// `running` の実行も消す（別のプロセスで動いているデモは、これでも消さない）。
+    /// `running` の実行も消す（別のプロセスで動いているデモ・バックテストは、これでも消さない）。
     pub include_running: bool,
 }
 
@@ -326,6 +326,47 @@ impl DeletePlan {
     }
 }
 
+/// 中断したバックテストを試すまでの猶予（ミリ秒）。登録してからロックを取るまでの実行を中断とみなさない。
+const INTERRUPT_GRACE_MS: i64 = 60_000;
+
+/// 中断したバックテスト（#57）の実行 ID: `running` のまま残り、実行のロックが取れるもの
+/// （動かしていたプロセスが止まった）。始めてから 1 分以内の実行は含めない（登録からロックを取るまでの間）。
+///
+/// `db` は正規化したデータベースの場所。ロックのファイルがなければ（古い版で動かした実行など）ロックは
+/// 取らずに中断とみなす。ロックを確かめた後に状態を読み直し、その間に終えた実行は含めない。
+/// 試したロックはすぐに手放す。
+pub fn interrupted_backtests(conn: &Connection, db: &Path, now: Timestamp) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT run_id FROM runs WHERE mode = 'backtest' AND status = 'running' AND started_at <= ?1
+         ORDER BY run_id",
+    )?;
+    let ids: Vec<i64> = stmt
+        .query_map([now.ms() - INTERRUPT_GRACE_MS], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut out = Vec::new();
+    for id in ids {
+        let path = run_lock_path(db, id);
+        let _lock = if path.exists() {
+            match try_lock_exclusive(&path)? {
+                Some(l) => Some(l),
+                // 動いている
+                None => continue,
+            }
+        } else {
+            None
+        };
+        let still: Option<String> = conn
+            .query_row("SELECT status FROM runs WHERE run_id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if still.as_deref() == Some("running") {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 /// 指定した実行の記録を消す（`apply` が `false` なら、消す対象を示すだけで何も変えない）。
 ///
 /// - 確認だけ（`apply = false`）は読み取りのトランザクションで行い、書き込みを止めない。行数に加えて
@@ -333,8 +374,8 @@ impl DeletePlan {
 /// - 消す（`apply = true`）ときは、1 つのトランザクション（`BEGIN IMMEDIATE`）の中で、選び・確かめ・
 ///   消す。この間は書き込みを止めるので、全体の大きさの集計はせず、選んだ実行の行数だけを数える。
 ///   消した実行は `deleted_runs` に残し、その ID を使い回さない（`recorder::insert_run`）。
-/// - `db_path` を渡すと、デモの実行の実行のロック（`<DB>.run-<ID>.lock`）を試して、別のプロセスで動いている
-///   （再開中を含む）デモを守る。消すときは、取ったロックを確定（COMMIT）または取り消し（ROLLBACK）の後まで
+/// - `db_path` を渡すと、デモの実行と `running` の実行の実行のロック（`<DB>.run-<ID>.lock`）を試して、
+///   別のプロセスで動いている（再開中を含む）デモとバックテスト（#57）を守る。消すときは、取ったロックを確定（COMMIT）または取り消し（ROLLBACK）の後まで
 ///   持つ。確認だけのときは、試したロックをすぐに手放す（確認の間に、デモの起動・再開を妨げない）。
 pub fn delete_runs(
     conn: &Connection,
@@ -349,7 +390,7 @@ pub fn delete_runs(
         ));
     }
     // ロックはトランザクションより長く持つ（先に宣言し、後で手放す）
-    let mut locks: Vec<FileLock> = Vec::new();
+    let mut locks: Vec<(i64, FileLock)> = Vec::new();
     let behavior = if apply {
         TransactionBehavior::Immediate
     } else {
@@ -362,6 +403,13 @@ pub fn delete_runs(
         delete_inner(&tx, &plan)?;
         tx.commit()?;
         plan.applied = true;
+        // 消した実行のロックのファイルは、持っている間に消す（実行 ID は使い回さないので、もう使わない）
+        let deleted: BTreeSet<i64> = plan.delete.iter().map(|r| r.run_id).collect();
+        for (id, l) in &locks {
+            if deleted.contains(id) {
+                let _ = std::fs::remove_file(l.path());
+            }
+        }
     } else {
         drop(tx);
     }
@@ -376,7 +424,7 @@ fn plan_inner(
     opts: DeleteOptions,
     with_sizes: bool,
     hold_locks: bool,
-    locks: &mut Vec<FileLock>,
+    locks: &mut Vec<(i64, FileLock)>,
 ) -> Result<DeletePlan> {
     let runs = all_runs(conn, with_sizes)?;
     let by_id: HashMap<i64, &RunInfo> = runs.iter().map(|r| (r.run_id, r)).collect();
@@ -408,18 +456,25 @@ fn plan_inner(
             protected.insert(*id, reason);
             continue;
         }
-        // デモは、別のプロセスで動いていない（実行のロックが取れる）ことを確かめる。消すときは消し終える
-        // まで持つ。確認だけのときはすぐに手放す（確認の間に、デモの起動・再開を妨げないように）
-        if r.mode == "paper"
+        // デモと running のバックテスト（#57）は、別のプロセスで動いていない（実行のロックが取れる）ことを
+        // 確かめる。消すときは消し終えるまで持つ。確認だけのときはすぐに手放す（確認の間に、デモの起動・
+        // 再開を妨げないように）
+        if (r.mode == "paper" || r.status == "running")
             && let Some(db) = db_path
         {
             match try_lock_exclusive(&run_lock_path(db, *id))? {
-                Some(l) if hold_locks => locks.push(l),
+                Some(l) if hold_locks => locks.push((*id, l)),
                 Some(_) => {}
                 None => {
                     protected.insert(
                         *id,
-                        "別のプロセスで動いているデモ（実行のロックが取れない）は消しません".into(),
+                        if r.mode == "paper" {
+                            "別のプロセスで動いているデモ（実行のロックが取れない）は消しません"
+                                .into()
+                        } else {
+                            "別のプロセスで動いている実行（実行のロックが取れない）は消しません"
+                                .into()
+                        },
                     );
                 }
             }
