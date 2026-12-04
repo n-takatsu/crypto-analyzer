@@ -1159,7 +1159,7 @@ source_url = "https://example.com/fee"
         let headers = r.headers();
         assert!(headers.iter().any(|(k, v)| *k == "Content-Disposition"
             && v.starts_with("attachment; filename=\"catalog-")));
-        assert!(headers.contains(&("Referrer-Policy", "no-referrer".to_string())));
+        assert!(headers.contains(&("Referrer-Policy", "same-origin".to_string())));
         let text = String::from_utf8(r.body).unwrap();
         let other = Db::open_in_memory().unwrap();
         import::import_str(other.conn(), &text).unwrap();
