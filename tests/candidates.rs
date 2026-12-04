@@ -450,7 +450,12 @@ fn failed_candidate_does_not_stop_the_others_and_conditions_must_match() {
     // 期間・元手などが違う候補は比べられない。名前の重複も認めない
     let mut cs = candidates();
     cs[2].cfg.initial_jpy = dec("10000");
-    assert!(run_backtest_set(&db, &catalog, &mut cs).is_err());
+    let e = run_backtest_set(&db, &catalog, &mut cs)
+        .unwrap_err()
+        .to_string();
+    // 違う項目を、両方の値とともに示す
+    assert!(e.contains("元手 10000 円と 50000 円"), "{e}");
+    assert!(!e.contains("期間 "), "{e}");
     let mut cs = candidates();
     cs[2].label = "hold".into();
     assert!(run_backtest_set(&db, &catalog, &mut cs).is_err());
