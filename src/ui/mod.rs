@@ -7,7 +7,8 @@
 //!      `127.0.0.1` に届いても、合言葉のファイルを読めなければ何もできない。
 //!   3. 書き込み（POST）は、`Origin` が同じであることと、フォームの確認値（起動ごとに作る）。
 //! - クッキーは使わない（ポートで分かれず、同じ `localhost` の閲覧ツールにも送られるため）。
-//!   応答には `Referrer-Policy: no-referrer` などを付ける（[`SECURITY_HEADERS`]）。
+//!   応答には `Referrer-Policy: same-origin` などを付ける（[`SECURITY_HEADERS`]。合言葉を含む URL を
+//!   ほかのオリジンへ送らない。`no-referrer` だとブラウザがフォームの送信に `Origin: null` を付ける）。
 //!
 //! HTTP の待ち受けは `tiny_http`（同期の小さなクレート。非同期ランタイムを入れない、§11）。
 //! 要求は 1 つずつ順に処理する。バックテストだけは別のスレッドで動かす（[`backtest`]、#57）。
@@ -63,8 +64,9 @@ const DEMO_RUNS: i64 = 10;
 
 /// すべての応答に付けるヘッダー。
 pub const SECURITY_HEADERS: &[(&str, &str)] = &[
-    // 合言葉を含む URL を、リンク先へ送らない
-    ("Referrer-Policy", "no-referrer"),
+    // 合言葉を含む URL を、ほかのオリジン（閲覧ツールを含む）へ送らない。`no-referrer` にすると、
+    // ブラウザがフォームの送信に `Origin: null` を付けるため、書き込みの確かめに通らなくなる
+    ("Referrer-Policy", "same-origin"),
     ("X-Content-Type-Options", "nosniff"),
     ("Cache-Control", "no-store"),
     ("X-Frame-Options", "DENY"),
@@ -461,7 +463,7 @@ impl App {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="same-origin">
 {refresh}<title>{title} — crypto-analyzer</title>
 <style>
 body {{ font-family: system-ui, sans-serif; margin: 0; color: #1d232a; background: #f7f8fa; }}
@@ -799,7 +801,7 @@ mod tests {
             assert!(!body.contains("<script"), "スクリプトを置かない");
             assert!(
                 r.headers()
-                    .contains(&("Referrer-Policy", "no-referrer".to_string()))
+                    .contains(&("Referrer-Policy", "same-origin".to_string()))
             );
         }
         // 閲覧ツールへのリンクは、合言葉を含まない、同じ名前の別のポート
@@ -831,7 +833,7 @@ mod tests {
             // 断る応答にも、ヘッダーは付ける
             assert!(
                 r.headers()
-                    .contains(&("Referrer-Policy", "no-referrer".to_string()))
+                    .contains(&("Referrer-Policy", "same-origin".to_string()))
             );
         }
         let _ = std::fs::remove_dir_all(dir);
@@ -1029,7 +1031,7 @@ mod tests {
         assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
         assert!(
             ok.to_ascii_lowercase()
-                .contains("referrer-policy: no-referrer"),
+                .contains("referrer-policy: same-origin"),
             "{ok}"
         );
         assert!(ok.contains("crypto-analyzer 操作画面"));
