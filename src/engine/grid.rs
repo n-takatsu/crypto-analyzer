@@ -107,6 +107,8 @@ pub fn run_grid(
             note: Some("パラメータ総当たりの親。各組み合わせは parent_run_id で紐づく"),
         },
     )?;
+    // 親も、子を動かし終えるまで実行のロックを持つ（中断した実行と見分ける、#57）
+    let _lock = super::lock_backtest_run(conn, parent)?;
 
     let result = (|| -> Result<Vec<GridRow>> {
         let mut rows = Vec::with_capacity(spec.combos.len());

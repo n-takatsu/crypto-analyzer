@@ -22,8 +22,8 @@ use std::sync::atomic::Ordering;
 use serde_json::json;
 
 use super::{
-    PaperOptions, RunConfig, Runner, history_from, is_retryable, run_backtest,
-    sleep_unless_stopped, validate,
+    PaperOptions, Progress, RunConfig, Runner, history_from, is_retryable, lock_backtest_run,
+    run_backtest_with_progress, sleep_unless_stopped, validate,
 };
 use crate::catalog::Catalog;
 use crate::domain::{Candle, Interval, TimeRange, Timestamp};
@@ -190,12 +190,29 @@ pub fn run_backtest_set(
     catalog: &Catalog,
     candidates: &mut [Candidate],
 ) -> Result<SetResult> {
+    run_backtest_set_with_progress(db, catalog, candidates, None)
+}
+
+/// 同じ候補をバックテストで並べて実行し、進み具合を `progress` に知らせる（操作画面、#57）。
+/// 親の実行（親の ID・終えた候補の数・候補の数）と、各候補の実行（判断時刻の数）の両方を知らせる。
+pub fn run_backtest_set_with_progress(
+    db: &Db,
+    catalog: &Catalog,
+    candidates: &mut [Candidate],
+    progress: Option<Progress<'_>>,
+) -> Result<SetResult> {
     validate_candidates(candidates)?;
     let parent = insert_parent(db, catalog, candidates, "backtest")?;
-    let mut results = Vec::with_capacity(candidates.len());
-    for c in candidates.iter_mut() {
+    // 親も、候補を動かし終えるまで実行のロックを持つ（中断した実行と見分ける、#57）
+    let _lock = lock_backtest_run(db.conn(), parent)?;
+    let n = candidates.len();
+    if let Some(p) = progress {
+        p(parent, 0, n);
+    }
+    let mut results = Vec::with_capacity(n);
+    for (i, c) in candidates.iter_mut().enumerate() {
         let cfg = child_cfg(c, parent);
-        let r = match run_backtest(db, catalog, c.strategy.as_mut(), &cfg) {
+        let r = match run_backtest_with_progress(db, catalog, c.strategy.as_mut(), &cfg, progress) {
             Ok(r) => CandidateResult {
                 label: c.label.clone(),
                 run_id: Some(r.run_id),
@@ -215,6 +232,9 @@ pub fn run_backtest_set(
             },
         };
         results.push(r);
+        if let Some(p) = progress {
+            p(parent, i + 1, n);
+        }
     }
     // 成功した候補が 1 つもなければ、比較は成り立たないので親も failed にする
     let status = if results.iter().any(|r| r.error.is_none()) {

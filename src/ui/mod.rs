@@ -10,7 +10,7 @@
 //!   応答には `Referrer-Policy: no-referrer` などを付ける（[`SECURITY_HEADERS`]）。
 //!
 //! HTTP の待ち受けは `tiny_http`（同期の小さなクレート。非同期ランタイムを入れない、§11）。
-//! 要求は 1 つずつ順に処理する。
+//! 要求は 1 つずつ順に処理する。バックテストだけは別のスレッドで動かす（[`backtest`]、#57）。
 
 use std::fmt::Write as _;
 use std::io::Read as _;
@@ -27,6 +27,7 @@ use crate::market_data::{self, CandleSource};
 use crate::storage::{Db, SchemaMismatch};
 use crate::{Error, Result};
 
+mod backtest;
 mod conditions;
 
 pub use conditions::EXCHANGES;
@@ -211,6 +212,16 @@ impl Form {
             .filter(|v| !v.is_empty())
     }
 
+    /// 同じ名前のすべての値（前後の空白を除き、空を除く）。
+    fn all(&self, name: &str) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+            .collect()
+    }
+
     /// 入れてもらう値（なければ、`label` を示したエラー）。
     fn required(&self, name: &str, label: &str) -> Result<&str> {
         self.get(name)
@@ -266,6 +277,8 @@ pub struct App {
     public: Box<dyn PublicApi>,
     /// 実行設定ファイルを作るフォルダー（操作画面を起動したフォルダー）
     out_dir: PathBuf,
+    /// 動かしているバックテスト（#57。別のスレッドが進み具合を書く）
+    job: backtest::JobSlot,
 }
 
 impl App {
@@ -287,6 +300,7 @@ impl App {
             db_path,
             public: Box::new(RealPublic),
             out_dir: std::env::current_dir()?,
+            job: Default::default(),
         })
     }
 
@@ -329,8 +343,13 @@ impl App {
         if !same_secret(token, &self.token) {
             return Response::empty(404);
         }
+        // 問い合わせ（`?` の後）。`run?id=<実行 ID>` で使う
+        let query = req
+            .url
+            .split_once('?')
+            .map_or("", |(_, q)| q.split('#').next().unwrap_or(""));
         match req.method {
-            "GET" => self.get(rest, host),
+            "GET" => self.get(rest, &Form::parse(query.as_bytes()), host),
             "POST" => {
                 // ほかのサイトのページからの送信を断る（Origin は同じオリジンだけ。ないものも断る）
                 let same_origin = req
@@ -347,9 +366,11 @@ impl App {
         }
     }
 
-    fn get(&mut self, path: &str, host: &str) -> Response {
+    fn get(&mut self, path: &str, query: &Form, host: &str) -> Response {
         let (title, body) = match path {
             "" => ("ホーム", self.home(host)),
+            "backtest" => ("バックテスト", self.backtest_page()),
+            "run" => return backtest::run_response(self, query, host),
             "conditions" => ("取引所・銘柄", self.conditions_page()),
             "fees" => ("手数料", self.fees_page()),
             "candles" => ("ローソク足", self.candles_page()),
@@ -381,6 +402,18 @@ impl App {
 
     /// 書き込みの処理。結果のページを返す（ブラウザは同じ要求を自動では送り直さない）。
     fn post(&mut self, path: &str, form: &Form) -> Response {
+        if backtest::WRITES.contains(&path) && self.backtest_running() {
+            return Response::html(
+                400,
+                self.page(
+                    "できませんでした",
+                    &format!(
+                        "<p>バックテストを動かしています。終わってから、もう一度送ってください（同じデータベースへの書き込みが重なるのを避けるため）。</p><p><a href=\"{}\">バックテスト</a></p>",
+                        self.link("backtest")
+                    ),
+                ),
+            );
+        }
         let (back, result) = match path {
             "sync" => ("conditions", self.post_sync(form)),
             "watchlist/add" => ("conditions", self.post_watchlist_add(form)),
@@ -388,6 +421,8 @@ impl App {
             "fees/add" => ("fees", self.post_fee_add(form)),
             "candles/fetch" => ("candles", self.post_candles_fetch(form)),
             "setup" => ("setup", self.post_setup(form)),
+            "backtest/config" => ("backtest", self.post_backtest_config(form)),
+            "backtest/run" => ("backtest", self.post_backtest_run(form)),
             _ => return self.not_found(),
         };
         let back = format!("<p><a href=\"{}\">戻る</a></p>", self.link(back));
@@ -412,6 +447,14 @@ impl App {
 
     /// 画面の枠。リンクとフォームの送り先は、すべて合言葉のパスの下に置く。
     fn page(&self, title: &str, body: &str) -> String {
+        self.page_with(title, body, None)
+    }
+
+    /// 画面の枠（`refresh` を渡すと、その秒数ごとに読み直す。スクリプトは使わない）。
+    fn page_with(&self, title: &str, body: &str, refresh: Option<u32>) -> String {
+        let refresh = refresh
+            .map(|s| format!("<meta http-equiv=\"refresh\" content=\"{s}\">\n"))
+            .unwrap_or_default();
         format!(
             r#"<!doctype html>
 <html lang="ja">
@@ -419,7 +462,7 @@ impl App {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>{title} — crypto-analyzer</title>
+{refresh}<title>{title} — crypto-analyzer</title>
 <style>
 body {{ font-family: system-ui, sans-serif; margin: 0; color: #1d232a; background: #f7f8fa; }}
 header {{ background: #1d3557; color: #fff; padding: 0.6rem 1rem; display: flex; gap: 1.2rem; align-items: baseline; flex-wrap: wrap; }}
@@ -434,10 +477,13 @@ th {{ background: #eef1f5; }}
 form {{ background: #fff; border: 1px solid #d0d5dc; padding: 0.5rem 0.8rem; margin: 0.5rem 0; }}
 td form {{ border: 0; padding: 0; margin: 0; background: none; }}
 input, select, button {{ font: inherit; }}
+.wide {{ overflow-x: auto; }}
+svg {{ background: #fff; border: 1px solid #d0d5dc; }}
+.legend {{ list-style: none; padding: 0; display: flex; gap: 1rem; flex-wrap: wrap; }}
 </style>
 </head>
 <body>
-<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/export">条件ファイルに書き出す</a></header>
+<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/backtest">バックテスト</a><a href="/{token}/export">条件ファイルに書き出す</a></header>
 <main>
 <h1>{title}</h1>
 {body}
@@ -459,6 +505,7 @@ input, select, button {{ font: inherit; }}
             "<h2>データベース</h2><p>{}（スキーマ v{version}）</p>",
             esc(&self.db_label)
         );
+        b.push_str(&self.interrupted_html()?);
         b.push_str("<h2>デモの状態</h2>");
         b.push_str(&self.demo_status(conn)?);
         // 閲覧ツールへのリンク（合言葉を含まない URL。同じ名前の別のポート）
@@ -477,12 +524,13 @@ input, select, button {{ font: inherit; }}
              <li><a href=\"{}\">手数料</a>（履歴、足りない期間・確かめられていない期間）</li>\
              <li><a href=\"{}\">ローソク足</a>（取得）</li>\
              <li><a href=\"{}\">条件ファイルに書き出す</a></li></ul>\
-             <p class=\"note\">バックテストの実行の画面は準備中です。今はコマンド（<code>backtest</code>）で行います。</p>",
+             <h2>バックテスト</h2><p><a href=\"{}\">バックテスト</a>（実行設定ファイルの作成、実行、比較・リスクの表とグラフ、最近の実行）</p>",
             self.link("setup"),
             self.link("conditions"),
             self.link("fees"),
             self.link("candles"),
             self.link("export"),
+            self.link("backtest"),
         );
         Ok(b)
     }
