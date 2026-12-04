@@ -63,7 +63,8 @@ def load_queries() -> dict:
             continue
         # 名前は先頭の番号を除いたファイル名（例: 02_equity.sql → equity）
         name = path.stem.split("_", 1)[-1]
-        queries[name] = {"sql": sql, "title": title or name}
+        # SQL は既定で隠す（画面の「show」で出せる）。結果の表とグラフを先に見せる
+        queries[name] = {"sql": sql, "title": title or name, "hide_sql": True}
         if description:
             queries[name]["description"] = description
     return queries

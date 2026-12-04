@@ -212,16 +212,15 @@ fn chart_svg(conn: &Connection, run_ids: &[i64]) -> Result<String> {
         }
     }
     series.retain(|s| !s.points.is_empty());
-    let all = series.iter().flat_map(|s| s.points.iter());
+    if series.is_empty() {
+        return Ok(String::new());
+    }
     let (mut x0, mut x1, mut y0, mut y1) = (i64::MAX, i64::MIN, f64::MAX, f64::MIN);
-    for (x, y) in all {
+    for (x, y) in series.iter().flat_map(|s| s.points.iter()) {
         x0 = x0.min(*x);
         x1 = x1.max(*x);
         y0 = y0.min(*y);
         y1 = y1.max(*y);
-    }
-    if series.is_empty() {
-        return Ok(String::new());
     }
     if x1 == x0 {
         x1 = x0 + 1;
@@ -230,32 +229,75 @@ fn chart_svg(conn: &Connection, run_ids: &[i64]) -> Result<String> {
         y0 -= 1.0;
         y1 += 1.0;
     }
+    // 上下に少し余白をとる（線が枠に張り付かないように）
+    let pad = (y1 - y0) * 0.04;
+    let (y0, y1) = (y0 - pad, y1 + pad);
     const COLORS: [&str; 10] = [
         "#1d3557", "#e63946", "#2a9d8f", "#f4a261", "#6a4c93", "#8d99ae", "#bc6c25", "#264653",
         "#b5179e", "#577590",
     ];
-    let (w, h, left, right, top, bottom) = (760.0, 320.0, 96.0, 12.0, 12.0, 28.0);
+    const TICKS: usize = 4;
+    let (w, h, left, right, top, bottom) = (900.0, 360.0, 96.0, 16.0, 12.0, 28.0);
     let px = |x: i64| left + (x - x0) as f64 / (x1 - x0) as f64 * (w - left - right);
     let py = |y: f64| top + (y1 - y) / (y1 - y0) * (h - top - bottom);
+    let yb = h - bottom;
+    let xr = w - right;
     let mut svg = format!(
-        "<svg viewBox=\"0 0 {w} {h}\" width=\"{w}\" height=\"{h}\" role=\"img\" aria-label=\"評価額と比較基準の推移\">\
-         <line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{yb}\" stroke=\"#999\"/>\
-         <line x1=\"{left}\" y1=\"{yb}\" x2=\"{xr}\" y2=\"{yb}\" stroke=\"#999\"/>\
-         <text x=\"{tl}\" y=\"{ty0}\" text-anchor=\"end\" font-size=\"12\">{ymax}</text>\
-         <text x=\"{tl}\" y=\"{ty1}\" text-anchor=\"end\" font-size=\"12\">{ymin}</text>\
-         <text x=\"{left}\" y=\"{tx}\" font-size=\"12\">{from}</text>\
-         <text x=\"{xr}\" y=\"{tx}\" text-anchor=\"end\" font-size=\"12\">{to}</text>",
-        yb = h - bottom,
-        xr = w - right,
-        tl = left - 6.0,
-        ty0 = top + 10.0,
-        ty1 = h - bottom,
-        tx = h - 8.0,
-        ymax = esc(&yen(y1)),
-        ymin = esc(&yen(y0)),
-        from = esc(&Timestamp(x0).to_jst_date()),
-        to = esc(&Timestamp(x1).to_jst_date()),
+        "<svg viewBox=\"0 0 {w} {h}\" width=\"{w}\" height=\"{h}\" role=\"img\" aria-label=\"評価額と比較基準の推移\">"
     );
+    // 横の目盛り線と金額（切りのよい刻み）
+    let step = nice_step((y1 - y0) / TICKS as f64);
+    let mut v = (y0 / step).ceil() * step;
+    while v <= y1 {
+        let y = py(v);
+        let _ = write!(
+            svg,
+            "<line x1=\"{left}\" y1=\"{y:.1}\" x2=\"{xr}\" y2=\"{y:.1}\" stroke=\"#e3e6ea\"/>\
+             <text x=\"{tl}\" y=\"{ty:.1}\" text-anchor=\"end\" font-size=\"12\">{label}</text>",
+            tl = left - 6.0,
+            ty = y + 4.0,
+            label = esc(&yen(v)),
+        );
+        v += step;
+    }
+    // 縦の目盛りと日付
+    for i in 0..=TICKS {
+        let t = x0 + ((x1 - x0) as f64 * i as f64 / TICKS as f64) as i64;
+        let x = px(t);
+        let anchor = match i {
+            0 => "start",
+            i if i == TICKS => "end",
+            _ => "middle",
+        };
+        let _ = write!(
+            svg,
+            "<line x1=\"{x:.1}\" y1=\"{top}\" x2=\"{x:.1}\" y2=\"{yb}\" stroke=\"#eef0f3\"/>\
+             <text x=\"{x:.1}\" y=\"{tx}\" text-anchor=\"{anchor}\" font-size=\"12\">{date}</text>",
+            tx = h - 8.0,
+            date = esc(&Timestamp(t).to_jst_date()),
+        );
+    }
+    let _ = write!(
+        svg,
+        "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{yb}\" stroke=\"#999\"/>\
+         <line x1=\"{left}\" y1=\"{yb}\" x2=\"{xr}\" y2=\"{yb}\" stroke=\"#999\"/>"
+    );
+    // 比較基準が実行とほぼ同じ線か（グラフの高さの 0.5% 以内）。同じなら、凡例でそう示す
+    let near = (y1 - y0) * 0.005;
+    let overlaps = |a: &Series, b: &Series| -> bool {
+        let bm: std::collections::HashMap<i64, f64> = b.points.iter().copied().collect();
+        let mut common = 0;
+        for (x, y) in &a.points {
+            if let Some(v) = bm.get(x) {
+                if (v - y).abs() > near {
+                    return false;
+                }
+                common += 1;
+            }
+        }
+        common * 2 >= a.points.len()
+    };
+    let mut lines = Vec::new();
     let mut legend = String::from("<ul class=\"legend\">");
     for (i, s) in series.iter().enumerate() {
         let color = COLORS[i % COLORS.len()];
@@ -270,26 +312,59 @@ fn chart_svg(conn: &Connection, run_ids: &[i64]) -> Result<String> {
             .iter()
             .map(|(x, y)| format!("{:.1},{:.1}", px(*x), py(*y)))
             .collect();
-        let dash = if s.benchmark {
-            " stroke-dasharray=\"6 4\""
+        // 実行は太い実線、比較基準は細い破線。実行を後に描いて手前に出す
+        let (width, dash) = if s.benchmark {
+            ("1.6", " stroke-dasharray=\"6 4\"")
         } else {
-            ""
+            ("2.6", "")
         };
-        let _ = write!(
-            svg,
-            "<polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"1.6\"{dash} points=\"{}\"/>",
-            points.join(" ")
-        );
+        lines.push((
+            !s.benchmark,
+            format!(
+                "<polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"{width}\"{dash} points=\"{}\"/>",
+                points.join(" ")
+            ),
+        ));
+        let hidden = if s.benchmark {
+            series
+                .iter()
+                .find(|r| !r.benchmark && overlaps(s, r))
+                .map(|r| format!("（{} と重なっています）", r.label))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let final_value = s.points.last().map(|(_, y)| yen(*y)).unwrap_or_default();
         let _ = write!(
             legend,
-            "<li><span style=\"color:{color}\">{}</span> {}</li>",
-            if s.benchmark { "- - -" } else { "———" },
-            esc(&s.label)
+            "<li><span class=\"swatch\" style=\"border-top:3px {} {color}\"></span>{} <b>{}</b>{}</li>",
+            if s.benchmark { "dashed" } else { "solid" },
+            esc(&s.label),
+            esc(&final_value),
+            esc(&hidden)
         );
+    }
+    lines.sort_by_key(|(run, _)| *run);
+    for (_, l) in lines {
+        svg.push_str(&l);
     }
     svg.push_str("</svg>");
     legend.push_str("</ul>");
-    Ok(format!("<div class=\"wide\">{svg}</div>{legend}"))
+    let note = "<p class=\"note\">実線は実行の評価額、破線は比較基準の評価額です（同じ元手で、hold:X は X を買って持ち続けた場合、equal_weight:リスト は銘柄リストの銘柄を均等に買って持ち続けた場合、cash は何もしなかった場合）。金額は最後の時点の評価額です。</p>";
+    Ok(format!("<div class=\"wide\">{svg}</div>{legend}{note}"))
+}
+
+/// 目盛りの切りのよい刻み（1・2・2.5・5 × 10 のべき乗のうち、`raw` 以上で最小のもの）。
+fn nice_step(raw: f64) -> f64 {
+    if !(raw.is_finite() && raw > 0.0) {
+        return 1.0;
+    }
+    let mag = 10f64.powf(raw.log10().floor());
+    [1.0, 2.0, 2.5, 5.0, 10.0]
+        .iter()
+        .map(|m| m * mag)
+        .find(|s| *s >= raw)
+        .unwrap_or(10.0 * mag)
 }
 
 /// 円の表示（グラフの目盛り。3 桁ごとに区切る）。
@@ -786,7 +861,8 @@ impl App {
         b.push_str("<h2>閲覧ツールで見る</h2><ul>");
         for i in &ids {
             let url = format!(
-                "http://{name}:{}/{}/vs_benchmark?run_id={i}",
+                // グラフの設定（横軸は時刻、系列で色分け）を付けて開く
+                "http://{name}:{}/{}/vs_benchmark?run_id={i}#g.mark=line&g.x_column=jst_time&g.x_type=temporal&g.y_column=value_jpy&g.y_type=quantitative&g.color_column=series",
                 self.viewer_port,
                 percent_encode(&db)
             );
@@ -1176,6 +1252,17 @@ mod tests {
     }
 
     #[test]
+    fn chart_ticks_are_round_numbers() {
+        assert_eq!(nice_step(7_731.0), 10_000.0);
+        assert_eq!(nice_step(4_200.0), 5_000.0);
+        assert_eq!(nice_step(2_100.0), 2_500.0);
+        assert_eq!(nice_step(1_000.0), 1_000.0);
+        assert_eq!(nice_step(0.3), 0.5);
+        assert_eq!(nice_step(0.0), 1.0);
+        assert_eq!(yen(-1_234_567.4), "-1,234,567 円");
+    }
+
+    #[test]
     fn runs_ui_configs_like_the_commands() {
         let mut e = env("bt");
         let (from, to) = prepare(&mut e);
@@ -1229,6 +1316,13 @@ mod tests {
         assert!(page.contains(&report_html(&risk)), "{page}");
         assert!(page.contains("<svg"), "{page}");
         assert!(page.contains("vs_benchmark?run_id="), "{page}");
+        assert!(
+            page.contains("#g.mark=line&amp;g.x_column=jst_time"),
+            "{page}"
+        );
+        // ETH を保有し続ける実行と、比較基準 hold:ETH の線は重なる（凡例でそう示す）
+        assert!(page.contains("hold:ETH <b>"), "{page}");
+        assert!(page.contains("と重なっています"), "{page}");
         assert!(!page.contains("http-equiv=\"refresh\""), "{page}");
         // 終えた実行のロックのファイルは残さない
         for id in children.iter().chain([&parent]) {
