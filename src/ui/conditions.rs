@@ -23,18 +23,97 @@ pub(super) fn now() -> Timestamp {
 
 /// カンマ・読点・空白で分けた銘柄（大文字にそろえ、空を除く）。
 fn split_assets(s: &str) -> Vec<String> {
-    s.split([',', '、', ' ', '　'])
-        .map(|a| a.trim().to_uppercase())
-        .filter(|a| !a.is_empty())
-        .collect()
+    dedup(
+        s.split([',', '、', ' ', '　'])
+            .map(|a| a.trim().to_uppercase())
+            .filter(|a| !a.is_empty())
+            .collect(),
+    )
 }
 
 /// 比較基準はカンマ・読点だけで分ける（`equal_weight:<名前>` の名前の空白を残すため）。
 pub(super) fn split_list(s: &str) -> Vec<String> {
-    s.split([',', '、'])
-        .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty())
-        .collect()
+    dedup(
+        s.split([',', '、'])
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect(),
+    )
+}
+
+/// 同じ値を 1 つにする（チェックボックスで選び、欄にも打った値を二重にしない。順は最初に出た順）。
+fn dedup(v: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(v.len());
+    for x in v {
+        if !out.contains(&x) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// 登録済みの売買ペア（円建て）の銘柄と、その銘柄を扱う取引所。
+pub(super) fn known_assets(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT base, group_concat(DISTINCT exchange) FROM instruments
+         WHERE quote = 'JPY' GROUP BY base ORDER BY base",
+    )?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// チェックボックスの並び（`(値, 表示, 補足)`）。`checked` の値は最初から選んでおく。
+pub(super) fn checkboxes(
+    name: &str,
+    items: &[(String, String, String)],
+    checked: &[&str],
+) -> String {
+    let mut s = String::from("<span class=\"picks\">");
+    for (value, label, title) in items {
+        let on = if checked.contains(&value.as_str()) {
+            " checked"
+        } else {
+            ""
+        };
+        let _ = write!(
+            s,
+            "<label title=\"{}\"><input type=\"checkbox\" name=\"{}\" value=\"{}\"{on}> {}</label>",
+            esc(title),
+            esc(name),
+            esc(value),
+            esc(label)
+        );
+    }
+    s.push_str("</span>");
+    s
+}
+
+/// 銘柄のチェックボックス（登録済みの売買ペアから）と、カンマ区切りの欄（同じ名前 `name`）。
+/// 選択肢がなければ欄だけにし、`fallback` を初めから入れておく。
+pub(super) fn asset_picker(
+    conn: &rusqlite::Connection,
+    name: &str,
+    checked: &[&str],
+    fallback: &str,
+) -> Result<String> {
+    let items: Vec<(String, String, String)> = known_assets(conn)?
+        .into_iter()
+        .map(|(a, ex)| (a.clone(), a, format!("取引所: {ex}")))
+        .collect();
+    if items.is_empty() {
+        return Ok(format!(
+            "<input name=\"{}\" value=\"{}\" size=\"20\"> <span class=\"note\">（カンマ区切り。取引所の公開 API から登録すると、選べる銘柄が出ます）</span>",
+            esc(name),
+            esc(fallback)
+        ));
+    }
+    Ok(format!(
+        "{}<br><label>そのほかの銘柄（任意。カンマ区切り） <input name=\"{}\" size=\"20\"></label>",
+        checkboxes(name, &items, checked),
+        esc(name)
+    ))
 }
 
 fn supported(exchange: &str) -> Result<&str> {
@@ -142,9 +221,10 @@ impl App {
             &format!(
                 "<p><label>取引所 <select name=\"exchange\">{}</select></label> \
                  <label>開始日（任意。YYYY-MM-DD） <input name=\"since\" size=\"12\"></label></p>\
-                 <p><label>銘柄リスト（任意） <input name=\"watchlist\" size=\"10\"></label> \
-                 <label>加える銘柄（任意。カンマ区切り） <input name=\"assets\" size=\"20\"></label></p>",
-                options(&EXCHANGES, None)
+                 <p><label>銘柄リスト（任意） <input name=\"watchlist\" size=\"10\"></label></p>\
+                 <p>加える銘柄（任意）: {}</p>",
+                options(&EXCHANGES, None),
+                asset_picker(conn, "assets", &[], "")?
             ),
             "取得して登録する",
         ));
@@ -246,8 +326,11 @@ impl App {
         b.push_str("<h3>銘柄を加える</h3><p class=\"note\">銘柄リストがなければ作ります。初めて加える銘柄は、いつの時点でもリストにあるものとします（<code>catalog sync --watchlist</code> と同じ）。除外した銘柄を加え直すと、今から加えたものとして記録します。</p>");
         b.push_str(&self.form(
             "watchlist/add",
-            "<p><label>銘柄リスト <input name=\"watchlist\" size=\"10\" required></label> \
-             <label>銘柄（カンマ区切り） <input name=\"assets\" size=\"20\" required></label></p>",
+            &format!(
+                "<p><label>銘柄リスト <input name=\"watchlist\" size=\"10\" required></label></p>\
+                 <p>銘柄: {}</p>",
+                asset_picker(conn, "assets", &[], "")?
+            ),
             "加える",
         ));
         Ok(b)
@@ -420,14 +503,15 @@ impl App {
             "setup",
             &format!(
                 "<p><label>取引所 <select name=\"exchange\">{}</select></label></p>\
-                 <p><label>銘柄（カンマ区切り） <input name=\"assets\" value=\"BTC\" size=\"20\"></label> \
-                 <label>銘柄リストの名前 <input name=\"watchlist\" value=\"main\" size=\"10\"></label></p>\
+                 <p>銘柄: {}<br><span class=\"note\">選んだ取引所にない銘柄はエラーになります（銘柄にマウスを重ねると、扱う取引所が出ます）。</span></p>\
+                 <p><label>銘柄リストの名前 <input name=\"watchlist\" value=\"main\" size=\"10\"></label></p>\
                  <p><label>比較基準（任意。カンマ区切り） <input name=\"benchmarks\" size=\"40\"></label><br>\
                  <span class=\"note\">hold:BTC は常に含まれます。選べるのは hold:&lt;選んだ銘柄&gt;・equal_weight:&lt;銘柄リスト&gt;・cash。空なら、BTC 以外の銘柄の hold、銘柄が 2 つ以上なら equal_weight、cash を使います。</span></p>\
                  <p><label>開始日（YYYY-MM-DD） <input name=\"since\" value=\"{year_ago}\" size=\"12\"></label> \
                  <label>元手（円） <input name=\"initial_jpy\" value=\"{}\" size=\"10\"></label></p>\
                  <p><label>実行設定ファイル <input name=\"out\" value=\"{}\" size=\"20\"></label></p>",
                 options(&EXCHANGES, None),
+                asset_picker(self.db.conn(), "assets", &["BTC"], "BTC")?,
                 setup::DEFAULT_INITIAL_JPY,
                 esc(&self.free_config_name("run.local")),
             ),
@@ -456,7 +540,10 @@ impl App {
         let exchange = supported(f.required("exchange", "取引所")?)?;
         let since = f.get("since").map(Timestamp::parse).transpose()?;
         let watchlist = f.get("watchlist");
-        let assets = f.get("assets").map(split_assets).unwrap_or_default();
+        let assets = f
+            .joined("assets")
+            .map(|a| split_assets(&a))
+            .unwrap_or_default();
         if watchlist.is_some() != !assets.is_empty() {
             return Err(Error::Invalid(
                 "銘柄リストに加えるときは、銘柄リストの名前と銘柄の両方を入れてください".into(),
@@ -496,7 +583,7 @@ impl App {
     /// 銘柄リストに銘柄を加える。
     pub(super) fn post_watchlist_add(&mut self, f: &Form) -> Result<String> {
         let name = f.required("watchlist", "銘柄リストの名前")?;
-        let assets = split_assets(f.required("assets", "銘柄")?);
+        let assets = split_assets(&f.joined("assets").unwrap_or_default());
         if assets.is_empty() {
             return Err(Error::Invalid("銘柄を入れてください".into()));
         }
@@ -690,7 +777,7 @@ impl App {
         let initial = f.get("initial_jpy").unwrap_or(setup::DEFAULT_INITIAL_JPY);
         let initial = parse_dec(initial)
             .map_err(|_| Error::Invalid(format!("元手を数として読めません: {initial}")))?;
-        let assets = split_assets(f.get("assets").unwrap_or(""));
+        let assets = split_assets(&f.joined("assets").unwrap_or_default());
         let watchlist = f.get("watchlist").unwrap_or("main");
         let mut plan =
             setup::SetupPlan::new(exchange, &assets, watchlist, Vec::new(), since, initial)?;
@@ -916,6 +1003,72 @@ pub(super) mod tests {
             }
         }
         out
+    }
+
+    /// 銘柄・比較基準は、登録済みの銘柄から選べ（チェックボックス・プルダウン）、選んだ値と欄に打った値を
+    /// 合わせて受け取る（重なりは 1 つにする）。
+    #[test]
+    fn pickers_offer_registered_assets_and_join_typed_values() {
+        let mut e = env("pick");
+        let app = &mut e.app;
+        // 登録する前は、カンマ区切りの欄だけ
+        let page = String::from_utf8(get(app, "setup").body).unwrap();
+        assert!(
+            !page.contains("type=\"checkbox\" name=\"assets\""),
+            "{page}"
+        );
+        assert!(page.contains("name=\"assets\" value=\"BTC\""), "{page}");
+        let (s, body) = post(app, "sync", &[("exchange", "bitbank")]);
+        assert_eq!(s, 200, "{body}");
+        let page = String::from_utf8(get(app, "setup").body).unwrap();
+        assert!(
+            page.contains("name=\"assets\" value=\"BTC\" checked>"),
+            "{page}"
+        );
+        assert!(page.contains("name=\"assets\" value=\"ETH\">"), "{page}");
+        assert!(page.contains("そのほかの銘柄"), "{page}");
+        let page = String::from_utf8(get(app, "conditions").body).unwrap();
+        assert!(page.contains("name=\"assets\" value=\"ETH\">"), "{page}");
+
+        // チェックした ETH と、欄に打った「eth, btc」を合わせて、ETH・BTC を 1 回ずつ加える
+        let (s, body) = post(
+            app,
+            "watchlist/add",
+            &[
+                ("watchlist", "w"),
+                ("assets", "ETH"),
+                ("assets", "eth, btc"),
+            ],
+        );
+        assert_eq!(s, 200, "{body}");
+        let members: Vec<String> = app
+            .db
+            .conn()
+            .prepare(
+                "SELECT m.asset FROM watchlist_members m JOIN watchlists w USING (watchlist_id)
+                 WHERE w.name = 'w' ORDER BY m.asset",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(members, ["BTC", "ETH"]);
+        // 何も選ばず、何も打たなければ断る
+        let (s, _) = post(app, "watchlist/add", &[("watchlist", "w"), ("assets", "")]);
+        assert_eq!(s, 400);
+
+        // 実行設定: 保有する銘柄はプルダウン、比較基準はチェックボックス
+        let page = String::from_utf8(get(app, "backtest").body).unwrap();
+        assert!(page.contains("<select name=\"asset\">"), "{page}");
+        assert!(page.contains("<option value=\"ETH\""), "{page}");
+        for v in ["hold:ETH", "equal_weight:w", "cash"] {
+            assert!(
+                page.contains(&format!("name=\"benchmarks\" value=\"{v}\"")),
+                "{v}: {page}"
+            );
+        }
+        assert!(!page.contains("value=\"hold:BTC\""), "{page}");
     }
 
     /// 画面だけで、取引所・銘柄・銘柄リスト・手数料の履歴を登録でき、コマンドと同じ結果になる。
