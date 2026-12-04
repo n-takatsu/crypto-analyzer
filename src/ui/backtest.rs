@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
 use rusqlite::{Connection, OptionalExtension};
 
-use super::conditions::{EXCHANGES, config_file_name, now, options, split_list};
+use super::conditions::{
+    EXCHANGES, checkboxes, config_file_name, known_assets, now, options, split_list,
+};
 use super::{App, Form, Response, esc};
 use crate::catalog::Catalog;
 use crate::config::RunFile;
@@ -544,6 +546,44 @@ impl App {
         };
         let wl_refs: Vec<&str> = watchlists.iter().map(String::as_str).collect();
         let intervals: Vec<&str> = Interval::ALL.iter().map(|i| i.as_str()).collect();
+        // 保有する銘柄の選択肢（登録済みの売買ペアの銘柄）
+        let assets = known_assets(conn)?;
+        let mut asset_opts = String::from("<option value=\"\">（選ばない）</option>");
+        for (a, ex) in &assets {
+            let _ = write!(
+                asset_opts,
+                "<option value=\"{0}\" title=\"取引所: {1}\">{0}</option>",
+                esc(a),
+                esc(ex)
+            );
+        }
+        // 比較基準の選択肢: 銘柄リストの銘柄の hold、銘柄リストごとの equal_weight、cash
+        // （hold:BTC は常に含まれるので出さない）
+        let mut bench: Vec<(String, String, String)> = Vec::new();
+        let mut members: Vec<String> = Vec::new();
+        for w in &watchlists {
+            for a in self.watchlist_assets(w).unwrap_or_default() {
+                if !members.contains(&a) {
+                    members.push(a);
+                }
+            }
+        }
+        members.sort();
+        for a in members.iter().filter(|a| a.as_str() != "BTC") {
+            bench.push((
+                format!("hold:{a}"),
+                format!("hold:{a}"),
+                format!("{a} を買って持ち続けた場合"),
+            ));
+        }
+        for w in &watchlists {
+            bench.push((
+                format!("equal_weight:{w}"),
+                format!("equal_weight:{w}"),
+                format!("銘柄リスト {w} の銘柄を均等に買って持ち続けた場合"),
+            ));
+        }
+        bench.push(("cash".into(), "cash".into(), "何もしなかった場合".into()));
         b.push_str(&self.form(
             "backtest/config",
             &format!(
@@ -554,10 +594,10 @@ impl App {
                  <p><label>期間の開始（YYYY-MM-DD） <input name=\"from\" size=\"12\"></label> \
                  <label>期間の終わり <input name=\"to\" size=\"12\"></label> \
                  <label>元手（円） <input name=\"initial_jpy\" size=\"10\"></label></p>\
-                 <p><label>比較基準（任意。カンマ区切り） <input name=\"benchmarks\" size=\"40\"></label><br>\
-                 <span class=\"note\">hold:BTC は常に含まれます。例: hold:ETH、equal_weight:&lt;銘柄リスト&gt;、cash。</span></p>\
+                 <p>比較基準（任意）: {bench}<br><label>そのほかの比較基準（任意。カンマ区切り） <input name=\"benchmarks\" size=\"30\"></label><br>\
+                 <span class=\"note\">hold:BTC は常に含まれます。書き方: hold:&lt;銘柄&gt;、equal_weight:&lt;銘柄リスト&gt;、cash。銘柄にはローソク足が要ります（銘柄名にマウスを重ねると説明が出ます）。</span></p>\
                  <p><label>戦略 <select name=\"strategy\">{st}</select></label></p>\
-                 <p>hold: <label>銘柄 <input name=\"asset\" size=\"8\"></label></p>\
+                 <p>hold: <label>保有する銘柄 <select name=\"asset\">{asset_opts}</select></label></p>\
                  <p>momentum_rotation・mean_reversion: <label>比べる本数（lookback） <input name=\"lookback\" size=\"5\"></label></p>\
                  <p>momentum_rotation: <label>乗り換えに必要な差（switch_threshold） <input name=\"switch_threshold\" size=\"6\"></label> \
                  <label>待機する騰落率（min_return） <input name=\"min_return\" size=\"6\"></label> \
@@ -572,6 +612,7 @@ impl App {
                 iv = options(&intervals, Some("1day")),
                 wl = options(&wl_refs, Some("main")),
                 st = options(&STRATEGIES, None),
+                bench = checkboxes("benchmarks", &bench, &[]),
                 name = esc(&self.free_config_name("run.ui")),
             ),
             "実行設定ファイルを作る",
@@ -1009,7 +1050,7 @@ impl App {
             "initial_jpy".into(),
             s(form.required("initial_jpy", "元手")?),
         );
-        let benchmarks = split_list(form.get("benchmarks").unwrap_or(""));
+        let benchmarks = split_list(&form.joined("benchmarks").unwrap_or_default());
         run.insert(
             "benchmarks".into(),
             toml::Value::Array(benchmarks.iter().map(|b| s(b)).collect()),
@@ -1290,7 +1331,9 @@ mod tests {
             ("from", from),
             ("to", to),
             ("initial_jpy", "30000"),
-            ("benchmarks", "hold:ETH, cash"),
+            // チェックボックスで選んだ値と、欄に打った値（重なりは 1 つにする）
+            ("benchmarks", "hold:ETH"),
+            ("benchmarks", "cash, hold:ETH"),
             ("strategy", "momentum_rotation"),
             ("lookback", "3"),
             ("switch_threshold", "0.1"),

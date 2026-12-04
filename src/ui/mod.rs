@@ -214,6 +214,13 @@ impl Form {
             .filter(|v| !v.is_empty())
     }
 
+    /// 同じ名前のすべての値をカンマでつないだもの（チェックボックスと、カンマ区切りの欄に同じ名前を
+    /// 付けて、両方を受け取る）。値がなければ `None`。
+    fn joined(&self, name: &str) -> Option<String> {
+        let all = self.all(name);
+        (!all.is_empty()).then(|| all.join(","))
+    }
+
     /// 同じ名前のすべての値（前後の空白を除き、空を除く）。
     fn all(&self, name: &str) -> Vec<&str> {
         self.0
@@ -484,6 +491,7 @@ input, select, button {{ font: inherit; }}
 .wide th, .wide td {{ white-space: nowrap; }}
 svg {{ background: #fff; border: 1px solid #d0d5dc; }}
 .legend {{ list-style: none; padding: 0; display: flex; gap: 0.4rem 1.4rem; flex-wrap: wrap; }}
+.picks {{ display: inline-flex; flex-wrap: wrap; gap: 0.2rem 0.9rem; vertical-align: top; }}
 .swatch {{ display: inline-block; width: 2rem; vertical-align: middle; margin-right: 0.4rem; }}
 </style>
 </head>
