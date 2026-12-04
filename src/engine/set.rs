@@ -97,14 +97,33 @@ fn validate_candidates(candidates: &[Candidate]) -> Result<()> {
                 "複数パターンの比較では探索用・確認用の区別やパラメータ総当たりは使えません".into(),
             ));
         }
-        let same = c.cfg.exchange == first.cfg.exchange
-            && c.cfg.interval == first.cfg.interval
-            && c.cfg.range == first.cfg.range
-            && c.cfg.initial_jpy == first.cfg.initial_jpy;
-        if !same {
+        // 違う項目を、両方の値とともに示す（どこを直せばよいか分かるように）
+        let (a, b) = (&c.cfg, &first.cfg);
+        let mut diffs = Vec::new();
+        if a.exchange != b.exchange {
+            diffs.push(format!("取引所 {} と {}", a.exchange, b.exchange));
+        }
+        if a.interval != b.interval {
+            diffs.push(format!(
+                "足の間隔 {} と {}",
+                a.interval.as_str(),
+                b.interval.as_str()
+            ));
+        }
+        if a.range != b.range {
+            let period =
+                |r: &TimeRange| format!("{}〜{}", r.from.to_jst_string(), r.to.to_jst_string());
+            diffs.push(format!("期間 {} と {}", period(&a.range), period(&b.range)));
+        }
+        if a.initial_jpy != b.initial_jpy {
+            diffs.push(format!("元手 {} 円と {} 円", a.initial_jpy, b.initial_jpy));
+        }
+        if !diffs.is_empty() {
             return Err(Error::Invalid(format!(
-                "候補 {} の取引所・足の間隔・期間・元手が、候補 {} と違います（比べる候補はこれらをそろえてください）",
-                c.label, first.label
+                "候補 {} と候補 {} の条件が違います: {}（比べる候補は、取引所・足の間隔・期間・元手をそろえてください）",
+                c.label,
+                first.label,
+                diffs.join("、")
             )));
         }
         // 入金の流れ（積立の期間と予算）もそろえる。入金のある候補とない候補は混ぜない（#22）
