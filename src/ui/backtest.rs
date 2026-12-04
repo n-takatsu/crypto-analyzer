@@ -420,6 +420,37 @@ fn run_row(conn: &Connection, id: i64) -> Result<Option<RunRow>> {
         .optional()?)
 }
 
+/// 同じ条件で終えた、ほかのバックテストの実行（古い順）。
+///
+/// 条件は実行の記録（`runs`）で比べる: 取引所・銘柄リスト・戦略とパラメータ・手数料の当て方・約定の見積もり・
+/// 移送・利回り・シナリオ・イベントと異常値のルール・税率・期間・元手・足の間隔と、実行の開始時に記録した
+/// 条件の要約値（手数料・銘柄・銘柄リストなど）と市場イベントの要約値。ローソク足とプログラムの版は比べない。
+/// 親（複数パターンの比較・総当たり・評価分析）は比べない（候補ごとに比べる）。
+fn same_condition_runs(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT o.run_id FROM runs r JOIN runs o
+           ON o.run_id <> r.run_id AND o.mode = r.mode AND o.status = 'finished'
+          AND o.exchange = r.exchange AND o.watchlist_id IS r.watchlist_id
+          AND o.strategy = r.strategy AND o.params_json = r.params_json
+          AND o.fee_mode = r.fee_mode AND o.fee_exchange IS r.fee_exchange
+          AND o.fee_override_json IS r.fee_override_json AND o.exec_model_json = r.exec_model_json
+          AND o.sweep_json IS r.sweep_json AND o.yield_json IS r.yield_json
+          AND o.scenario_json IS r.scenario_json AND o.event_rule_json IS r.event_rule_json
+          AND o.anomaly_rule_json IS r.anomaly_rule_json
+          AND o.market_events_digest IS r.market_events_digest AND o.tax_json IS r.tax_json
+          AND o.conditions_digest IS r.conditions_digest AND o.initial_jpy = r.initial_jpy
+          AND o.data_from IS r.data_from AND o.data_to IS r.data_to
+          AND o.interval = r.interval AND o.split_role IS r.split_role
+         WHERE r.run_id = ?1 AND r.mode = 'backtest'
+           AND r.strategy NOT LIKE 'set:%' AND r.strategy NOT LIKE 'grid:%' AND r.strategy NOT LIKE 'wf:%'
+         ORDER BY o.run_id",
+    )?;
+    let ids = stmt
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(ids)
+}
+
 /// 画面の入力から、`[strategy]` の表を作る（入れた項目だけを書く。値の確かめは設定の読み込みで行う）。
 /// 実行設定を作るのに要る欄のうち、空のもの（画面の欄の名前。戦略ごとに要る欄も含む）。
 /// 1 つずつ断らず、まとめて示すため。
@@ -783,7 +814,7 @@ impl App {
             ))
         })?;
         let mut b = String::from(
-            "<div class=\"wide\"><table><tr><th>実行</th><th>戦略</th><th>状態</th><th>最終評価額</th><th>始めた時刻</th><th>メモ</th></tr>",
+            "<div class=\"wide\"><table><tr><th>実行</th><th>戦略</th><th>状態</th><th>最終評価額</th><th>同じ条件の実行</th><th>始めた時刻</th><th>メモ</th></tr>",
         );
         let mut count = 0;
         let mut more = false;
@@ -798,13 +829,19 @@ impl App {
             let total = total
                 .and_then(|t| t.parse::<f64>().ok())
                 .map_or_else(|| "-".to_string(), yen);
+            let same: Vec<String> = self
+                .same_runs_of_row(conn, id, &strategy)?
+                .iter()
+                .map(|o| format!("<a href=\"{}\">{o}</a>", self.link(&format!("run?id={o}"))))
+                .collect();
             let _ = write!(
                 b,
-                "<tr><td><a href=\"{}\">{id}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td><a href=\"{}\">{id}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 self.link(&format!("run?id={id}")),
                 esc(&strategy),
                 esc(status_text(&status, interrupted.contains(&id))),
                 esc(&total),
+                same.join("、"),
                 esc(&Timestamp(started).to_jst_string()),
                 esc(note.as_deref().unwrap_or(""))
             );
@@ -818,8 +855,59 @@ impl App {
             };
             return Ok((msg.into(), false));
         }
-        b.push_str("<p class=\"note\">最終評価額は最後に記録した評価額です（「-」は記録がないもの。複数パターンの比較は、結果ページで候補ごとに見ます）。総当たり（grid:）・評価分析（wf:）の実行は、ここでは結果を見るだけです（実行は <code>grid</code>・<code>evaluate</code> コマンドで行います）。</p>");
+        b.push_str("<p class=\"note\">最終評価額は最後に記録した評価額です（「-」は記録がないもの。複数パターンの比較は、結果ページで候補ごとに見ます）。同じ条件の実行は、取引所・戦略とパラメータ・手数料・期間・元手などが同じで、結果も同じになる実行です（複数パターンの比較は候補ごとに比べます。要らないものは <code>runs delete</code> で消せます）。総当たり（grid:）・評価分析（wf:）の実行は、ここでは結果を見るだけです（実行は <code>grid</code>・<code>evaluate</code> コマンドで行います）。</p>");
         Ok((b, more))
+    }
+
+    /// `ids` の実行と同じ条件で動かした実行の知らせ（なければ空）。
+    fn same_runs_html(&self, conn: &Connection, ids: &[i64]) -> Result<String> {
+        let mut lines = String::new();
+        for &id in ids {
+            let same = same_condition_runs(conn, id)?;
+            if same.is_empty() {
+                continue;
+            }
+            let links: Vec<String> = same
+                .iter()
+                .map(|o| format!("<a href=\"{}\">{o}</a>", self.link(&format!("run?id={o}"))))
+                .collect();
+            let _ = write!(
+                lines,
+                "<li>実行 {id} と同じ条件: 実行 {}</li>",
+                links.join("、")
+            );
+        }
+        if lines.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(format!(
+            "<div id=\"same\" class=\"stopped\"><p>同じ条件で動かした実行がすでにあります。</p><ul>{lines}</ul></div>\
+             <p class=\"note\">取引所・銘柄リスト・戦略とパラメータ・手数料・約定の見積もり・期間・元手・足の間隔などが同じ実行です。\
+             同じ条件なら結果も同じになります（あとでローソク足を取り直した・プログラムを更新した場合は変わることがあります）。\
+             要らない実行は <code>crypto-analyzer runs delete --run 番号</code> で消せます（複数パターンの比較の親を消すと、その候補の実行もまとめて消えます）。</p>"
+        ))
+    }
+
+    /// 一覧の 1 行の実行（複数パターンの比較なら、その候補）と同じ条件の、ほかの実行。
+    fn same_runs_of_row(&self, conn: &Connection, id: i64, strategy: &str) -> Result<Vec<i64>> {
+        if strategy.starts_with("grid:") || strategy.starts_with("wf:") {
+            return Ok(Vec::new());
+        }
+        let own = if strategy.starts_with("set:") {
+            report::children_of(conn, id)?
+        } else {
+            vec![id]
+        };
+        let mut out = Vec::new();
+        for &i in &own {
+            for o in same_condition_runs(conn, i)? {
+                if !own.contains(&o) && !out.contains(&o) {
+                    out.push(o);
+                }
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
     }
 
     /// 中断した実行の知らせ（なければ空）。
@@ -1038,6 +1126,7 @@ impl App {
             b.push_str("<p>比べられる実行がありません。</p>");
             return Ok((format!("実行 {id}"), b, false));
         }
+        b.push_str(&self.same_runs_html(conn, &ids)?);
         b.push_str("<h2>比較（compare と同じ表）</h2>");
         b.push_str(&report_html(&report::compare_table(conn, &ids, None)?));
         b.push_str("<h2>リスク（risk と同じ表）</h2>");
@@ -1612,6 +1701,8 @@ name = \"x\"
         assert!(page.contains(&report_html(&compare)), "{page}");
         assert!(page.contains(&report_html(&risk)), "{page}");
         assert!(page.contains("<svg"), "{page}");
+        // 初めての条件なので、同じ条件の実行の知らせは出さない
+        assert!(!page.contains("同じ条件で動かした実行"), "{page}");
         // 実行結果の一覧（上の帯・ホーム・バックテストのページから行ける）
         let runs = String::from_utf8(get(&mut e.app, "runs").body).unwrap();
         assert!(runs.contains(&format!("run?id={parent}")), "{runs}");
@@ -1683,6 +1774,46 @@ name = \"x\"
         let page = String::from_utf8(get(&mut e.app, &format!("run?id={single}")).body).unwrap();
         let compare = report::compare_table(e.app.db.conn(), &[single], None).unwrap();
         assert!(page.contains(&report_html(&compare)), "{page}");
+        // 同じ条件で動かした実行（画面とコマンドで動かした候補）を知らせる
+        let mom = |ids: &[i64]| -> i64 {
+            *ids.iter()
+                .find(|i| {
+                    run_row(e.app.db.conn(), **i).unwrap().unwrap().strategy == "momentum_rotation"
+                })
+                .unwrap()
+        };
+        let (ui_mom, cmd_mom) = (mom(&children), mom(&cmd_children));
+        assert!(
+            page.contains("同じ条件で動かした実行がすでにあります"),
+            "{page}"
+        );
+        assert!(
+            page.contains(&format!("実行 {single} と同じ条件: 実行 <a href=\"{}\">{ui_mom}</a>、<a href=\"{}\">{cmd_mom}</a>",
+                e.app.link(&format!("run?id={ui_mom}")), e.app.link(&format!("run?id={cmd_mom}")))),
+            "{page}"
+        );
+        assert_eq!(
+            same_condition_runs(e.app.db.conn(), single).unwrap(),
+            vec![ui_mom, cmd_mom]
+        );
+        // 親は比べない（候補ごとに比べる）
+        assert!(
+            same_condition_runs(e.app.db.conn(), parent)
+                .unwrap()
+                .is_empty()
+        );
+        // 一覧では、複数パターンの比較の行に、候補と同じ条件の実行（自分の候補を除く）を示す
+        let mut expect: Vec<i64> = cmd_children.clone();
+        expect.push(single);
+        expect.sort_unstable();
+        assert_eq!(
+            e.app
+                .same_runs_of_row(e.app.db.conn(), parent, "set:candidates")
+                .unwrap(),
+            expect
+        );
+        let runs = String::from_utf8(get(&mut e.app, "runs").body).unwrap();
+        assert!(runs.contains("<th>同じ条件の実行</th>"), "{runs}");
         let page = String::from_utf8(get(&mut e.app, "backtest").body).unwrap();
         assert!(page.contains(&format!("run?id={single}")), "{page}");
         assert!(page.contains(&format!("run?id={parent}")), "{page}");
