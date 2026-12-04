@@ -759,8 +759,16 @@ impl App {
         names.truncate(MAX_CONFIGS);
         names
             .into_iter()
-            .map(|n| {
-                let summary = read_config(&self.out_dir.join(&n))
+            .filter_map(|n| {
+                let text = read_config(&self.out_dir.join(&n));
+                // [run] のない TOML（Cargo.toml・条件ファイルなど）は、実行設定ではないので並べない。
+                // TOML として読めないものは、壊れた実行設定かもしれないので「使えない」に出す
+                if let Ok(t) = &text
+                    && t.parse::<toml::Table>().is_ok_and(|v| !v.contains_key("run"))
+                {
+                    return None;
+                }
+                let summary = text
                     .and_then(|text| {
                         let file = RunFile::parse(&text)?;
                         if file.grid.is_some() || file.split.is_some() {
@@ -804,7 +812,7 @@ impl App {
                         ))
                     })
                     .map_err(|e| e.to_string());
-                (n, summary)
+                Some((n, summary))
             })
             .collect()
     }
@@ -1357,7 +1365,24 @@ mod tests {
             assert_eq!(s, 400, "{k}={v}: {body}");
         }
         assert!(!e.dir.join("run.bad.toml").exists());
+        // 実行設定ではない TOML（[run] がない）は並べない。TOML として壊れたものは「使えない」に出す
+        std::fs::write(
+            e.dir.join("Cargo.toml"),
+            "[package]
+name = \"x\"
+",
+        )
+        .unwrap();
+        std::fs::write(
+            e.dir.join("broken.toml"),
+            "[run
+",
+        )
+        .unwrap();
         let page = String::from_utf8(get(&mut e.app, "backtest").body).unwrap();
+        assert!(!page.contains("Cargo.toml"), "{page}");
+        assert!(page.contains("使えない実行設定ファイル"), "{page}");
+        assert!(page.contains("broken.toml"), "{page}");
         assert!(page.contains("value=\"run.hold.toml\""), "{page}");
         // 内容の欄に、保有する銘柄・銘柄リストの銘柄・比較基準を出す
         assert!(page.contains("hold（銘柄 ETH）"), "{page}");
