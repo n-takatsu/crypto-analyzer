@@ -27,6 +27,7 @@ use crate::domain::{Interval, Timestamp};
 use crate::engine::set::{Candidate, run_backtest_set_with_progress};
 use crate::engine::{self, RunConfig, run_backtest_with_progress};
 use crate::report;
+use crate::setup;
 use crate::storage::Db;
 use crate::storage::runs::interrupted_backtests;
 use crate::strategy::Strategy;
@@ -420,6 +421,33 @@ fn run_row(conn: &Connection, id: i64) -> Result<Option<RunRow>> {
 }
 
 /// 画面の入力から、`[strategy]` の表を作る（入れた項目だけを書く。値の確かめは設定の読み込みで行う）。
+/// 実行設定を作るのに要る欄のうち、空のもの（画面の欄の名前。戦略ごとに要る欄も含む）。
+/// 1 つずつ断らず、まとめて示すため。
+fn missing_config_fields(form: &Form) -> Vec<&'static str> {
+    let mut need: Vec<(&str, &'static str)> = vec![
+        ("name", "実行設定ファイル"),
+        ("from", "期間の開始"),
+        ("to", "期間の終わり"),
+        ("initial_jpy", "元手（円）"),
+    ];
+    match form.get("strategy") {
+        Some("hold") => need.push(("asset", "hold: 保有する銘柄")),
+        Some("momentum_rotation") => need.extend([
+            ("lookback", "比べる本数（lookback）"),
+            ("switch_threshold", "乗り換えに必要な差（switch_threshold）"),
+        ]),
+        Some("mean_reversion") => need.extend([
+            ("lookback", "比べる本数（lookback）"),
+            ("entry_drop", "買う下落率（entry_drop）"),
+        ]),
+        _ => need.push(("strategy", "戦略")),
+    }
+    need.into_iter()
+        .filter(|(key, _)| form.get(key).is_none())
+        .map(|(_, label)| label)
+        .collect()
+}
+
 fn strategy_table(form: &Form) -> Result<toml::Table> {
     let name = form.required("strategy", "戦略")?;
     if !STRATEGIES.contains(&name) {
@@ -445,30 +473,6 @@ fn strategy_table(form: &Form) -> Result<toml::Table> {
             t.insert(key.into(), v);
         }
     };
-    // 戦略に要る値が空なら、画面の欄の名前で案内する（設定ファイルの書き方のエラーにしない）
-    let need = |key: &str, label: &str, verb: &str| -> Result<()> {
-        if form.get(key).is_none() {
-            return Err(Error::Invalid(format!(
-                "戦略 {name} では「{label}」を{verb}ください"
-            )));
-        }
-        Ok(())
-    };
-    match name {
-        "hold" => need("asset", "保有する銘柄", "選んで")?,
-        "momentum_rotation" => {
-            need("lookback", "比べる本数（lookback）", "入れて")?;
-            need(
-                "switch_threshold",
-                "乗り換えに必要な差（switch_threshold）",
-                "入れて",
-            )?;
-        }
-        _ => {
-            need("lookback", "比べる本数（lookback）", "入れて")?;
-            need("entry_drop", "買う下落率（entry_drop）", "入れて")?;
-        }
-    }
     match name {
         "hold" => put(
             "asset",
@@ -503,7 +507,6 @@ impl App {
 
     /// バックテストのページ（実行・実行設定の作成・最近の実行）。
     pub(super) fn backtest_page(&self) -> Result<String> {
-        let conn = self.db.conn();
         let mut b = String::from(
             "<p class=\"note\">バックテストは、この操作画面のプロセスの中で 1 つずつ動かします（<code>backtest</code> コマンドと同じ処理）。始めるとすぐに実行 ID を返し、実行のページで状態（<code>runs.status</code>）を示します。操作画面を止めると、動いているバックテストは中断します。結果は検証用の参考値で、本ツールは投資助言を行いません。</p>",
         );
@@ -563,6 +566,24 @@ impl App {
 
         b.push_str("<h2>実行設定を作る</h2>");
         b.push_str("<p class=\"note\">ここで作れるのは、保有し続ける（hold）・モメンタム・ローテーション（momentum_rotation）・平均回帰（mean_reversion）の戦略だけです。積立・段階の切替・予定イベントのルールなどは、実行設定ファイルを直接書いてください（examples/run.*.example.toml）。パラメータに既定の値はありません。入れた値は利用者が決めたもので、本ツールが推奨する値ではありません。</p>");
+        b.push_str(&self.config_form(None)?);
+
+        b.push_str("<h2>最近の実行</h2>");
+        let (table, _) = self.runs_table_html(RECENT_RUNS, 0)?;
+        b.push_str(&table);
+        b.push_str(&self.all_runs_link());
+        Ok(b)
+    }
+
+    /// 実行設定を作るフォーム。`prev`（前に送った値）があれば、その値を入れて出し直す
+    /// （入力の漏れで断ったときに、入れ直さずに直せるように）。
+    fn config_form(&self, prev: Option<&Form>) -> Result<String> {
+        let conn = self.db.conn();
+        let pick = |key: &str| prev.and_then(|f| f.get(key));
+        let val = |key: &str| esc(pick(key).unwrap_or(""));
+        let today = now().jst_day_start();
+        let default_from = today.plus_ms(-365 * 86_400_000).to_jst_date();
+        let default_to = today.to_jst_date();
         let watchlists: Vec<String> = {
             let mut stmt = conn.prepare("SELECT name FROM watchlists ORDER BY name")?;
             stmt.query_map([], |r| r.get(0))?
@@ -574,9 +595,14 @@ impl App {
         let assets = known_assets(conn)?;
         let mut asset_opts = String::from("<option value=\"\">（選ばない）</option>");
         for (a, ex) in &assets {
+            let sel = if pick("asset").is_some_and(|p| p.eq_ignore_ascii_case(a)) {
+                " selected"
+            } else {
+                ""
+            };
             let _ = write!(
                 asset_opts,
-                "<option value=\"{0}\" title=\"取引所: {1}\">{0}</option>",
+                "<option value=\"{0}\" title=\"取引所: {1}\"{sel}>{0}</option>",
                 esc(a),
                 esc(ex)
             );
@@ -608,45 +634,87 @@ impl App {
             ));
         }
         bench.push(("cash".into(), "cash".into(), "何もしなかった場合".into()));
-        b.push_str(&self.form(
+        // 前に送った比較基準: 選択肢にあるものはチェック、ないものは欄に戻す
+        let sent: Vec<String> = prev
+            .map(|f| split_list(&f.joined("benchmarks").unwrap_or_default()))
+            .unwrap_or_default();
+        let bench_checked: Vec<&str> = sent
+            .iter()
+            .map(String::as_str)
+            .filter(|v| bench.iter().any(|(b, _, _)| b == v))
+            .collect();
+        let bench_other: Vec<&str> = sent
+            .iter()
+            .map(String::as_str)
+            .filter(|v| !bench.iter().any(|(b, _, _)| b == v))
+            .collect();
+        Ok(self.form(
             "backtest/config",
             &format!(
                 "<p><label>実行設定ファイル <input name=\"name\" value=\"{name}\" size=\"20\"></label></p>\
                  <p><label>取引所 <select name=\"exchange\">{ex}</select></label> \
                  <label>足の間隔 <select name=\"interval\">{iv}</select></label> \
                  <label>銘柄リスト <select name=\"watchlist\">{wl}</select></label></p>\
-                 <p><label>期間の開始（YYYY-MM-DD） <input name=\"from\" size=\"12\"></label> \
-                 <label>期間の終わり <input name=\"to\" size=\"12\"></label> \
-                 <label>元手（円） <input name=\"initial_jpy\" size=\"10\"></label></p>\
-                 <p>比較基準（任意）: {bench}<br><label>そのほかの比較基準（任意。カンマ区切り） <input name=\"benchmarks\" size=\"30\"></label><br>\
+                 <p><label>期間の開始（YYYY-MM-DD） <input name=\"from\" value=\"{from}\" size=\"12\"></label> \
+                 <label>期間の終わり <input name=\"to\" value=\"{to}\" size=\"12\"></label> \
+                 <label>元手（円） <input name=\"initial_jpy\" value=\"{initial}\" size=\"10\"></label><br>\
+                 <span class=\"note\">期間と元手は、初回セットアップと同じく 1 年前から今日まで・{default_initial} 円で始めます（比べる実行どうしは、取引所・足の間隔・期間・元手をそろえてください）。</span></p>\
+                 <p>比較基準（任意）: {bench}<br><label>そのほかの比較基準（任意。カンマ区切り） <input name=\"benchmarks\" value=\"{bench_other}\" size=\"30\"></label><br>\
                  <span class=\"note\">hold:BTC は常に含まれます。書き方: hold:&lt;銘柄&gt;、equal_weight:&lt;銘柄リスト&gt;、cash。銘柄にはローソク足が要ります（銘柄名にマウスを重ねると説明が出ます）。</span></p>\
                  <p><label>戦略 <select name=\"strategy\">{st}</select></label></p>\
                  <p>hold: <label>保有する銘柄 <select name=\"asset\">{asset_opts}</select></label></p>\
-                 <p>momentum_rotation・mean_reversion: <label>比べる本数（lookback） <input name=\"lookback\" size=\"5\"></label></p>\
-                 <p>momentum_rotation: <label>乗り換えに必要な差（switch_threshold） <input name=\"switch_threshold\" size=\"6\"></label> \
-                 <label>待機する騰落率（min_return） <input name=\"min_return\" size=\"6\"></label> \
-                 <label><input type=\"checkbox\" name=\"cost_aware\"> 往復コストを差に上乗せする（cost_aware）</label></p>\
-                 <p>mean_reversion: <label>買う下落率（entry_drop） <input name=\"entry_drop\" size=\"6\"></label> \
-                 <label>保有の上限の本数（max_hold_bars） <input name=\"max_hold_bars\" size=\"5\"></label></p>\
-                 <p>約定の見積もり: <label>片側スプレッド <input name=\"half_spread_rate\" value=\"0.0005\" size=\"7\"></label> \
-                 <label>滑り <input name=\"slippage_rate\" value=\"0.0005\" size=\"7\"></label> \
-                 <label>上場廃止時の滑り <input name=\"delist_slippage_rate\" value=\"0.02\" size=\"7\"></label><br>\
+                 <p>momentum_rotation・mean_reversion: <label>比べる本数（lookback） <input name=\"lookback\" value=\"{lookback}\" size=\"5\"></label></p>\
+                 <p>momentum_rotation: <label>乗り換えに必要な差（switch_threshold） <input name=\"switch_threshold\" value=\"{switch_threshold}\" size=\"6\"></label> \
+                 <label>待機する騰落率（min_return） <input name=\"min_return\" value=\"{min_return}\" size=\"6\"></label> \
+                 <label><input type=\"checkbox\" name=\"cost_aware\"{cost_aware}> 往復コストを差に上乗せする（cost_aware）</label></p>\
+                 <p>mean_reversion: <label>買う下落率（entry_drop） <input name=\"entry_drop\" value=\"{entry_drop}\" size=\"6\"></label> \
+                 <label>保有の上限の本数（max_hold_bars） <input name=\"max_hold_bars\" value=\"{max_hold_bars}\" size=\"5\"></label></p>\
+                 <p>約定の見積もり: <label>片側スプレッド <input name=\"half_spread_rate\" value=\"{half_spread}\" size=\"7\"></label> \
+                 <label>滑り <input name=\"slippage_rate\" value=\"{slippage}\" size=\"7\"></label> \
+                 <label>上場廃止時の滑り <input name=\"delist_slippage_rate\" value=\"{delist}\" size=\"7\"></label><br>\
                  <span class=\"note\">約定の見積もりの値は、初回セットアップと同じ動作確認用の例です（<code>book-stats</code> で記録した板から見積もり直せます）。手数料は登録した履歴どおり（historical）です。</span></p>",
-                ex = options(&EXCHANGES, None),
-                iv = options(&intervals, Some("1day")),
-                wl = options(&wl_refs, Some("main")),
-                st = options(&STRATEGIES, None),
-                bench = checkboxes("benchmarks", &bench, &[]),
-                name = esc(&self.free_config_name("run.ui")),
+                ex = options(&EXCHANGES, pick("exchange")),
+                iv = options(&intervals, Some(pick("interval").unwrap_or("1day"))),
+                wl = options(&wl_refs, Some(pick("watchlist").unwrap_or("main"))),
+                st = options(&STRATEGIES, pick("strategy")),
+                bench = checkboxes("benchmarks", &bench, &bench_checked),
+                bench_other = esc(&bench_other.join(", ")),
+                name = esc(&pick("name").map_or_else(|| self.free_config_name("run.ui"), String::from)),
+                from = esc(pick("from").unwrap_or(&default_from)),
+                to = esc(pick("to").unwrap_or(&default_to)),
+                initial = esc(pick("initial_jpy").unwrap_or(setup::DEFAULT_INITIAL_JPY)),
+                default_initial = setup::DEFAULT_INITIAL_JPY,
+                lookback = val("lookback"),
+                switch_threshold = val("switch_threshold"),
+                min_return = val("min_return"),
+                cost_aware = if prev.is_some_and(|f| f.get("cost_aware").is_some()) { " checked" } else { "" },
+                entry_drop = val("entry_drop"),
+                max_hold_bars = val("max_hold_bars"),
+                half_spread = esc(pick("half_spread_rate").unwrap_or("0.0005")),
+                slippage = esc(pick("slippage_rate").unwrap_or("0.0005")),
+                delist = esc(pick("delist_slippage_rate").unwrap_or("0.02")),
             ),
             "実行設定ファイルを作る",
-        ));
+        ))
+    }
 
-        b.push_str("<h2>最近の実行</h2>");
-        let (table, _) = self.runs_table_html(RECENT_RUNS, 0)?;
-        b.push_str(&table);
-        b.push_str(&self.all_runs_link());
-        Ok(b)
+    /// 実行設定を作れなかったときのページ: 理由と、送った値を入れたままのフォーム。
+    pub(super) fn config_error_response(&self, form: &Form, e: &Error) -> Response {
+        let msg = e.to_string();
+        let msg = msg.strip_prefix("不正なデータ: ").unwrap_or(&msg);
+        let body = match self.config_form(Some(form)) {
+            Ok(f) => format!(
+                "<p class=\"stopped\">{}</p><p class=\"note\">入れた値は残っています。直してから、もう一度送ってください。</p>{f}<p><a href=\"{}\">バックテストのページへ</a></p>",
+                esc(msg),
+                self.link("backtest")
+            ),
+            Err(fe) => format!(
+                "<p class=\"stopped\">{}</p><p>フォームを作れません: {}</p>",
+                esc(msg),
+                esc(&fe.to_string())
+            ),
+        };
+        Response::html(400, self.page("実行設定を作る", &body))
     }
 
     /// 「すべての実行結果」へのリンク。
@@ -1048,6 +1116,17 @@ impl App {
 
     /// 実行設定ファイルを作る（画面の入力から。上書きしない）。
     pub(super) fn post_backtest_config(&mut self, form: &Form) -> Result<String> {
+        let missing = missing_config_fields(form);
+        if !missing.is_empty() {
+            return Err(Error::Invalid(format!(
+                "次の欄が空です。入れてから、もう一度送ってください: {}",
+                missing
+                    .iter()
+                    .map(|m| format!("「{m}」"))
+                    .collect::<Vec<_>>()
+                    .join("・")
+            )));
+        }
         let name = config_file_name(form.required("name", "実行設定ファイルの名前")?)?.to_string();
         let out = self.out_dir.join(&name);
         if self.is_db_file(&out) {
@@ -1419,6 +1498,38 @@ mod tests {
         let (s, body) = post(&mut e.app, "backtest/config", &fields);
         assert_eq!(s, 400);
         assert!(body.contains("既にあります"), "{body}");
+        // 空の欄はまとめて示し、送った値を入れたままフォームを出し直す（入れ直さずに直せる）
+        let mut f = momentum_fields("run.keep.toml", "", &to);
+        for (k, v) in f.iter_mut() {
+            if *k == "lookback" || *k == "switch_threshold" {
+                *v = "";
+            }
+        }
+        f.push(("benchmarks", "hold:XYZ"));
+        let (s, body) = post(&mut e.app, "backtest/config", &f);
+        assert_eq!(s, 400, "{body}");
+        for label in [
+            "「期間の開始」",
+            "「比べる本数（lookback）」",
+            "「乗り換えに必要な差（switch_threshold）」",
+        ] {
+            assert!(body.contains(label), "{label}: {body}");
+        }
+        assert!(body.contains("入れた値は残っています"), "{body}");
+        assert!(body.contains("value=\"run.keep.toml\""), "{body}");
+        assert!(
+            body.contains(&format!("name=\"to\" value=\"{to}\"")),
+            "{body}"
+        );
+        assert!(
+            body.contains("value=\"momentum_rotation\" selected>"),
+            "{body}"
+        );
+        assert!(body.contains("name=\"cost_aware\" checked>"), "{body}");
+        assert!(body.contains("value=\"cash\" checked>"), "{body}");
+        assert!(body.contains("value=\"hold:XYZ\""), "{body}");
+        assert!(!e.dir.join("run.keep.toml").exists());
+
         // 戦略に要る値が空なら、画面の欄の名前で案内する
         for (strategy, key, label) in [
             ("hold", "asset", "保有する銘柄"),
