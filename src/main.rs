@@ -1984,8 +1984,11 @@ fn run_ui(db_path: &std::path::Path, port: u16, viewer_port: u16) -> Result<()> 
         url_file.path().display()
     );
     println!("Ctrl+C で止めます。");
-    if let Some(n) = app.interrupted_notice()? {
-        println!("{n}");
+    // 知らせを作れなくても、起動は続ける
+    match app.interrupted_notice() {
+        Ok(Some(n)) => println!("{n}"),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("中断した実行を確かめられません: {e}"),
     }
     ui::serve(&mut app, &server, &stop)?;
     drop(url_file);

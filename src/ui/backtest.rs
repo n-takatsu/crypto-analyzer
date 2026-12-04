@@ -53,6 +53,30 @@ pub(super) struct Job {
     progress: BTreeMap<i64, (usize, usize)>,
     /// 終えたか（成否は `runs.status` で見る）
     done: bool,
+    /// 複数パターンの比較か（`run_id` が親）
+    parent: bool,
+}
+
+/// バックテストを動かしている間は断る、画面の書き込み（同じデータベースへの書き込みが重なると、
+/// どちらかが `SQLITE_BUSY` で失敗し、取得し直した足を動いている途中のバックテストが読むことがあるため）。
+pub(super) const WRITES: [&str; 6] = [
+    "sync",
+    "watchlist/add",
+    "watchlist/remove",
+    "fees/add",
+    "candles/fetch",
+    "setup",
+];
+
+/// スレッドが終わるとき（panic で抜けたときも）に、ジョブを終えた印にする。
+struct MarkDone(JobSlot);
+
+impl Drop for MarkDone {
+    fn drop(&mut self) {
+        if let Some(j) = lock_job(&self.0).as_mut() {
+            j.done = true;
+        }
+    }
 }
 
 pub(super) type JobSlot = Arc<Mutex<Option<Job>>>;
@@ -367,6 +391,11 @@ fn strategy_table(form: &Form) -> Result<toml::Table> {
 }
 
 impl App {
+    /// 操作画面でバックテストを動かしているか。
+    pub(super) fn backtest_running(&self) -> bool {
+        lock_job(&self.job).as_ref().is_some_and(|j| !j.done)
+    }
+
     // ---- 表示 ----
 
     /// バックテストのページ（実行・実行設定の作成・最近の実行）。
@@ -737,7 +766,7 @@ impl App {
                 .into();
         };
         let mut b = String::from("<h2>進み具合</h2><ul>");
-        let is_parent = job.run_id == Some(id) && job.progress.len() > 1;
+        let is_parent = job.parent && job.run_id == Some(id);
         for (rid, (done, total)) in &job.progress {
             if *rid != id && !is_parent {
                 continue;
@@ -864,6 +893,14 @@ impl App {
             if self.is_db_file(&path) {
                 return Err(Error::Invalid(format!("{n} はデータベースのファイルです")));
             }
+            // 一覧と同じく、通常のファイルだけを読む（シンボリックリンクはたどらない）
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|_| Error::Invalid(format!("{n} がありません")))?;
+            if !meta.is_file() {
+                return Err(Error::Invalid(format!(
+                    "{n} は通常のファイルではありません"
+                )));
+            }
             let text = read_config(&path)?;
             let (cfg, strategy) =
                 load_run_config(&text).map_err(|e| Error::Invalid(format!("{n}: {e}")))?;
@@ -884,12 +921,17 @@ impl App {
                         .unwrap_or_else(|| "準備中".into())
                 )));
             }
-            *job = Some(Job::default());
+            *job = Some(Job {
+                parent: names.len() > 1,
+                ..Job::default()
+            });
         }
         let (tx, rx) = mpsc::channel::<std::result::Result<i64, String>>();
         let slot = Arc::clone(&self.job);
         let db_path = self.db_path.clone();
         std::thread::spawn(move || {
+            // panic で抜けても、次のバックテストを始められるようにする（最後に手放す）
+            let _mark = MarkDone(Arc::clone(&slot));
             let progress = |id: i64, done: usize, total: usize| {
                 let mut job = lock_job(&slot);
                 if let Some(j) = job.as_mut() {
@@ -1208,6 +1250,52 @@ mod tests {
     }
 
     #[test]
+    fn a_running_backtest_holds_its_lock() {
+        let mut e = env("bt-lock");
+        prepare(&mut e);
+        let text = std::fs::read_to_string(e.dir.join("run.hold.toml")).unwrap();
+        let (cfg, mut strategy) = load_run_config(&text).unwrap();
+        let catalog = Catalog::load(e.app.db.conn()).unwrap();
+        let db_path = e.app.db_path.clone();
+        let seen = std::cell::Cell::new(None);
+        // 動いている間（エンジンが取ったロック）は、中断とみなさず、--include-running でも消さない
+        let check = |id: i64, done: usize, _total: usize| {
+            if done != 1 {
+                return;
+            }
+            let other = Db::open_without_migration(&db_path).unwrap().unwrap();
+            assert!(daemon::run_is_locked(&db_path, id).unwrap());
+            other
+                .conn()
+                .execute(
+                    "UPDATE runs SET started_at = started_at - 120000 WHERE run_id = ?1",
+                    [id],
+                )
+                .unwrap();
+            assert!(
+                interrupted_backtests(other.conn(), &db_path, now())
+                    .unwrap()
+                    .is_empty()
+            );
+            let sel = Selection {
+                runs: vec![id],
+                ..Default::default()
+            };
+            let opts = DeleteOptions {
+                include_paper: false,
+                include_running: true,
+            };
+            let plan = delete_runs(other.conn(), Some(&db_path), &sel, opts, false).unwrap();
+            assert!(plan.delete.is_empty());
+            seen.set(Some(id));
+        };
+        run_backtest_with_progress(&e.app.db, &catalog, strategy.as_mut(), &cfg, Some(&check))
+            .unwrap();
+        let id = seen.get().expect("進み具合が届きません");
+        assert!(!daemon::run_lock_path(&db_path, id).exists());
+    }
+
+    #[test]
     fn one_run_at_a_time_and_interrupted_runs() {
         let mut e = env("bt-int");
         prepare(&mut e);
@@ -1216,6 +1304,13 @@ mod tests {
         let (s, body) = post(&mut e.app, "backtest/run", &[("file", "run.hold.toml")]);
         assert_eq!(s, 400);
         assert!(body.contains("終わってから"), "{body}");
+        // 同じデータベースへの画面の書き込みも断る
+        let (s, body) = post(&mut e.app, "candles/fetch", &[("exchange", "bitbank")]);
+        assert_eq!(s, 400);
+        assert!(body.contains("バックテストを動かしています"), "{body}");
+        // スレッドが終わったら（panic でも）次を始められる
+        drop(MarkDone(Arc::clone(&e.app.job)));
+        assert!(!e.app.backtest_running());
         *lock_job(&e.app.job) = None;
 
         let id = start(&mut e.app, &["run.hold.toml"]);

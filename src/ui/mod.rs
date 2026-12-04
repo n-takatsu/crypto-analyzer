@@ -402,6 +402,18 @@ impl App {
 
     /// 書き込みの処理。結果のページを返す（ブラウザは同じ要求を自動では送り直さない）。
     fn post(&mut self, path: &str, form: &Form) -> Response {
+        if backtest::WRITES.contains(&path) && self.backtest_running() {
+            return Response::html(
+                400,
+                self.page(
+                    "できませんでした",
+                    &format!(
+                        "<p>バックテストを動かしています。終わってから、もう一度送ってください（同じデータベースへの書き込みが重なるのを避けるため）。</p><p><a href=\"{}\">バックテスト</a></p>",
+                        self.link("backtest")
+                    ),
+                ),
+            );
+        }
         let (back, result) = match path {
             "sync" => ("conditions", self.post_sync(form)),
             "watchlist/add" => ("conditions", self.post_watchlist_add(form)),

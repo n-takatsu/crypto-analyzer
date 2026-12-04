@@ -333,7 +333,8 @@ const INTERRUPT_GRACE_MS: i64 = 60_000;
 /// （動かしていたプロセスが止まった）。始めてから 1 分以内の実行は含めない（登録からロックを取るまでの間）。
 ///
 /// `db` は正規化したデータベースの場所。ロックのファイルがなければ（古い版で動かした実行など）ロックは
-/// 取らずに中断とみなす。ロックを確かめた後に状態を読み直し、その間に終えた実行は含めない。
+/// 取らずに中断とみなす。ロックのファイルを開けない実行は、判定できないので含めない。ロックを確かめた後に
+/// 状態を読み直し、その間に終えた実行は含めない。
 /// 試したロックはすぐに手放す。
 pub fn interrupted_backtests(conn: &Connection, db: &Path, now: Timestamp) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(
@@ -347,10 +348,15 @@ pub fn interrupted_backtests(conn: &Connection, db: &Path, now: Timestamp) -> Re
     for id in ids {
         let path = run_lock_path(db, id);
         let _lock = if path.exists() {
-            match try_lock_exclusive(&path)? {
-                Some(l) => Some(l),
+            match try_lock_exclusive(&path) {
+                Ok(Some(l)) => Some(l),
                 // 動いている
-                None => continue,
+                Ok(None) => continue,
+                // ロックのファイルを開けない（ほかのアカウントのファイルなど）実行は、判定できないので含めない
+                Err(e) => {
+                    tracing::warn!(run_id = id, "実行のロックを確かめられません: {e}");
+                    continue;
+                }
             }
         } else {
             None
