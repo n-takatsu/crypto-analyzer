@@ -20,10 +20,36 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension};
 
+use crate::catalog::sync::{self, ApiConditions};
 use crate::daemon;
 use crate::domain::time::Timestamp;
+use crate::market_data::{self, CandleSource};
 use crate::storage::{Db, SchemaMismatch};
 use crate::{Error, Result};
+
+mod conditions;
+
+pub use conditions::EXCHANGES;
+
+/// 取引所の公開 API（テストでは差し替える）。
+pub trait PublicApi: Send {
+    /// 売買ペア・最小注文数量・現在の手数料（`catalog sync` と同じ取得）。
+    fn conditions(&self, exchange: &str) -> Result<ApiConditions>;
+    /// ローソク足の取得元（`fetch` と同じ）。
+    fn candles(&self, exchange: &str) -> Result<Box<dyn CandleSource>>;
+}
+
+/// 本物の公開 API。
+struct RealPublic;
+
+impl PublicApi for RealPublic {
+    fn conditions(&self, exchange: &str) -> Result<ApiConditions> {
+        sync::fetch(exchange)
+    }
+    fn candles(&self, exchange: &str) -> Result<Box<dyn CandleSource>> {
+        market_data::public_source(exchange)
+    }
+}
 
 /// 待ち受けるポートの既定値。
 pub const DEFAULT_PORT: u16 = 8765;
@@ -67,6 +93,8 @@ pub struct Response {
     pub status: u16,
     pub content_type: Option<&'static str>,
     pub body: Vec<u8>,
+    /// `Content-Disposition`（ダウンロードさせるときだけ）
+    pub disposition: Option<String>,
 }
 
 impl Response {
@@ -76,6 +104,7 @@ impl Response {
             status,
             content_type: None,
             body: Vec::new(),
+            disposition: None,
         }
     }
 
@@ -84,14 +113,21 @@ impl Response {
             status,
             content_type: Some("text/html; charset=utf-8"),
             body: body.into_bytes(),
+            disposition: None,
         }
     }
 
-    /// 付けるヘッダー（[`SECURITY_HEADERS`] と `Content-Type`）。
-    pub fn headers(&self) -> Vec<(&'static str, &'static str)> {
-        let mut h = SECURITY_HEADERS.to_vec();
+    /// 付けるヘッダー（[`SECURITY_HEADERS`]・`Content-Type`・`Content-Disposition`）。
+    pub fn headers(&self) -> Vec<(&'static str, String)> {
+        let mut h: Vec<(&'static str, String)> = SECURITY_HEADERS
+            .iter()
+            .map(|(k, v)| (*k, (*v).to_string()))
+            .collect();
         if let Some(ct) = self.content_type {
-            h.push(("Content-Type", ct));
+            h.push(("Content-Type", ct.to_string()));
+        }
+        if let Some(d) = &self.disposition {
+            h.push(("Content-Disposition", d.clone()));
         }
         h
     }
@@ -147,6 +183,41 @@ fn form_value(body: &[u8], name: &str) -> Option<String> {
     })
 }
 
+/// 送られたフォームの値。
+#[derive(Debug, Default)]
+pub(crate) struct Form(Vec<(String, String)>);
+
+impl Form {
+    /// 本文を読む（読めない値は捨てる）。
+    fn parse(body: &[u8]) -> Self {
+        let s = std::str::from_utf8(body).unwrap_or("");
+        Form(
+            s.split('&')
+                .filter(|kv| !kv.is_empty())
+                .filter_map(|kv| {
+                    let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                    Some((percent_decode(k)?, percent_decode(v)?))
+                })
+                .collect(),
+        )
+    }
+
+    /// 値（前後の空白を除き、空なら `None`）。
+    fn get(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// 入れてもらう値（なければ、`label` を示したエラー）。
+    fn required(&self, name: &str, label: &str) -> Result<&str> {
+        self.get(name)
+            .ok_or_else(|| Error::Invalid(format!("{label}を入れてください")))
+    }
+}
+
 fn percent_decode(s: &str) -> Option<String> {
     let mut out = Vec::with_capacity(s.len());
     let mut bytes = s.bytes();
@@ -191,6 +262,10 @@ pub struct App {
     db_path: PathBuf,
     /// 画面に出すデータベースの場所（利用者が指定したとおり）
     db_label: String,
+    /// 取引所の公開 API
+    public: Box<dyn PublicApi>,
+    /// 実行設定ファイルを作るフォルダー（操作画面を起動したフォルダー）
+    out_dir: PathBuf,
 }
 
 impl App {
@@ -210,7 +285,21 @@ impl App {
             csrf: random_hex(32)?,
             db,
             db_path,
+            public: Box::new(RealPublic),
+            out_dir: std::env::current_dir()?,
         })
+    }
+
+    /// 公開 API を差し替える（テスト用）。
+    pub fn with_public_api(mut self, public: Box<dyn PublicApi>) -> Self {
+        self.public = public;
+        self
+    }
+
+    /// 実行設定ファイルを作るフォルダーを変える。
+    pub fn with_out_dir(mut self, dir: PathBuf) -> Self {
+        self.out_dir = dir;
+        self
     }
 
     /// 合言葉を含む、画面の URL。
@@ -252,31 +341,66 @@ impl App {
                 if !same_origin || !csrf_ok {
                     return Response::empty(403);
                 }
-                self.post(rest)
+                self.post(rest, &Form::parse(req.body))
             }
             _ => Response::empty(405),
         }
     }
 
     fn get(&mut self, path: &str, host: &str) -> Response {
-        match path {
-            "" => match self.home(host) {
-                Ok(body) => Response::html(200, self.page("ホーム", &body)),
-                Err(e) => Response::html(
-                    500,
-                    self.page(
-                        "エラー",
-                        &format!("<p>画面を作れません: {}</p>", esc(&e.to_string())),
-                    ),
+        let (title, body) = match path {
+            "" => ("ホーム", self.home(host)),
+            "conditions" => ("取引所・銘柄", self.conditions_page()),
+            "fees" => ("手数料", self.fees_page()),
+            "candles" => ("ローソク足", self.candles_page()),
+            "setup" => ("初回セットアップ", self.setup_page()),
+            "export" => {
+                return self.export_response().unwrap_or_else(|e| {
+                    Response::html(
+                        500,
+                        self.page(
+                            "エラー",
+                            &format!("<p>書き出せません: {}</p>", esc(&e.to_string())),
+                        ),
+                    )
+                });
+            }
+            _ => return self.not_found(),
+        };
+        match body {
+            Ok(body) => Response::html(200, self.page(title, &body)),
+            Err(e) => Response::html(
+                500,
+                self.page(
+                    "エラー",
+                    &format!("<p>画面を作れません: {}</p>", esc(&e.to_string())),
                 ),
-            },
-            _ => self.not_found(),
+            ),
         }
     }
 
-    /// 書き込みの処理（条件の登録・バックテストの実行は #56・#57 で足す）。
-    fn post(&mut self, _path: &str) -> Response {
-        self.not_found()
+    /// 書き込みの処理。結果のページを返す（ブラウザは同じ要求を自動では送り直さない）。
+    fn post(&mut self, path: &str, form: &Form) -> Response {
+        let (back, result) = match path {
+            "sync" => ("conditions", self.post_sync(form)),
+            "watchlist/add" => ("conditions", self.post_watchlist_add(form)),
+            "watchlist/remove" => ("conditions", self.post_watchlist_remove(form)),
+            "fees/add" => ("fees", self.post_fee_add(form)),
+            "candles/fetch" => ("candles", self.post_candles_fetch(form)),
+            "setup" => ("setup", self.post_setup(form)),
+            _ => return self.not_found(),
+        };
+        let back = format!("<p><a href=\"{}\">戻る</a></p>", self.link(back));
+        match result {
+            Ok(body) => Response::html(200, self.page("結果", &format!("{body}{back}"))),
+            Err(e) => Response::html(
+                400,
+                self.page(
+                    "できませんでした",
+                    &format!("<p>{}</p>{back}", esc(&e.to_string())),
+                ),
+            ),
+        }
     }
 
     fn not_found(&self) -> Response {
@@ -307,10 +431,13 @@ th {{ background: #eef1f5; }}
 .note {{ color: #555; font-size: 0.9rem; }}
 .running {{ color: #1b7f3b; font-weight: bold; }}
 .stopped {{ color: #b3261e; font-weight: bold; }}
+form {{ background: #fff; border: 1px solid #d0d5dc; padding: 0.5rem 0.8rem; margin: 0.5rem 0; }}
+td form {{ border: 0; padding: 0; margin: 0; background: none; }}
+input, select, button {{ font: inherit; }}
 </style>
 </head>
 <body>
-<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a></header>
+<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/export">条件ファイルに書き出す</a></header>
 <main>
 <h1>{title}</h1>
 {body}
@@ -343,8 +470,19 @@ th {{ background: #eef1f5; }}
              <p class=\"note\">閲覧ツール（Datasette）は別に起動します（docs/viewer.md）。起動していなければ開けません。</p>",
             v = esc(&viewer)
         );
-        b.push_str(
-            "<h2>設定とバックテスト</h2><p class=\"note\">条件の登録とバックテストの実行の画面は準備中です。今はコマンド（<code>setup</code>・<code>catalog</code>・<code>backtest</code>）で行います。</p>",
+        let _ = write!(
+            b,
+            "<h2>条件</h2><ul><li><a href=\"{}\">初回セットアップ</a>（取引所・銘柄・比較基準・開始日を選び、条件の登録・日足の取得・実行設定ファイルの作成まで）</li>\
+             <li><a href=\"{}\">取引所・銘柄</a>（公開 API からの登録、銘柄リスト）</li>\
+             <li><a href=\"{}\">手数料</a>（履歴、足りない期間・確かめられていない期間）</li>\
+             <li><a href=\"{}\">ローソク足</a>（取得）</li>\
+             <li><a href=\"{}\">条件ファイルに書き出す</a></li></ul>\
+             <p class=\"note\">バックテストの実行の画面は準備中です。今はコマンド（<code>backtest</code>）で行います。</p>",
+            self.link("setup"),
+            self.link("conditions"),
+            self.link("fees"),
+            self.link("candles"),
+            self.link("export"),
         );
         Ok(b)
     }
@@ -611,7 +749,10 @@ mod tests {
             let body = String::from_utf8(r.body.clone()).unwrap();
             assert!(body.contains("デモの実行はまだありません"), "{body}");
             assert!(!body.contains("<script"), "スクリプトを置かない");
-            assert!(r.headers().contains(&("Referrer-Policy", "no-referrer")));
+            assert!(
+                r.headers()
+                    .contains(&("Referrer-Policy", "no-referrer".to_string()))
+            );
         }
         // 閲覧ツールへのリンクは、合言葉を含まない、同じ名前の別のポート
         let body = String::from_utf8(a.handle(&get(&url, "localhost:8765")).body).unwrap();
@@ -640,7 +781,10 @@ mod tests {
             assert_eq!(r.status, 400, "{host:?}");
             assert!(r.body.is_empty(), "{host:?}");
             // 断る応答にも、ヘッダーは付ける
-            assert!(r.headers().contains(&("Referrer-Policy", "no-referrer")));
+            assert!(
+                r.headers()
+                    .contains(&("Referrer-Policy", "no-referrer".to_string()))
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }

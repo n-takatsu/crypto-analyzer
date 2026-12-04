@@ -211,6 +211,37 @@ pub fn fetch(exchange: &str) -> Result<ApiConditions> {
     })
 }
 
+/// 照合の結果を、利用者に示す文にする（`catalog sync`・`setup`・操作画面で同じ文を使う）。
+pub fn report_lines(exchange: &str, r: &SyncReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for a in &r.added {
+        lines.push(match a.old {
+            Some((om, ot)) => format!(
+                "{exchange} {}: 手数料が登録済みの値（maker {} / taker {}）と違うため、今から maker {} / taker {} の行を足しました",
+                a.pair,
+                fmt_dec(om),
+                fmt_dec(ot),
+                fmt_dec(a.new.0),
+                fmt_dec(a.new.1)
+            ),
+            None => format!(
+                "{exchange} {}: 手数料 maker {} / taker {} を {} から有効な行として登録しました（これより前の期間は条件ファイルで補ってください）",
+                a.pair,
+                fmt_dec(a.new.0),
+                fmt_dec(a.new.1),
+                a.from.to_jst_string()
+            ),
+        });
+    }
+    for u in &r.periods {
+        lines.push(format!("{exchange} {}: {}", u.pair, u.describe()));
+    }
+    for s in &r.skipped {
+        lines.push(format!("{exchange} {s}"));
+    }
+    lines
+}
+
 /// 照合のしかた。
 #[derive(Debug, Clone)]
 pub struct SyncOptions {

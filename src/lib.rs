@@ -10,6 +10,7 @@ pub mod domain;
 pub mod engine;
 pub mod error;
 pub mod execution;
+pub mod files;
 pub mod market_data;
 pub mod portfolio;
 pub mod recorder;
