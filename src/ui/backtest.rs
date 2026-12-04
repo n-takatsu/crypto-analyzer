@@ -36,8 +36,10 @@ const STRATEGIES: [&str; 3] = ["hold", "momentum_rotation", "mean_reversion"];
 const MAX_CONFIGS: usize = 200;
 /// 読む実行設定ファイルの大きさの上限。
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
-/// 最近の実行として並べる数。
+/// 最近の実行として並べる数（バックテストのページ・ホーム）と、実行結果の一覧の 1 ページの数。
 const RECENT_RUNS: i64 = 20;
+pub(super) const HOME_RUNS: i64 = 5;
+const RUNS_PER_PAGE: i64 = 50;
 /// グラフに描く実行の数の上限と、1 本の線の点の数の上限。
 const CHART_RUNS: usize = 8;
 const CHART_POINTS: usize = 1000;
@@ -576,50 +578,115 @@ impl App {
         ));
 
         b.push_str("<h2>最近の実行</h2>");
-        b.push_str(&self.recent_runs_html()?);
+        let (table, _) = self.runs_table_html(RECENT_RUNS, 0)?;
+        b.push_str(&table);
+        b.push_str(&self.all_runs_link());
         Ok(b)
     }
 
-    /// 最近のバックテスト（親を持たない実行）の一覧。
-    fn recent_runs_html(&self) -> Result<String> {
+    /// 「すべての実行結果」へのリンク。
+    pub(super) fn all_runs_link(&self) -> String {
+        format!(
+            "<p><a href=\"{}\">すべての実行結果</a></p>",
+            self.link("runs")
+        )
+    }
+
+    /// 実行結果の一覧のページ（新しい順。`page` で前後のページへ送る）。
+    pub(super) fn runs_page(&self, query: &Form) -> Result<String> {
+        // ページの指定がない・読めないときは 1 ページ目
+        let page: i64 = query
+            .get("page")
+            .and_then(|p| p.parse().ok())
+            .filter(|p| (1..=1_000_000).contains(p))
+            .unwrap_or(1);
+        let offset = (page - 1).saturating_mul(RUNS_PER_PAGE);
+        let (table, more) = self.runs_table_html(RUNS_PER_PAGE, offset)?;
+        let mut b = String::from(
+            "<p>バックテストの実行結果です（新しい順）。番号を押すと、比較・リスクの表と推移のグラフを開きます。</p>",
+        );
+        b.push_str(&table);
+        let mut nav = Vec::new();
+        if page > 1 {
+            nav.push(format!(
+                "<a href=\"{}\">← 新しい実行</a>",
+                self.link(&format!("runs?page={}", page - 1))
+            ));
+        }
+        if more {
+            nav.push(format!(
+                "<a href=\"{}\">古い実行 →</a>",
+                self.link(&format!("runs?page={}", page + 1))
+            ));
+        }
+        if !nav.is_empty() {
+            let _ = write!(b, "<p>{}（{page} ページ目）</p>", nav.join("　"));
+        }
+        Ok(b)
+    }
+
+    /// バックテスト（親を持たない実行）の表（新しい順に `offset` 件を飛ばして `limit` 件）と、
+    /// その先にまだ実行があるか。
+    pub(super) fn runs_table_html(&self, limit: i64, offset: i64) -> Result<(String, bool)> {
         let conn = self.db.conn();
         let interrupted = interrupted_backtests(conn, &self.db_path, now())?;
+        // 1 件多く読んで、次のページがあるかを知る
         let mut stmt = conn.prepare(
-            "SELECT run_id, strategy, status, started_at, note FROM runs
-             WHERE mode = 'backtest' AND parent_run_id IS NULL ORDER BY run_id DESC LIMIT ?1",
+            "SELECT r.run_id, r.strategy, r.status, r.started_at, r.note,
+                    (SELECT e.total_jpy FROM equity_snapshots e
+                     WHERE e.run_id = r.run_id ORDER BY e.ts DESC LIMIT 1)
+             FROM runs r
+             WHERE r.mode = 'backtest' AND r.parent_run_id IS NULL
+             ORDER BY r.run_id DESC LIMIT ?1 OFFSET ?2",
         )?;
-        let rows = stmt.query_map([RECENT_RUNS], |r| {
+        let rows = stmt.query_map([limit.saturating_add(1), offset], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?;
         let mut b = String::from(
-            "<table><tr><th>実行</th><th>戦略</th><th>状態</th><th>始めた時刻</th><th>メモ</th></tr>",
+            "<div class=\"wide\"><table><tr><th>実行</th><th>戦略</th><th>状態</th><th>最終評価額</th><th>始めた時刻</th><th>メモ</th></tr>",
         );
-        let mut any = false;
+        let mut count = 0;
+        let mut more = false;
         for row in rows {
-            let (id, strategy, status, started, note) = row?;
-            any = true;
+            let (id, strategy, status, started, note, total) = row?;
+            if count == limit {
+                more = true;
+                break;
+            }
+            count += 1;
+            // 複数パターンの比較（親）は評価額を持たない（結果ページで候補ごとに見る）
+            let total = total
+                .and_then(|t| t.parse::<f64>().ok())
+                .map_or_else(|| "-".to_string(), yen);
             let _ = write!(
                 b,
-                "<tr><td><a href=\"{}\">{id}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td><a href=\"{}\">{id}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 self.link(&format!("run?id={id}")),
                 esc(&strategy),
                 esc(status_text(&status, interrupted.contains(&id))),
+                esc(&total),
                 esc(&Timestamp(started).to_jst_string()),
                 esc(note.as_deref().unwrap_or(""))
             );
         }
-        b.push_str("</table>");
-        if !any {
-            return Ok("<p>バックテストの実行はまだありません。</p>".into());
+        b.push_str("</table></div>");
+        if count == 0 {
+            let msg = if offset == 0 {
+                "<p>バックテストの実行はまだありません。</p>"
+            } else {
+                "<p>このページに実行はありません。</p>"
+            };
+            return Ok((msg.into(), false));
         }
-        b.push_str("<p class=\"note\">総当たり（grid:）・評価分析（wf:）の実行は、ここでは結果を見るだけです（実行は <code>grid</code>・<code>evaluate</code> コマンドで行います）。</p>");
-        Ok(b)
+        b.push_str("<p class=\"note\">最終評価額は最後に記録した評価額です（「-」は記録がないもの。複数パターンの比較は、結果ページで候補ごとに見ます）。総当たり（grid:）・評価分析（wf:）の実行は、ここでは結果を見るだけです（実行は <code>grid</code>・<code>evaluate</code> コマンドで行います）。</p>");
+        Ok((b, more))
     }
 
     /// 中断した実行の知らせ（なければ空）。
@@ -1315,6 +1382,19 @@ mod tests {
         assert!(page.contains(&report_html(&compare)), "{page}");
         assert!(page.contains(&report_html(&risk)), "{page}");
         assert!(page.contains("<svg"), "{page}");
+        // 実行結果の一覧（上の帯・ホーム・バックテストのページから行ける）
+        let runs = String::from_utf8(get(&mut e.app, "runs").body).unwrap();
+        assert!(runs.contains(&format!("run?id={parent}")), "{runs}");
+        assert!(!runs.contains("古い実行"), "{runs}");
+        let empty = String::from_utf8(get(&mut e.app, "runs?page=2").body).unwrap();
+        assert!(empty.contains("このページに実行はありません"), "{empty}");
+        assert!(empty.contains("新しい実行"), "{empty}");
+        assert_eq!(get(&mut e.app, "runs?page=x").status, 200);
+        let home = String::from_utf8(get(&mut e.app, "").body).unwrap();
+        assert!(home.contains("最近の実行結果"), "{home}");
+        assert!(home.contains(&format!("run?id={parent}")), "{home}");
+        assert!(home.contains("/runs\">実行結果</a>"), "{home}");
+        assert!(home.contains("すべての実行結果"), "{home}");
         assert!(page.contains("vs_benchmark?run_id="), "{page}");
         assert!(
             page.contains("#g.mark=line&amp;g.x_column=jst_time"),
