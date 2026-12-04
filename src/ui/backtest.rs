@@ -445,6 +445,30 @@ fn strategy_table(form: &Form) -> Result<toml::Table> {
             t.insert(key.into(), v);
         }
     };
+    // 戦略に要る値が空なら、画面の欄の名前で案内する（設定ファイルの書き方のエラーにしない）
+    let need = |key: &str, label: &str, verb: &str| -> Result<()> {
+        if form.get(key).is_none() {
+            return Err(Error::Invalid(format!(
+                "戦略 {name} では「{label}」を{verb}ください"
+            )));
+        }
+        Ok(())
+    };
+    match name {
+        "hold" => need("asset", "保有する銘柄", "選んで")?,
+        "momentum_rotation" => {
+            need("lookback", "比べる本数（lookback）", "入れて")?;
+            need(
+                "switch_threshold",
+                "乗り換えに必要な差（switch_threshold）",
+                "入れて",
+            )?;
+        }
+        _ => {
+            need("lookback", "比べる本数（lookback）", "入れて")?;
+            need("entry_drop", "買う下落率（entry_drop）", "入れて")?;
+        }
+    }
     match name {
         "hold" => put(
             "asset",
@@ -1395,6 +1419,33 @@ mod tests {
         let (s, body) = post(&mut e.app, "backtest/config", &fields);
         assert_eq!(s, 400);
         assert!(body.contains("既にあります"), "{body}");
+        // 戦略に要る値が空なら、画面の欄の名前で案内する
+        for (strategy, key, label) in [
+            ("hold", "asset", "保有する銘柄"),
+            ("momentum_rotation", "lookback", "比べる本数"),
+            (
+                "momentum_rotation",
+                "switch_threshold",
+                "乗り換えに必要な差",
+            ),
+            ("mean_reversion", "entry_drop", "買う下落率"),
+        ] {
+            let mut f = momentum_fields("run.need.toml", &from, &to);
+            for (k, v) in f.iter_mut() {
+                if *k == "strategy" {
+                    *v = strategy;
+                }
+                if *k == key {
+                    *v = "";
+                }
+            }
+            f.push(("asset", if key == "asset" { "" } else { "ETH" }));
+            f.push(("entry_drop", if key == "entry_drop" { "" } else { "0.05" }));
+            let (s, body) = post(&mut e.app, "backtest/config", &f);
+            assert_eq!(s, 400, "{strategy} {key}: {body}");
+            assert!(body.contains(label), "{strategy} {key}: {body}");
+            assert!(!e.dir.join("run.need.toml").exists());
+        }
         for (k, v) in [
             ("strategy", "accumulate"),
             ("lookback", "x"),
