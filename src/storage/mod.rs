@@ -100,6 +100,17 @@ fn check_shape(
     )))
 }
 
+/// 移行しない開き方（[`Db::open_without_migration`]）で、版が合わなかった理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaMismatch {
+    /// 古い（移行できる版）。`db init` で移行すれば開ける
+    Old { found: i64, latest: i64 },
+    /// このプログラムより新しい（プログラムが古い）
+    TooNew { found: i64, latest: i64 },
+    /// 移行の起点（v1）より古い。移行できないので作り直す
+    BeforeBaseline { found: i64 },
+}
+
 /// データベース接続。
 pub struct Db {
     conn: Connection,
@@ -121,6 +132,38 @@ impl Db {
         ensure_wal(&db.conn)?;
         persist_wal(&db.conn)?;
         Ok(db)
+    }
+
+    /// ファイルを、移行せずに開く（操作画面用、#55）。なければ新規作成として `schema.sql` で作る
+    /// （移行ではない）。版がこのプログラムの版と違えば、何も変えずに `Ok(Err(..))` を返す。
+    pub fn open_without_migration(
+        path: impl AsRef<Path>,
+    ) -> Result<std::result::Result<Self, SchemaMismatch>> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open_with_flags(file_path(path), open_flags())?;
+        let latest = migrations::MIGRATIONS.last().map_or(1, |m| m.version);
+        match schema_version(&conn)? {
+            None => {}
+            Some(v) if v == latest => {}
+            Some(v) if v > latest => return Ok(Err(SchemaMismatch::TooNew { found: v, latest })),
+            Some(v) if v < 1 => return Ok(Err(SchemaMismatch::BeforeBaseline { found: v })),
+            Some(1) if verify_v1(&conn).is_err() => {
+                return Ok(Err(SchemaMismatch::BeforeBaseline { found: 1 }));
+            }
+            Some(v) => return Ok(Err(SchemaMismatch::Old { found: v, latest })),
+        }
+        // ここからは、新規作成か、版が合うデータベースの確認だけ（確かめた後に別の処理が移行して
+        // いても、移行後の版はこのプログラムの版なので、移行は起きない）
+        let mut db = Db { conn };
+        db.init(Some(path), migrations::MIGRATIONS)?;
+        ensure_wal(&db.conn)?;
+        persist_wal(&db.conn)?;
+        Ok(Ok(db))
     }
 
     /// 写しの一時ファイルを、起動時と同じ確認・移行にかけて開く（移行前の複製は作らない。
@@ -1049,6 +1092,63 @@ mod tests {
             )
             .unwrap();
         "test_ex"
+    }
+
+    /// 移行しない開き方（#55）: なければ作り、版が違えば何も変えずに理由を返す（複製も作らない）。
+    #[test]
+    fn open_without_migration_refuses_other_versions() {
+        let (dir, path) = temp_db("nomig");
+        // なければ新規作成
+        let db = Db::open_without_migration(&path).unwrap().unwrap();
+        assert_eq!(db.schema_version().unwrap(), Some(SCHEMA_VERSION));
+        drop(db);
+        // 新しすぎる版
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO schema_version (version, applied_at) VALUES (?1, 0)",
+                [SCHEMA_VERSION + 1],
+            )
+            .unwrap();
+        assert_eq!(
+            Db::open_without_migration(&path).unwrap().err(),
+            Some(SchemaMismatch::TooNew {
+                found: SCHEMA_VERSION + 1,
+                latest: SCHEMA_VERSION
+            })
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        // 古い版（v1）: 移行せず、移行前の複製も作らない
+        drop(open_v1(&path));
+        assert_eq!(
+            Db::open_without_migration(&path).unwrap().err(),
+            Some(SchemaMismatch::Old {
+                found: 1,
+                latest: SCHEMA_VERSION
+            })
+        );
+        assert_eq!(
+            schema_version(&Connection::open(&path).unwrap()).unwrap(),
+            Some(1)
+        );
+        assert!(
+            !std::fs::read_dir(&dir).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".bak")),
+            "移行前の複製を作らない"
+        );
+        // 移行の起点より古い版
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("UPDATE schema_version SET version = 0")
+            .unwrap();
+        assert_eq!(
+            Db::open_without_migration(&path).unwrap().err(),
+            Some(SchemaMismatch::BeforeBaseline { found: 0 })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 移行すると既存の行を残したままバージョンが上がり、移行前の複製が作られる。

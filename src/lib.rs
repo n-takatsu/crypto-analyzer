@@ -17,5 +17,6 @@ pub mod report;
 pub mod setup;
 pub mod storage;
 pub mod strategy;
+pub mod ui;
 
 pub use error::{Error, Result};

@@ -1,0 +1,852 @@
+//! 操作画面（`ui` コマンド、#55。設計は docs/design.md「画面と入り口」、architecture.md §10.5）。
+//!
+//! - `127.0.0.1` だけで待ち受け、サーバーで HTML を組み立てて返す（外部の CDN やスクリプトを読まない）。
+//! - 要求は次の順で確かめ、合わなければ中身を返さない。
+//!   1. `Host` が、待ち受けるポートの `127.0.0.1` か `localhost`（DNS リバインディング対策）。
+//!   2. パスの先頭が、起動ごとに作る合言葉（`/<合言葉>/`）。ほかのアカウントのプロセスが
+//!      `127.0.0.1` に届いても、合言葉のファイルを読めなければ何もできない。
+//!   3. 書き込み（POST）は、`Origin` が同じであることと、フォームの確認値（起動ごとに作る）。
+//! - クッキーは使わない（ポートで分かれず、同じ `localhost` の閲覧ツールにも送られるため）。
+//!   応答には `Referrer-Policy: no-referrer` などを付ける（[`SECURITY_HEADERS`]）。
+//!
+//! HTTP の待ち受けは `tiny_http`（同期の小さなクレート。非同期ランタイムを入れない、§11）。
+//! 要求は 1 つずつ順に処理する。
+
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::daemon;
+use crate::domain::time::Timestamp;
+use crate::storage::{Db, SchemaMismatch};
+use crate::{Error, Result};
+
+/// 待ち受けるポートの既定値。
+pub const DEFAULT_PORT: u16 = 8765;
+/// 閲覧ツール（Datasette、viewer/serve.py）のポートの既定値。
+pub const DEFAULT_VIEWER_PORT: u16 = 8001;
+/// 受け付ける要求の本文の大きさの上限（フォームだけなので小さくてよい）。
+const MAX_BODY: u64 = 1 << 20;
+/// 画面に並べるデモの実行の数。
+const DEMO_RUNS: i64 = 10;
+
+/// すべての応答に付けるヘッダー。
+pub const SECURITY_HEADERS: &[(&str, &str)] = &[
+    // 合言葉を含む URL を、リンク先へ送らない
+    ("Referrer-Policy", "no-referrer"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Cache-Control", "no-store"),
+    ("X-Frame-Options", "DENY"),
+    // 外部のスクリプト・画像などを読まない。フォームの送り先は同じオリジンだけ
+    (
+        "Content-Security-Policy",
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    ),
+];
+
+/// 受け取った要求（`tiny_http` から取り出した、確かめに使う部分だけ）。
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    pub method: &'a str,
+    /// 要求の対象（パスと問い合わせ）
+    pub url: &'a str,
+    /// `Host`（なければ、または複数あれば `None`）
+    pub host: Option<&'a str>,
+    /// `Origin`（なければ、または複数あれば `None`）
+    pub origin: Option<&'a str>,
+    pub body: &'a [u8],
+}
+
+/// 返す応答。
+#[derive(Debug)]
+pub struct Response {
+    pub status: u16,
+    pub content_type: Option<&'static str>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    /// 中身のない応答（確かめに通らなかった要求には、画面もフォームの確認値も返さない）。
+    fn empty(status: u16) -> Self {
+        Response {
+            status,
+            content_type: None,
+            body: Vec::new(),
+        }
+    }
+
+    fn html(status: u16, body: String) -> Self {
+        Response {
+            status,
+            content_type: Some("text/html; charset=utf-8"),
+            body: body.into_bytes(),
+        }
+    }
+
+    /// 付けるヘッダー（[`SECURITY_HEADERS`] と `Content-Type`）。
+    pub fn headers(&self) -> Vec<(&'static str, &'static str)> {
+        let mut h = SECURITY_HEADERS.to_vec();
+        if let Some(ct) = self.content_type {
+            h.push(("Content-Type", ct));
+        }
+        h
+    }
+}
+
+/// 版が合わないときの案内（版によって分ける、architecture.md §10.1・§10.5）。
+pub fn mismatch_guidance(m: SchemaMismatch, db: &Path) -> String {
+    let db = db.display();
+    match m {
+        SchemaMismatch::Old { found, latest } => format!(
+            "データベース {db} のスキーマ（v{found}）は、このプログラム（v{latest}）より古い版です。操作画面は移行しません。\
+             デモ・閲覧ツールなど、このデータベースを使うほかのプロセスを止めてから、\
+             `crypto-analyzer --db {db} db init` で移行し、操作画面を起動し直してください（移行の前に複製を作ります）"
+        ),
+        SchemaMismatch::TooNew { found, latest } => format!(
+            "データベース {db} のスキーマ（v{found}）は、このプログラム（v{latest}）より新しい版です。\
+             そのデータベースの版に合う新しいプログラムを使ってください。古いプログラムに戻すなら、\
+             移行の前に作られた複製（{db}.v<旧版>-<時刻>.bak）を古いプログラムで使ってください"
+        ),
+        SchemaMismatch::BeforeBaseline { found } => format!(
+            "データベース {db} のスキーマ（v{found}）は、移行できない古い版です。\
+             データベースを作り直してください（別の名前に移してから、操作画面か `crypto-analyzer setup` を起動すると新しく作ります）"
+        ),
+    }
+}
+
+/// 暗号論的な乱数で、`bytes` バイトの値を 16 進の文字列にする（合言葉・フォームの確認値）。
+pub fn random_hex(bytes: usize) -> Result<String> {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).map_err(|e| Error::Invalid(format!("乱数を取得できません: {e}")))?;
+    Ok(buf
+        .iter()
+        .fold(String::with_capacity(bytes * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        }))
+}
+
+/// 長さと中身を、途中で打ち切らずに比べる（合言葉を 1 文字ずつ当てられないように）。
+fn same_secret(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// `application/x-www-form-urlencoded` の本文から、`name` の値を取り出す。
+fn form_value(body: &[u8], name: &str) -> Option<String> {
+    let s = std::str::from_utf8(body).ok()?;
+    s.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        (percent_decode(k)? == name)
+            .then(|| percent_decode(v))
+            .flatten()
+    })
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hi = (bytes.next()? as char).to_digit(16)?;
+                let lo = (bytes.next()? as char).to_digit(16)?;
+                out.push((hi * 16 + lo) as u8);
+            }
+            b => out.push(b),
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// HTML に埋め込む文字列をエスケープする。
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 操作画面の状態（データベースの接続と、起動ごとの合言葉・確認値）。
+pub struct App {
+    port: u16,
+    viewer_port: u16,
+    token: String,
+    csrf: String,
+    db: Db,
+    /// 正規化したデータベースの場所（実行のロックの名前に使う）
+    db_path: PathBuf,
+    /// 画面に出すデータベースの場所（利用者が指定したとおり）
+    db_label: String,
+}
+
+impl App {
+    /// `db_path` は `daemon::canonical_path` で正規化した場所。`db_label` は画面に出す場所。
+    pub fn new(
+        db: Db,
+        db_path: PathBuf,
+        db_label: String,
+        port: u16,
+        viewer_port: u16,
+    ) -> Result<Self> {
+        Ok(App {
+            db_label,
+            port,
+            viewer_port,
+            token: random_hex(32)?,
+            csrf: random_hex(32)?,
+            db,
+            db_path,
+        })
+    }
+
+    /// 合言葉を含む、画面の URL。
+    pub fn url(&self) -> String {
+        format!("http://localhost:{}/{}/", self.port, self.token)
+    }
+
+    /// `Host` が、待ち受けるポートの `127.0.0.1`・`localhost` か（ほかのポートは許さない）。
+    fn allowed_host(&self, host: &str) -> bool {
+        let (name, port) = match host.rsplit_once(':') {
+            Some((n, p)) => (n, p.parse::<u16>().ok()),
+            // ポートを省くのは、既定のポート（80）で待ち受けるときだけ
+            None => (host, Some(80)),
+        };
+        port == Some(self.port) && (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
+    }
+
+    /// 要求を確かめてから処理する。
+    pub fn handle(&mut self, req: &Request) -> Response {
+        let Some(host) = req.host.filter(|h| self.allowed_host(h)) else {
+            return Response::empty(400);
+        };
+        let path = req.url.split(['?', '#']).next().unwrap_or("");
+        let Some((token, rest)) = path.strip_prefix('/').and_then(|p| p.split_once('/')) else {
+            return Response::empty(404);
+        };
+        if !same_secret(token, &self.token) {
+            return Response::empty(404);
+        }
+        match req.method {
+            "GET" => self.get(rest, host),
+            "POST" => {
+                // ほかのサイトのページからの送信を断る（Origin は同じオリジンだけ。ないものも断る）
+                let same_origin = req
+                    .origin
+                    .is_some_and(|o| same_secret(o, &format!("http://{host}")));
+                let csrf_ok =
+                    form_value(req.body, "csrf").is_some_and(|v| same_secret(&v, &self.csrf));
+                if !same_origin || !csrf_ok {
+                    return Response::empty(403);
+                }
+                self.post(rest)
+            }
+            _ => Response::empty(405),
+        }
+    }
+
+    fn get(&mut self, path: &str, host: &str) -> Response {
+        match path {
+            "" => match self.home(host) {
+                Ok(body) => Response::html(200, self.page("ホーム", &body)),
+                Err(e) => Response::html(
+                    500,
+                    self.page(
+                        "エラー",
+                        &format!("<p>画面を作れません: {}</p>", esc(&e.to_string())),
+                    ),
+                ),
+            },
+            _ => self.not_found(),
+        }
+    }
+
+    /// 書き込みの処理（条件の登録・バックテストの実行は #56・#57 で足す）。
+    fn post(&mut self, _path: &str) -> Response {
+        self.not_found()
+    }
+
+    fn not_found(&self) -> Response {
+        Response::html(
+            404,
+            self.page("見つかりません", "<p>このページはありません。</p>"),
+        )
+    }
+
+    /// 画面の枠。リンクとフォームの送り先は、すべて合言葉のパスの下に置く。
+    fn page(&self, title: &str, body: &str) -> String {
+        format!(
+            r#"<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{title} — crypto-analyzer</title>
+<style>
+body {{ font-family: system-ui, sans-serif; margin: 0; color: #1d232a; background: #f7f8fa; }}
+header {{ background: #1d3557; color: #fff; padding: 0.6rem 1rem; display: flex; gap: 1.2rem; align-items: baseline; flex-wrap: wrap; }}
+header a {{ color: #fff; }}
+main {{ padding: 1rem; max-width: 72rem; }}
+table {{ border-collapse: collapse; background: #fff; }}
+th, td {{ border: 1px solid #d0d5dc; padding: 0.3rem 0.6rem; text-align: left; vertical-align: top; }}
+th {{ background: #eef1f5; }}
+.note {{ color: #555; font-size: 0.9rem; }}
+.running {{ color: #1b7f3b; font-weight: bold; }}
+.stopped {{ color: #b3261e; font-weight: bold; }}
+</style>
+</head>
+<body>
+<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a></header>
+<main>
+<h1>{title}</h1>
+{body}
+</main>
+</body>
+</html>
+"#,
+            title = esc(title),
+            token = self.token,
+        )
+    }
+
+    fn home(&self, host: &str) -> Result<String> {
+        let conn = self.db.conn();
+        let mut b = String::new();
+        let version = self.db.schema_version()?.unwrap_or(0);
+        let _ = write!(
+            b,
+            "<h2>データベース</h2><p>{}（スキーマ v{version}）</p>",
+            esc(&self.db_label)
+        );
+        b.push_str("<h2>デモの状態</h2>");
+        b.push_str(&self.demo_status(conn)?);
+        // 閲覧ツールへのリンク（合言葉を含まない URL。同じ名前の別のポート）
+        let name = host.rsplit_once(':').map_or(host, |(n, _)| n);
+        let viewer = format!("http://{}:{}/", name, self.viewer_port);
+        let _ = write!(
+            b,
+            "<h2>記録を見る</h2><p><a href=\"{v}\" rel=\"noreferrer\">閲覧ツール（{v}）</a></p>\
+             <p class=\"note\">閲覧ツール（Datasette）は別に起動します（docs/viewer.md）。起動していなければ開けません。</p>",
+            v = esc(&viewer)
+        );
+        b.push_str(
+            "<h2>設定とバックテスト</h2><p class=\"note\">条件の登録とバックテストの実行の画面は準備中です。今はコマンド（<code>setup</code>・<code>catalog</code>・<code>backtest</code>）で行います。</p>",
+        );
+        Ok(b)
+    }
+
+    /// デモの実行（新しい順）と、動いているか・最後の判断。
+    fn demo_status(&self, conn: &Connection) -> Result<String> {
+        let mut stmt = conn.prepare(
+            "SELECT run_id, exchange, strategy, status, started_at, finished_at FROM runs
+             WHERE mode = 'paper' ORDER BY run_id DESC LIMIT ?1",
+        )?;
+        let runs = stmt
+            .query_map([DEMO_RUNS], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if runs.is_empty() {
+            return Ok("<p>デモの実行はまだありません（デモの開始・停止はコマンドで行います。docs/operations.md）。</p>".into());
+        }
+        let mut b = String::from(
+            "<table><tr><th>実行</th><th>取引所</th><th>戦略</th><th>状態</th><th>開始</th><th>終了</th><th>最後の判断</th></tr>",
+        );
+        for (id, ex, strategy, status, started, finished) in runs {
+            let state = match status.as_str() {
+                "running" if daemon::run_is_locked(&self.db_path, id)? => {
+                    "<span class=\"running\">動いている</span>".to_string()
+                }
+                "running" => {
+                    "<span class=\"stopped\">止まっている</span>（どのプロセスも動かしていません。続けるならコマンドで再開します）".to_string()
+                }
+                "finished" => "終了".into(),
+                "failed" => "失敗".into(),
+                "aborted" => "中止".into(),
+                s => esc(s),
+            };
+            let last = last_decision(conn, id)?.unwrap_or_else(|| "（まだありません）".into());
+            let _ = write!(
+                b,
+                "<tr><td>{id}</td><td>{}</td><td>{}</td><td>{state}</td><td>{}</td><td>{}</td><td>{last}</td></tr>",
+                esc(&ex),
+                esc(&strategy),
+                Timestamp(started).to_jst_string(),
+                finished.map_or(String::new(), |t| Timestamp(t).to_jst_string()),
+            );
+        }
+        b.push_str("</table><p class=\"note\">時刻は JST。デモの開始・停止はコマンドで行います（docs/operations.md）。</p>");
+        Ok(b)
+    }
+}
+
+/// 実行の最後の判断（時刻・判断・保有と対象・理由）を、HTML の断片にする。
+fn last_decision(conn: &Connection, run_id: i64) -> Result<Option<String>> {
+    let row = conn
+        .query_row(
+            "SELECT ts, action, held_asset, target_asset, reason FROM decisions
+             WHERE run_id = ?1 ORDER BY ts DESC, decision_id DESC LIMIT 1",
+            [run_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(row.map(|(ts, action, held, target, reason)| {
+        let mut s = format!("{} {}", Timestamp(ts).to_jst_string(), esc(&action));
+        let held = held.as_deref().unwrap_or("JPY");
+        match target {
+            Some(t) => {
+                let _ = write!(s, "（保有 {} → {}）", esc(held), esc(&t));
+            }
+            None => {
+                let _ = write!(s, "（保有 {}）", esc(held));
+            }
+        }
+        if let Some(r) = reason {
+            let _ = write!(s, "<br><span class=\"note\">{}</span>", esc(&r));
+        }
+        s
+    }))
+}
+
+/// 合言葉を含む URL を書くファイル（`<DB>.ui-<ポート>.url`）。
+pub fn url_file_path(db: &Path, port: u16) -> PathBuf {
+    let mut s = db.as_os_str().to_owned();
+    s.push(format!(".ui-{port}.url"));
+    PathBuf::from(s)
+}
+
+/// 合言葉を含む URL を書いたファイル。手放すと（終了時に）消す。
+#[derive(Debug)]
+pub struct UrlFile {
+    path: PathBuf,
+}
+
+impl UrlFile {
+    /// 持ち主だけが読めるファイル（Unix では 0600）として新しく作って書く。前の起動のファイルが
+    /// 残っていれば消してから作る（残ったファイルの権限を引き継がないように）。
+    pub fn write(path: &Path, url: &str) -> Result<Self> {
+        use std::io::Write as _;
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(path)?;
+        f.write_all(format!("{url}\n").as_bytes())?;
+        f.sync_all()?;
+        Ok(UrlFile {
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for UrlFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// `127.0.0.1:<port>` で待ち受ける（`port` が 0 なら空いているポート）。
+pub fn bind(port: u16) -> Result<tiny_http::Server> {
+    tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| {
+        Error::Invalid(format!(
+            "127.0.0.1:{port} で待ち受けられません（ほかのプロセスが使っていれば --port で別のポートを指定してください）: {e}"
+        ))
+    })
+}
+
+/// 待ち受けているポート。
+pub fn bound_port(server: &tiny_http::Server) -> Result<u16> {
+    server
+        .server_addr()
+        .to_ip()
+        .map(|a| a.port())
+        .ok_or_else(|| Error::Invalid("待ち受けているポートが分かりません".into()))
+}
+
+/// ヘッダーがちょうど 1 つあるときだけ、その値を返す（重ねて送られた `Host` などを信じない）。
+fn single_header<'a>(rq: &'a tiny_http::Request, name: &str) -> Option<&'a str> {
+    let mut it = rq
+        .headers()
+        .iter()
+        .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name));
+    let first = it.next()?;
+    it.next().is_none().then(|| first.value.as_str())
+}
+
+/// 応答を返す（返せなくても、ブラウザが先に切ったなどなので、待ち受けは続ける）。
+fn respond(rq: tiny_http::Request, resp: Response) {
+    let headers = resp.headers();
+    let mut out = tiny_http::Response::from_data(resp.body).with_status_code(resp.status);
+    for (k, v) in headers {
+        if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            out.add_header(h);
+        }
+    }
+    let _ = rq.respond(out);
+}
+
+/// 本文を読み終えた要求（画面の処理に渡すもの）。
+struct Received {
+    rq: tiny_http::Request,
+    body: Vec<u8>,
+}
+
+/// `stop` が立つまで、要求を処理する。
+///
+/// 本文は、要求ごとのスレッドで読み終えてから、画面の処理（1 つずつ順に）に渡す。`tiny_http` は
+/// 1024 バイトを超える本文を、読む側が読むときに接続から読み（時間切れはない）、読み残した本文は
+/// 要求を手放すときに読み切ろうとする。画面の処理の中で読むと、本文を送らない要求 1 つで
+/// （合言葉を知らないプロセスからでも）画面全体が止まるため。
+pub fn serve(app: &mut App, server: &tiny_http::Server, stop: &AtomicBool) -> Result<()> {
+    let (tx, rx) = std::sync::mpsc::channel::<Received>();
+    while !stop.load(Ordering::SeqCst) {
+        // 読み終えた要求を処理する
+        while let Ok(Received { rq, body }) = rx.try_recv() {
+            let method = rq.method().as_str().to_string();
+            let url = rq.url().to_string();
+            let host = single_header(&rq, "Host").map(str::to_string);
+            let origin = single_header(&rq, "Origin").map(str::to_string);
+            let resp = app.handle(&Request {
+                method: &method,
+                url: &url,
+                host: host.as_deref(),
+                origin: origin.as_deref(),
+                body: &body,
+            });
+            respond(rq, resp);
+        }
+        let Some(mut rq) = server.recv_timeout(Duration::from_millis(50))? else {
+            continue;
+        };
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut body = Vec::new();
+            match rq.as_reader().take(MAX_BODY + 1).read_to_end(&mut body) {
+                Ok(n) if n as u64 <= MAX_BODY => {
+                    // 画面の処理が終わっていれば（止めた後）、要求は捨てる
+                    let _ = tx.send(Received { rq, body });
+                }
+                Ok(_) => respond(rq, Response::empty(413)),
+                Err(_) => respond(rq, Response::empty(400)),
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(tag: &str) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ca-test-ui-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = daemon::canonical_path(&dir.join("ui.db")).unwrap();
+        let db = Db::open_without_migration(&path).unwrap().unwrap();
+        (
+            App::new(db, path, "ui.db".into(), 8765, DEFAULT_VIEWER_PORT).unwrap(),
+            dir,
+        )
+    }
+
+    fn get<'a>(url: &'a str, host: &'a str) -> Request<'a> {
+        Request {
+            method: "GET",
+            url,
+            host: Some(host),
+            origin: None,
+            body: b"",
+        }
+    }
+
+    #[test]
+    fn opens_page_with_token_and_security_headers() {
+        let (mut a, dir) = app("page");
+        let url = format!("/{}/", a.token);
+        for host in ["127.0.0.1:8765", "localhost:8765", "LOCALHOST:8765"] {
+            let r = a.handle(&get(&url, host));
+            assert_eq!(r.status, 200, "{host}");
+            let body = String::from_utf8(r.body.clone()).unwrap();
+            assert!(body.contains("デモの実行はまだありません"), "{body}");
+            assert!(!body.contains("<script"), "スクリプトを置かない");
+            assert!(r.headers().contains(&("Referrer-Policy", "no-referrer")));
+        }
+        // 閲覧ツールへのリンクは、合言葉を含まない、同じ名前の別のポート
+        let body = String::from_utf8(a.handle(&get(&url, "localhost:8765")).body).unwrap();
+        assert!(body.contains("href=\"http://localhost:8001/\""), "{body}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refuses_other_hosts() {
+        let (mut a, dir) = app("host");
+        let url = format!("/{}/", a.token);
+        // DNS リバインディング（ほかの名前）・違うポート（転送のポート違いも）・Host なし
+        for host in [
+            Some("evil.example:8765"),
+            Some("evil.example"),
+            Some("127.0.0.1:8001"),
+            Some("localhost"),
+            Some("127.0.0.1.evil.example:8765"),
+            Some("[::1]:8765"),
+            None,
+        ] {
+            let r = a.handle(&Request {
+                host,
+                ..get(&url, "")
+            });
+            assert_eq!(r.status, 400, "{host:?}");
+            assert!(r.body.is_empty(), "{host:?}");
+            // 断る応答にも、ヘッダーは付ける
+            assert!(r.headers().contains(&("Referrer-Policy", "no-referrer")));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refuses_wrong_token_without_content() {
+        let (mut a, dir) = app("token");
+        let wrong = "0".repeat(a.token.len());
+        let short = a.token[..10].to_string();
+        for url in [
+            "/".to_string(),
+            "/favicon.ico".to_string(),
+            format!("/{wrong}/"),
+            format!("/{short}/"),
+            format!("/{}", a.token), // 末尾の / がない
+            format!("http://localhost:8765/{}/", a.token),
+        ] {
+            let r = a.handle(&get(&url, "localhost:8765"));
+            assert_eq!(r.status, 404, "{url}");
+            assert!(r.body.is_empty(), "画面もフォームの確認値も返さない: {url}");
+        }
+        // 書き込みも同じ
+        let body = format!("csrf={}", a.csrf);
+        let r = a.handle(&Request {
+            method: "POST",
+            url: &format!("/{wrong}/"),
+            host: Some("localhost:8765"),
+            origin: Some("http://localhost:8765"),
+            body: body.as_bytes(),
+        });
+        assert_eq!(r.status, 404);
+        assert!(r.body.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refuses_cross_origin_writes() {
+        let (mut a, dir) = app("csrf");
+        let url = format!("/{}/", a.token);
+        let good = format!("csrf={}", a.csrf);
+        let bad = format!("csrf={}", "0".repeat(a.csrf.len()));
+        let post = |origin: Option<&'static str>, body: &str, a: &mut App| {
+            a.handle(&Request {
+                method: "POST",
+                url: &url,
+                host: Some("localhost:8765"),
+                origin,
+                body: body.as_bytes(),
+            })
+        };
+        // ほかのオリジン（閲覧ツールのポートも別のオリジン）、Origin なし、null
+        for origin in [
+            Some("http://evil.example"),
+            Some("http://localhost:8001"),
+            Some("http://127.0.0.1:8765"), // Host と違う名前
+            Some("https://localhost:8765"),
+            Some("null"),
+            None,
+        ] {
+            let r = post(origin, &good, &mut a);
+            assert_eq!(r.status, 403, "{origin:?}");
+            assert!(r.body.is_empty());
+        }
+        // 確認値がない・違う
+        for body in ["", "x=1", bad.as_str()] {
+            let r = post(Some("http://localhost:8765"), body, &mut a);
+            assert_eq!(r.status, 403, "{body}");
+        }
+        // 同じオリジンで確認値が合えば、確かめを通る（書き込みのページはまだないので 404）
+        let r = post(
+            Some("http://localhost:8765"),
+            &format!("a=b&{good}"),
+            &mut a,
+        );
+        assert_eq!(r.status, 404);
+        // 書き込み以外の方法は断る
+        let r = a.handle(&Request {
+            method: "PUT",
+            ..get(&url, "localhost:8765")
+        });
+        assert_eq!(r.status, 405);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shows_demo_status_with_run_lock() {
+        let (mut a, dir) = app("demo");
+        a.db.conn()
+            .execute_batch(
+                "INSERT INTO exchanges (exchange, name) VALUES ('ex', 'ex');
+                 INSERT INTO runs (run_id, mode, exchange, strategy, params_json, exec_model_json, initial_jpy, interval, started_at)
+                 VALUES (7, 'paper', 'ex', 'hold<x>', '{}', '{}', '10000', '1day', 0);
+                 INSERT INTO decisions (run_id, ts, held_asset, universe_json, scores_json, action, target_asset, reason)
+                 VALUES (7, 86400000, NULL, '[]', '{}', 'enter', 'BTC', '理由<b>');",
+            )
+            .unwrap();
+        let url = format!("/{}/", a.token);
+        let page =
+            |a: &mut App| String::from_utf8(a.handle(&get(&url, "localhost:8765")).body).unwrap();
+        // ロックを持つプロセスがなければ「止まっている」
+        let body = page(&mut a);
+        assert!(body.contains("止まっている"), "{body}");
+        assert!(body.contains("enter（保有 JPY → BTC）"), "{body}");
+        assert!(
+            body.contains("hold&lt;x&gt;") && body.contains("理由&lt;b&gt;"),
+            "エスケープする"
+        );
+        // 実行のロックを持たれていれば「動いている」
+        let lock = daemon::lock_run(&a.db_path, 7).unwrap();
+        assert!(page(&mut a).contains("動いている"));
+        drop(lock);
+        assert!(page(&mut a).contains("止まっている"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn decodes_form_values() {
+        assert_eq!(
+            form_value(b"a=1&csrf=x%2By+z", "csrf").as_deref(),
+            Some("x+y z")
+        );
+        assert_eq!(form_value(b"csrf=%zz", "csrf"), None);
+        assert_eq!(form_value(b"csrfx=1", "csrf"), None);
+        assert!(same_secret("abc", "abc"));
+        assert!(!same_secret("abc", "abd") && !same_secret("abc", "ab"));
+        let t = random_hex(32).unwrap();
+        assert_eq!(t.len(), 64);
+        assert_ne!(t, random_hex(32).unwrap());
+    }
+
+    #[test]
+    fn url_file_is_private_and_removed_on_drop() {
+        let dir = std::env::temp_dir().join(format!("ca-test-ui-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = url_file_path(&dir.join("a.db"), 8765);
+        assert!(p.to_string_lossy().ends_with("a.db.ui-8765.url"));
+        // 前の起動で残ったファイルは消してから作る
+        std::fs::write(&p, "old").unwrap();
+        let f = UrlFile::write(&p, "http://localhost:8765/t/").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "http://localhost:8765/t/\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o077, 0, "持ち主だけ（{mode:o}）");
+        }
+        drop(f);
+        assert!(!p.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 実際に待ち受けて、画面を開ける・違う Host を断ることを確かめる。
+    #[test]
+    fn serves_over_http() {
+        use std::io::Write as _;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("ca-test-ui-http-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = daemon::canonical_path(&dir.join("ui.db")).unwrap();
+        let server = bind(0).unwrap();
+        let port = bound_port(&server).unwrap();
+        let db = Db::open_without_migration(&path).unwrap().unwrap();
+        let mut a = App::new(db, path, "ui.db".into(), port, DEFAULT_VIEWER_PORT).unwrap();
+        let token = a.token.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let th = std::thread::spawn(move || serve(&mut a, &server, &s2));
+        let send = |host: &str, path: &str| {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(
+                c,
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut s = String::new();
+            c.read_to_string(&mut s).unwrap();
+            s
+        };
+        // 本文を送らない書き込みの要求（合言葉なし）があっても、ほかの要求は止まらない
+        let mut stalled = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            stalled,
+            "POST / HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Length: 5000\r\n\r\n"
+        )
+        .unwrap();
+        stalled.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let ok = send(&format!("localhost:{port}"), &format!("/{token}/"));
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(
+            ok.to_ascii_lowercase()
+                .contains("referrer-policy: no-referrer"),
+            "{ok}"
+        );
+        assert!(ok.contains("crypto-analyzer 操作画面"));
+        let bad = send(&format!("evil.example:{port}"), &format!("/{token}/"));
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        assert!(!bad.contains("操作画面"));
+        stop.store(true, Ordering::SeqCst);
+        th.join().unwrap().unwrap();
+        drop(stalled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

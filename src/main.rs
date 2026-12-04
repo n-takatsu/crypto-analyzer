@@ -87,6 +87,17 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// 操作画面を開く（127.0.0.1 だけで待ち受ける。表示する合言葉つきの URL をブラウザで開く）
+    ///
+    /// データベースは移行しません（版が古ければ止まって、db init での移行を案内します）。
+    Ui {
+        /// 待ち受けるポート（127.0.0.1 だけ）。SSH のポート転送は同じポートどうしで行う
+        #[arg(long, default_value_t = crypto_analyzer::ui::DEFAULT_PORT)]
+        port: u16,
+        /// 閲覧ツール（Datasette）のポート（画面からのリンクに使う）
+        #[arg(long, default_value_t = crypto_analyzer::ui::DEFAULT_VIEWER_PORT)]
+        viewer_port: u16,
+    },
     /// 公開 API からローソク足を取得して保存する（API キー不要）
     Fetch {
         /// 取引所（bitbank / gmocoin）
@@ -956,6 +967,7 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
+        Command::Ui { port, viewer_port } => run_ui(&cli.db, port, viewer_port)?,
         Command::Setup {
             exchange,
             assets,
@@ -2032,6 +2044,51 @@ fn same_target(a: &std::path::Path, b: &std::path::Path) -> bool {
         (Some(x), Some(y)) => x == y,
         _ => a == b,
     }
+}
+
+/// 操作画面を開き、Ctrl+C まで要求を処理する（#55）。
+fn run_ui(db_path: &std::path::Path, port: u16, viewer_port: u16) -> Result<()> {
+    use crypto_analyzer::ui;
+    let canonical = daemon::canonical_path(db_path)?;
+    let existed = db_path.exists();
+    // 移行しない開き方で開く（なければ新規作成として作る）
+    let db = match Db::open_without_migration(db_path)? {
+        Ok(db) => db,
+        Err(m) => bail!("{}", ui::mismatch_guidance(m, db_path)),
+    };
+    if !existed {
+        println!("データベース {} を新しく作りました", db_path.display());
+    }
+    let server = ui::bind(port)?;
+    let port = ui::bound_port(&server)?;
+    let mut app = ui::App::new(
+        db,
+        canonical,
+        db_path.display().to_string(),
+        port,
+        viewer_port,
+    )?;
+    let url = app.url();
+    let url_file = ui::UrlFile::write(&ui::url_file_path(db_path, port), &url)
+        .context("合言葉つきの URL のファイルを書けません")?;
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let stop = stop.clone();
+        ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst))
+            .context("Ctrl+C の受け付けを設定できません")?;
+    }
+    // 合言葉はログ（--log-file）に残さず、起動した端末にだけ出す
+    println!("操作画面を開きました。ブラウザで次の URL を開いてください:");
+    println!("  {url}");
+    println!(
+        "この URL は {} にも書きました（持ち主だけが読めるファイル。終了すると消します）。URL を人に渡さないでください。",
+        url_file.path().display()
+    );
+    println!("Ctrl+C で止めます。");
+    ui::serve(&mut app, &server, &stop)?;
+    drop(url_file);
+    println!("操作画面を止めました");
+    Ok(())
 }
 
 /// 中身を同じフォルダーの一時ファイルに書き終えてから、`path` を置き換える（上書きを確かめた後に使う）。
