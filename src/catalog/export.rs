@@ -259,13 +259,31 @@ pub fn export_toml(conn: &Connection, now: Timestamp) -> Result<String> {
             },
         )?,
     );
+    // 改定日が分からない期間（バックテストを止める期間）は条件ファイルに入らないので、注釈で知らせる
+    // （このファイルだけで作り直したデータベースでは、止める仕組みが働かないため）
+    let catalog = super::Catalog::load(&tx)?;
+    let blocking: Vec<String> = catalog
+        .unverified_fee_periods(None, None, Timestamp(i64::MIN), Timestamp(i64::MAX))
+        .into_iter()
+        .filter(|u| u.blocks())
+        .map(|u| format!("#   {} {}: {}\n", u.exchange, u.pair, u.describe()))
+        .collect();
     drop(tx);
     let body = toml::to_string(&doc)
         .map_err(|e| crate::Error::Invalid(format!("条件ファイルを作れません: {e}")))?;
+    let warning = if blocking.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "#\n# 注意: 次の期間は、データベースではバックテストを止める期間です。このファイルには入らないので、\n\
+             # このファイルだけで作り直したデータベースでは止まりません。改定日からの手数料の行を足してください。\n{}",
+            blocking.concat()
+        )
+    };
     Ok(format!(
         "# crypto-analyzer の条件ファイル（{} にデータベースから書き出したもの。`catalog import` で取り込めます）\n\
          # 公開 API で確かめた記録と、確かめられていない期間は含みません（データベースにだけ残ります）。\n\
-         # 画面で直した行は、この後に古い条件ファイルを取り込み直すと、古い値に戻ります（docs/usage.md）。\n\n{body}",
+         # 画面で直した行は、この後に古い条件ファイルを取り込み直すと、古い値に戻ります（docs/usage.md）。\n{warning}\n{body}",
         ts_text(now.ms())
     ))
 }
@@ -423,6 +441,36 @@ window_to = "2024-03-21"
         let before = dump(b.conn());
         import_str(b.conn(), &text).unwrap();
         assert_eq!(before, dump(b.conn()));
+    }
+
+    /// 改定日が分からない期間（止める期間）は、注釈で知らせる。
+    #[test]
+    fn warns_about_blocking_periods() {
+        let a = Db::open_in_memory().unwrap();
+        import_str(a.conn(), SAMPLE).unwrap();
+        assert!(
+            !export_toml(a.conn(), Timestamp(0))
+                .unwrap()
+                .contains("注意")
+        );
+        a.conn()
+            .execute(
+                "INSERT INTO fee_unverified_periods (exchange, pair, kind, period_from, period_to, detected_at,
+                   old_maker_rate, old_taker_rate, new_maker_rate, new_taker_rate, max_fee_schedule_id,
+                   start_maker_rate, start_taker_rate)
+                 VALUES ('ex', 'eth_jpy', 'changed', 1717200000000, 1717210000000, 1717210000000,
+                   '-0.0002', '0.0012', '0', '0.002', (SELECT MAX(fee_schedule_id) FROM fee_schedules),
+                   '-0.0002', '0.0012')",
+                [],
+            )
+            .unwrap();
+        let text = export_toml(a.conn(), Timestamp(0)).unwrap();
+        assert!(
+            text.contains("注意") && text.contains("ex eth_jpy: 改定日が分からない期間"),
+            "{text}"
+        );
+        // 注釈があっても取り込める
+        import_str(Db::open_in_memory().unwrap().conn(), &text).unwrap();
     }
 
     #[test]

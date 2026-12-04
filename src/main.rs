@@ -1540,8 +1540,6 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-/// 確かめられていない期間 1 つを、一覧の 1 行にする（#47）。
-/// 公開 API との照合の結果を、知らせる行にする（#47）。
 struct SetupArgs {
     exchange: Option<String>,
     assets: Vec<String>,

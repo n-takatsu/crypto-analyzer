@@ -464,8 +464,13 @@ impl App {
         )];
         lines.extend(sync::report_lines(exchange, &r));
         if let Some(name) = watchlist {
-            let n = sync::add_to_watchlist(conn, name, &assets)?;
-            lines.push(format!("銘柄リスト {name} に {n} 件を加えました"));
+            // 条件の登録は確定しているので、銘柄リストに加えられなくても、登録の結果は示す
+            match sync::add_to_watchlist(conn, name, &assets) {
+                Ok(n) => lines.push(format!("銘柄リスト {name} に {n} 件を加えました")),
+                Err(e) => lines.push(format!(
+                    "銘柄リスト {name} には加えられませんでした（条件の登録は済んでいます）: {e}"
+                )),
+            }
         }
         if r.periods.iter().any(|u| u.changed) {
             lines.push("改定日が分からない期間は、その期間にかかるバックテストを止めます。改定日を公式のお知らせで確かめ、手数料の画面でその日からの行を足してください".into());
@@ -487,9 +492,10 @@ impl App {
         for a in &assets {
             let state: Option<bool> = conn
                 .query_row(
-                    "SELECT MAX(m.removed_at IS NULL) FROM watchlist_members m
+                    // 除外の日時が先の行（条件ファイルで入れたもの）は、今は入っているとみなす
+                    "SELECT MAX(m.removed_at IS NULL OR m.removed_at > ?3) FROM watchlist_members m
                      JOIN watchlists w USING (watchlist_id) WHERE w.name = ?1 AND m.asset = ?2",
-                    [name, a],
+                    rusqlite::params![name, a, now().ms()],
                     |r| r.get(0),
                 )
                 .optional()?
