@@ -50,15 +50,6 @@ const COPIED: [&str; 12] = [
     "watchlists",
     "watchlist_members",
 ];
-/// 初めて開いたときの戦略のパラメータ（動作確認用の例。初回セットアップの「まとめて試す」と同じ）。
-const EXAMPLE_PARAMS: [(&str, &str); 6] = [
-    ("lookback", "14"),
-    ("switch_threshold", "0.10"),
-    ("min_return", "0"),
-    ("cost_aware", "on"),
-    ("entry_drop", "0.10"),
-    ("max_hold_bars", "14"),
-];
 /// 約定の見積もりの初めの値（初回セットアップと同じ動作確認用の例）。
 const EXEC_DEFAULTS: [(&str, &str); 3] = [
     ("half_spread_rate", "0.0005"),
@@ -152,6 +143,47 @@ fn config_text(form: &Form, watchlist: &str, assets: &[String]) -> Result<String
     ))
 }
 
+/// 画面で使う値: 送った値に、パラメータの目安の中央値（`setup::PARAM_GUIDES`）を当てたもの。
+/// 初めて開いたときと、「目安の中央値にする」を選んだときは、選んだ戦略の中央値を入れる（ほかの戦略だけの
+/// 欄は、その戦略の中央値）。初めて開いたときは、約定の見積もりも初めの値を入れる。
+fn with_mids(query: &Form) -> Form {
+    let submitted = query.get("strategy").is_some();
+    let use_mid = !submitted || query.get("use_mid").is_some();
+    let strategy = query.get("strategy").unwrap_or("momentum_rotation");
+    let is_guide = |k: &str| setup::PARAM_GUIDES.iter().any(|g| g.key == k);
+    let mut pairs: Vec<(String, String)> = query
+        .pairs()
+        .filter(|(k, _)| *k != "use_mid" && !(use_mid && is_guide(k)))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let put = |pairs: &mut Vec<(String, String)>, k: &str, v: &str| {
+        if !pairs.iter().any(|(pk, _)| pk == k) {
+            pairs.push((k.into(), v.into()));
+        }
+    };
+    if use_mid {
+        // 選んだ戦略の中央値を先に入れる（判定期間のように、戦略で共通の欄があるため）
+        let ordered = setup::PARAM_GUIDES
+            .iter()
+            .filter(|g| g.strategy == strategy)
+            .chain(
+                setup::PARAM_GUIDES
+                    .iter()
+                    .filter(|g| g.strategy != strategy),
+            );
+        for g in ordered {
+            put(&mut pairs, g.key, g.mid);
+        }
+    }
+    if !submitted {
+        put(&mut pairs, "cost_aware", "on");
+        for (k, v) in EXEC_DEFAULTS {
+            put(&mut pairs, k, v);
+        }
+    }
+    Form(pairs)
+}
+
 /// 選んだ銘柄（大文字・重なりなし・名前順）。
 fn picked_assets(form: &Form) -> Vec<String> {
     let mut v: Vec<String> = form
@@ -228,6 +260,8 @@ impl App {
             ));
         };
         let submitted = query.get("strategy").is_some();
+        let effective = with_mids(query);
+        let query = &effective;
         let exchange = query
             .get("exchange")
             .filter(|e| exchanges.contains(e))
@@ -249,17 +283,7 @@ impl App {
                 v
             }
         };
-        let pick = |key: &str| -> Option<String> {
-            if submitted {
-                query.get(key).map(str::to_string)
-            } else {
-                EXAMPLE_PARAMS
-                    .iter()
-                    .chain(EXEC_DEFAULTS.iter())
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, v)| (*v).to_string())
-            }
-        };
+        let pick = |key: &str| query.get(key).map(str::to_string);
         let val = |key: &str| esc(&pick(key).unwrap_or_default());
         let today = now().jst_day_start();
         let from = query
@@ -314,8 +338,9 @@ impl App {
              <label>スプレッド（片側） <input name=\"half_spread_rate\" value=\"{hs}\" size=\"7\"></label> \
              <label>スリッページ <input name=\"slippage_rate\" value=\"{sl}\" size=\"7\"></label> \
              <label>上場廃止時のスリッページ <input name=\"delist_slippage_rate\" value=\"{dl}\" size=\"7\"></label></p></details>\
+             <p><label><input type=\"checkbox\" name=\"use_mid\" value=\"on\"> パラメータを、選んだ戦略の目安の中央値にする</label></p>\
              <p><button type=\"submit\">グラフを更新</button></p>\
-             <p class=\"note\">初めの値は動作確認用の例で、推奨値ではありません。「グラフを更新」では記録しません。</p></form>",
+             <p class=\"note\">初めの値は目安の範囲の中央値で、推奨値ではありません。「グラフを更新」では記録しません。</p></form>",
             token = self.token,
             assets = checkboxes("assets", &items, &picked_refs),
             from = esc(&from),
@@ -588,6 +613,43 @@ mod tests {
         );
         assert!(page.contains("value=\"ETH\" checked"), "{page}");
         assert!(page.contains("実行として保存"), "{page}");
+        assert_eq!(count_runs(&e.app), before);
+        // 欄の横に目安の範囲を出す
+        assert!(
+            page.contains("目安: モメンタム 7〜21（中央値 14。"),
+            "{page}"
+        );
+        assert!(
+            page.contains("目安: 平均回帰 0.05〜0.15（中央値 0.10。"),
+            "{page}"
+        );
+        // 「目安の中央値にする」を選ぶと、選んだ戦略の中央値で計算する（送った値は使わない）
+        let page = String::from_utf8(
+            get(
+                &mut e.app,
+                &format!(
+                    "{}&use_mid=on",
+                    q.replace("momentum_rotation", "mean_reversion")
+                ),
+            )
+            .body,
+        )
+        .unwrap();
+        assert!(page.contains("試算（平均回帰（逆張り））"), "{page}");
+        assert!(page.contains("name=\"lookback\" value=\"7\""), "{page}");
+        assert!(
+            page.contains("name=\"entry_drop\" value=\"0.10\""),
+            "{page}"
+        );
+        assert!(
+            page.contains("name=\"switch_threshold\" value=\"0.10\""),
+            "{page}"
+        );
+        assert!(
+            !page.contains("name=\"use_mid\" value=\"on\" checked"),
+            "{page}"
+        );
+        assert!(!page.contains("type=\"hidden\" name=\"use_mid\""), "{page}");
         assert_eq!(count_runs(&e.app), before);
         // 計算できない条件は、結果の場所に理由を出す
         let page = String::from_utf8(

@@ -67,6 +67,32 @@ pub(super) fn param_label(key: &str) -> &'static str {
     }
 }
 
+/// 欄の入力の目安（`setup::PARAM_GUIDES`）の案内。目安がなければ空。
+pub(super) fn guide_hint(key: &str) -> String {
+    let parts: Vec<String> = crate::setup::PARAM_GUIDES
+        .iter()
+        .filter(|g| g.key == key)
+        .map(|g| {
+            let short = match g.strategy {
+                "momentum_rotation" => "モメンタム",
+                "mean_reversion" => "平均回帰",
+                s => s,
+            };
+            format!(
+                "{short} {}〜{}（中央値 {}。{}）",
+                g.low, g.high, g.mid, g.meaning
+            )
+        })
+        .collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<span class=\"note guide\">目安: {}</span>",
+        esc(&parts.join("／"))
+    )
+}
+
 /// 値と表示を分けた `<option>` の並び。
 pub(super) fn labeled_options(items: &[(&str, String)], selected: Option<&str>) -> String {
     let mut s = String::new();
@@ -166,6 +192,7 @@ pub(super) fn glossary_html() -> String {
     for (term, text) in GLOSSARY {
         let _ = write!(s, "<dt>{}</dt><dd>{}</dd>", esc(term), esc(text));
     }
+    s.push_str("<dt>入力の目安</dt><dd>パラメータの欄の横に出す範囲は、日足で使う前提の目安です。本ツールの例が使う値の前後で、数日〜数週間の値動きを見る範囲にしています。市場の常識として決まった値ではなく、適した値は銘柄・期間・足の間隔で変わります。初回セットアップの「まとめて試す」と試算の初めの値は、この範囲の中央値です。推奨値ではありません。良し悪しは、総当たり（grid）と評価分析（evaluate）で、別の期間でも確かめてください。</dd>");
     s.push_str("</dl><p class=\"note\">本ツールは投資助言を行いません。画面に出す値は検証用の参考値です。</p></details>");
     s
 }
@@ -199,5 +226,10 @@ mod tests {
             "<option value=\"hold\" selected>バイ・アンド・ホールド</option>"
         );
         assert!(glossary_html().contains("<dt>乗り換えの閾値</dt>"));
+        assert!(glossary_html().contains("入力の目安"));
+        let h = guide_hint("lookback");
+        assert!(h.contains("モメンタム 7〜21（中央値 14。"), "{h}");
+        assert!(h.contains("平均回帰 3〜11（中央値 7。"), "{h}");
+        assert_eq!(guide_hint("asset"), "");
     }
 }

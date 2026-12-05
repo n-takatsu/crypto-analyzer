@@ -526,17 +526,19 @@ pub(super) fn strategy_params_html(
 ) -> String {
     let input = |key: &str, size: u32, hint: &str| {
         format!(
-            "<label>{} <input name=\"{key}\" value=\"{}\" size=\"{size}\"></label>{hint}",
+            "<div class=\"param\"><label>{} <input name=\"{key}\" value=\"{}\" size=\"{size}\"></label>{hint}{}</div>",
             param_label(key),
-            val(key)
+            val(key),
+            super::words::guide_hint(key)
         )
     };
     format!(
         "<fieldset><legend>{hold}</legend><label>{asset_label} <select name=\"asset\">{asset_opts}</select></label></fieldset>\
          <fieldset><legend>{momentum}・{mean}</legend>{lookback}</fieldset>\
-         <fieldset><legend>{momentum}</legend>{switch} {min_return} \
+         <fieldset><legend>{momentum}</legend>{switch}{min_return}\
          <label><input type=\"checkbox\" name=\"cost_aware\"{checked}> {cost_label}</label></fieldset>\
-         <fieldset><legend>{mean}</legend>{entry} {max_hold}</fieldset>",
+         <fieldset><legend>{mean}</legend>{entry}{max_hold}</fieldset>\
+         <p class=\"note\">目安は日足で使う前提の範囲で、推奨値ではありません（根拠は「用語の説明」の「入力の目安」）。</p>",
         hold = strategy_name("hold"),
         momentum = strategy_name("momentum_rotation"),
         mean = strategy_name("mean_reversion"),

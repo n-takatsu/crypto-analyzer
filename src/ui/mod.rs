@@ -564,6 +564,8 @@ legend {{ font-weight: bold; }}
 .trial-result h2 {{ margin-top: 0.4rem; }}
 @media (max-width: 60rem) {{ .trial {{ grid-template-columns: 1fr; }} .trial-result {{ position: static; }} }}
 .glossary dt {{ font-weight: bold; margin-top: 0.5rem; }}
+.param {{ margin: 0.2rem 0 0.4rem; }}
+.guide {{ display: block; margin-left: 1rem; }}
 .glossary dd {{ margin-left: 1rem; }}
 </style>
 </head>
