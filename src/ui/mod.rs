@@ -546,6 +546,7 @@ table {{ border-collapse: collapse; background: #fff; }}
 th, td {{ border: 1px solid #d0d5dc; padding: 0.3rem 0.6rem; text-align: left; vertical-align: top; }}
 th {{ background: #eef1f5; }}
 .note {{ color: #555; font-size: 0.9rem; }}
+.files-notice {{ border-left: 4px solid #f4a261; background: #fff8f0; padding: 0.5rem 0.8rem; }}
 .running {{ color: #1b7f3b; font-weight: bold; }}
 .stopped {{ color: #b3261e; font-weight: bold; }}
 form {{ background: #fff; border: 1px solid #d0d5dc; padding: 0.5rem 0.8rem; margin: 0.5rem 0; }}
