@@ -554,7 +554,7 @@ td form {{ border: 0; padding: 0; margin: 0; background: none; }}
 input, select, button {{ font: inherit; }}
 .wide {{ overflow-x: auto; }}
 .wide th, .wide td {{ white-space: nowrap; }}
-svg {{ background: #fff; border: 1px solid #d0d5dc; }}
+svg {{ background: #fff; border: 1px solid #d0d5dc; max-width: 100%; height: auto; box-sizing: border-box; }}
 .legend {{ list-style: none; padding: 0; display: flex; gap: 0.4rem 1.4rem; flex-wrap: wrap; }}
 .picks {{ display: inline-flex; flex-wrap: wrap; gap: 0.2rem 0.9rem; vertical-align: top; }}
 .swatch {{ display: inline-block; width: 2rem; vertical-align: middle; margin-right: 0.4rem; }}

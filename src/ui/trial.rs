@@ -50,6 +50,8 @@ const COPIED: [&str; 12] = [
     "watchlists",
     "watchlist_members",
 ];
+/// 試算の画面で、選んだ銘柄の均等なバイ・アンド・ホールドを示す名前（試算の中だけの銘柄リストの名前は出さない）。
+const TRIAL_BASKET_NAME: &str = "選んだ銘柄を均等にバイ・アンド・ホールド";
 /// 約定の見積もりの初めの値（初回セットアップと同じ動作確認用の例）。
 const EXEC_DEFAULTS: [(&str, &str); 3] = [
     ("half_spread_rate", "0.0005"),
@@ -389,17 +391,20 @@ impl App {
         let res = run_backtest(&mem, &catalog, strategy.as_mut(), &cfg)?;
         let id = res.run_id;
         let mut b = String::from("<h2>試算の結果</h2>");
+        // 試算の中だけの銘柄リストの名前は出さず、「選んだ銘柄」と書く
+        let basket = benchmark_name(&format!("equal_weight:{TRIAL_WATCHLIST}"));
+        let plain = |html: String| html.replace(&basket, TRIAL_BASKET_NAME);
         let chart = chart_svg_with(mem.conn(), &[id], &|_| "試算".into())?;
         if chart.is_empty() {
             b.push_str("<p>描ける記録がありません。</p>");
         } else {
-            b.push_str(&chart);
+            b.push_str(&plain(chart));
         }
-        b.push_str(&report_html(&report::compare_table(
+        b.push_str(&plain(report_html(&report::compare_table(
             mem.conn(),
             &[id],
             None,
-        )?));
+        )?)));
         b.push_str("<p class=\"note\">表の「実行」の番号は、この試算の中だけの番号です（記録していません）。</p>");
         b.push_str(&warnings_html(&warnings));
         // 保存: 同じ値をそのまま送る
@@ -417,11 +422,13 @@ impl App {
             b,
             "<p class=\"note\">保存すると、この条件でふつうのバックテストとして記録します（実行結果の一覧に載ります）。比較基準: BTC のバイ・アンド・ホールド・{}。</p>\
              <p class=\"note\">同じ期間でパラメータを何度も変えて良い結果を探すと、その期間にだけ合った値になりやすくなります（過剰な当てはめ）。別の期間でも確かめてください。本ツールは投資助言を行いません。</p>",
-            esc(&trial_benchmarks(assets, TRIAL_WATCHLIST)
-                .iter()
-                .map(|b| benchmark_name(b))
-                .collect::<Vec<_>>()
-                .join("・"))
+            esc(&plain(
+                trial_benchmarks(assets, TRIAL_WATCHLIST)
+                    .iter()
+                    .map(|b| benchmark_name(b))
+                    .collect::<Vec<_>>()
+                    .join("・")
+            ))
         );
         Ok(b)
     }
@@ -603,6 +610,12 @@ mod tests {
         assert!(page.contains("<svg"), "{page}");
         assert!(page.contains("試算：モメンタム・ローテーション"), "{page}");
         assert!(page.contains("ETH をバイ・アンド・ホールド"), "{page}");
+        // 試算の中だけの銘柄リストの名前は出さない
+        assert!(
+            page.contains("選んだ銘柄を均等にバイ・アンド・ホールド"),
+            "{page}"
+        );
+        assert!(!page.contains("銘柄リスト 試算 "), "{page}");
         // 送った値が残る
         assert!(
             page.contains("name=\"switch_threshold\" value=\"0.04\""),
