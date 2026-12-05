@@ -407,8 +407,16 @@ impl App {
                 Ok(r) => r,
                 Err(e) => {
                     let msg = e.to_string();
+                    let hint = if msg.contains("fee_schedules") {
+                        format!(
+                            "その時点の手数料の行がありません。<a href=\"{}\">手数料</a>の画面で、確かめた率を「手数料の行を足す」で入れるか、「行がない期間すべてに、直後の行の率を仮に当てる」を押してから、もう一度「グラフを更新」を押してください（期間の開始を手数料の行がある日より後にしても計算できます）。",
+                            self.link("fees")
+                        )
+                    } else {
+                        "左の値を直して、もう一度「グラフを更新」を押してください。".into()
+                    };
                     format!(
-                        "<p class=\"stopped\">計算できませんでした: {}</p><p class=\"note\">左の値を直して、もう一度「グラフを更新」を押してください。</p>",
+                        "<p class=\"stopped\">計算できませんでした: {}</p><p class=\"note\">{hint}</p>",
                         esc(msg.strip_prefix("不正なデータ: ").unwrap_or(&msg))
                     )
                 }
@@ -842,9 +850,10 @@ mod fee_gap_tests {
         let q = format!(
             "try?exchange=bitbank&assets=BTC&assets=ETH&from={early}&to={to}&initial_jpy=30000&strategy=hold&asset=ETH"
         );
-        // 最初の足で買うので、手数料の行がない期間で止まる
+        // 最初の足で買うので、手数料の行がない期間で止まり、手数料の画面のボタンを案内する
         let page = String::from_utf8(get(&mut e.app, &q).body).unwrap();
         assert!(page.contains("計算できませんでした"), "{page}");
+        assert!(page.contains("直後の行の率を仮に当てる"), "{page}");
         // 手数料の画面に、行がない期間のボタンが出る
         let fees = String::from_utf8(get(&mut e.app, "fees").body).unwrap();
         assert!(
