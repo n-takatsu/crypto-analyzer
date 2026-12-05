@@ -31,6 +31,7 @@ use crate::{Error, Result};
 mod backtest;
 mod conditions;
 mod refill;
+mod search;
 mod trial;
 mod words;
 
@@ -389,6 +390,7 @@ impl App {
             "backtest" => ("バックテスト", self.backtest_page()),
             "runs" => ("実行結果", self.runs_page(query)),
             "try" => ("試算", self.trial_page(query)),
+            "search" => ("パラメータを探す", self.search_page(query)),
             "run" => return backtest::run_response(self, query, host),
             "conditions" => ("取引所・銘柄", self.conditions_page()),
             "fees" => ("手数料", self.fees_page()),
@@ -458,6 +460,7 @@ impl App {
             "setup" => ("setup", self.post_setup(form)),
             "backtest/run" => ("backtest", self.post_backtest_run(form)),
             "try/save" => ("try", self.post_trial_save(form)),
+            "search/start" => ("search", self.post_search_start(form)),
             _ => return self.not_found(),
         };
         if let Err(e) = &result
@@ -571,7 +574,7 @@ legend {{ font-weight: bold; }}
 </style>
 </head>
 <body>
-<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/try">試算</a><a href="/{token}/backtest">バックテスト</a><a href="/{token}/runs">実行結果</a><a href="/{token}/export">条件ファイルに書き出す</a></header>
+<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/try">試算</a><a href="/{token}/search">パラメータを探す</a><a href="/{token}/backtest">バックテスト</a><a href="/{token}/runs">実行結果</a><a href="/{token}/export">条件ファイルに書き出す</a></header>
 <main>
 <h1>{title}</h1>
 {body}
@@ -618,6 +621,7 @@ legend {{ font-weight: bold; }}
              <li><a href=\"{}\">ローソク足</a>（取得）</li>\
              <li><a href=\"{}\">条件ファイルに書き出す</a></li></ul>\
              <h2>バックテスト</h2><ul><li><a href=\"{}\">試算</a>（期間・銘柄・戦略・パラメータを変えてグラフを更新する。記録しない。残したいものだけ保存する）</li>\
+             <li><a href=\"{}\">パラメータを探す</a>（過去のデータで成績の良かった値を、期間をずらしながら探して確かめる。評価分析として記録する）</li>\
              <li><a href=\"{}\">バックテスト</a>（実行設定ファイルの作成、実行、比較・リスクの表とグラフ、最近の実行）</li></ul>",
             self.link("setup"),
             self.link("conditions"),
@@ -625,6 +629,7 @@ legend {{ font-weight: bold; }}
             self.link("candles"),
             self.link("export"),
             self.link("try"),
+            self.link("search"),
             self.link("backtest"),
         );
         Ok(b)

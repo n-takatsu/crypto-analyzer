@@ -34,7 +34,7 @@ const TRIAL_WATCHLIST: &str = "試算";
 /// 保存するときに作る銘柄リストの名前の頭。
 const SAVED_PREFIX: &str = "試算-";
 /// 試算で使う足の間隔（初回セットアップで取得する日足）。
-const INTERVAL: Interval = Interval::Day1;
+pub(super) const INTERVAL: Interval = Interval::Day1;
 /// メモリー上のデータベースに写す条件のテーブル（参照の順）。
 const COPIED: [&str; 12] = [
     "exchanges",
@@ -53,14 +53,14 @@ const COPIED: [&str; 12] = [
 /// 試算の画面で、選んだ銘柄の均等なバイ・アンド・ホールドを示す名前（試算の中だけの銘柄リストの名前は出さない）。
 const TRIAL_BASKET_NAME: &str = "選んだ銘柄を均等にバイ・アンド・ホールド";
 /// 約定の見積もりの初めの値（初回セットアップと同じ動作確認用の例）。
-const EXEC_DEFAULTS: [(&str, &str); 3] = [
+pub(super) const EXEC_DEFAULTS: [(&str, &str); 3] = [
     ("half_spread_rate", "0.0005"),
     ("slippage_rate", "0.0005"),
     ("delist_slippage_rate", "0.02"),
 ];
 
 /// 取引所ごとの、日足がある銘柄（銘柄, 最初の足の日, 最後の足の日, 本数）。
-fn assets_with_candles(
+pub(super) fn assets_with_candles(
     conn: &Connection,
     exchange: &str,
 ) -> Result<Vec<(String, String, String, i64)>> {
@@ -100,7 +100,7 @@ fn trial_benchmarks(assets: &[String], watchlist: &str) -> Vec<String> {
 }
 
 /// 試算の条件から実行設定（TOML）を作る。
-fn config_text(form: &Form, watchlist: &str, assets: &[String]) -> Result<String> {
+pub(super) fn config_text(form: &Form, watchlist: &str, assets: &[String]) -> Result<String> {
     let s = |v: &str| toml::Value::String(v.into());
     let mut run = toml::Table::new();
     run.insert("exchange".into(), s(form.required("exchange", "取引所")?));
@@ -147,7 +147,8 @@ fn config_text(form: &Form, watchlist: &str, assets: &[String]) -> Result<String
 
 /// 画面で使う値: 送った値に、パラメータの目安の中央値（`setup::PARAM_GUIDES`）を当てたもの。
 /// 初めて開いたときと、「目安の中央値にする」を選んだときは、選んだ戦略の中央値を入れる（ほかの戦略だけの
-/// 欄は、その戦略の中央値）。初めて開いたときは、約定の見積もりも初めの値を入れる。
+/// 欄は、その戦略の中央値）。送った値にない欄（評価分析の結果から開いたときのほかの戦略の欄など）も中央値に
+/// する。初めて開いたときは、約定の見積もりも初めの値を入れる。
 fn with_mids(query: &Form) -> Form {
     let submitted = query.get("strategy").is_some();
     let use_mid = !submitted || query.get("use_mid").is_some();
@@ -163,19 +164,18 @@ fn with_mids(query: &Form) -> Form {
             pairs.push((k.into(), v.into()));
         }
     };
-    if use_mid {
-        // 選んだ戦略の中央値を先に入れる（判定期間のように、戦略で共通の欄があるため）
-        let ordered = setup::PARAM_GUIDES
-            .iter()
-            .filter(|g| g.strategy == strategy)
-            .chain(
-                setup::PARAM_GUIDES
-                    .iter()
-                    .filter(|g| g.strategy != strategy),
-            );
-        for g in ordered {
-            put(&mut pairs, g.key, g.mid);
-        }
+    // 欄のない値（中央値にするときは、目安のある欄すべて）に中央値を入れる。選んだ戦略の中央値を先に入れる
+    // （判定期間のように、戦略で共通の欄があるため）。送った欄の値は変えない（空にした欄も空のまま）
+    let ordered = setup::PARAM_GUIDES
+        .iter()
+        .filter(|g| g.strategy == strategy)
+        .chain(
+            setup::PARAM_GUIDES
+                .iter()
+                .filter(|g| g.strategy != strategy),
+        );
+    for g in ordered {
+        put(&mut pairs, g.key, g.mid);
     }
     if !submitted {
         put(&mut pairs, "cost_aware", "on");
@@ -187,7 +187,7 @@ fn with_mids(query: &Form) -> Form {
 }
 
 /// 選んだ銘柄（大文字・重なりなし・名前順）。
-fn picked_assets(form: &Form) -> Vec<String> {
+pub(super) fn picked_assets(form: &Form) -> Vec<String> {
     let mut v: Vec<String> = form
         .all("assets")
         .into_iter()
@@ -342,7 +342,8 @@ impl App {
              <label>上場廃止時のスリッページ <input name=\"delist_slippage_rate\" value=\"{dl}\" size=\"7\"></label></p></details>\
              <p><label><input type=\"checkbox\" name=\"use_mid\" value=\"on\"> パラメータを、選んだ戦略の目安の中央値にする</label></p>\
              <p><button type=\"submit\">グラフを更新</button></p>\
-             <p class=\"note\">初めの値は目安の範囲の中央値で、推奨値ではありません。「グラフを更新」では記録しません。</p></form>",
+             <p class=\"note\">初めの値は目安の範囲の中央値で、推奨値ではありません。「グラフを更新」では記録しません。</p></form>\
+             <p><a href=\"{search}\">この条件でパラメータを探す</a><br><span class=\"note\">取引所・銘柄・期間・元手・戦略をそのまま使い、過去のデータで成績の良かった値を評価分析で探します（実行として記録します）。</span></p>",
             token = self.token,
             assets = checkboxes("assets", &items, &picked_refs),
             from = esc(&from),
@@ -353,6 +354,7 @@ impl App {
             hs = val("half_spread_rate"),
             sl = val("slippage_rate"),
             dl = val("delist_slippage_rate"),
+            search = self.search_link(exchange, &picked, &from, &to, &initial, strategy),
         );
 
         let result = if submitted {
@@ -439,7 +441,23 @@ impl App {
         if assets.is_empty() {
             return Err(Error::Invalid("銘柄を 1 つ以上選んでください".into()));
         }
-        // 同じ銘柄の銘柄リストがあれば使い、なければ「試算-BTC-ETH」のような名前で作る
+        let watchlist = self.watchlist_for(&assets)?;
+        let conn = self.db.conn();
+        let text = config_text(form, &watchlist, &assets)?;
+        let (cfg, strategy) = load_run_config(&text)?;
+        engine::validate_config(&cfg)?;
+        let catalog = Catalog::load(conn)?;
+        let warnings = engine::fee_warnings(&catalog, &cfg, strategy.as_ref());
+        let mut b = format!(
+            "<p>銘柄リスト {} の条件で、試算を実行として保存します。</p>",
+            esc(&watchlist)
+        );
+        b.push_str(&self.start_backtest(vec![("試算".into(), text)], &warnings)?);
+        Ok(b)
+    }
+
+    /// 選んだ銘柄と同じ銘柄の銘柄リストの名前。なければ「試算-BTC-ETH」のような名前で作る。
+    pub(super) fn watchlist_for(&self, assets: &[String]) -> Result<String> {
         let conn = self.db.conn();
         let names: Vec<String> = {
             let mut stmt = conn.prepare("SELECT name FROM watchlists ORDER BY name")?;
@@ -459,21 +477,11 @@ impl App {
                         "銘柄リスト {name} はあり、選んだ銘柄と違う銘柄が入っています。取引所・銘柄の画面で直してください"
                     )));
                 }
-                sync::add_to_watchlist(conn, &name, &assets)?;
+                sync::add_to_watchlist(conn, &name, assets)?;
                 name
             }
         };
-        let text = config_text(form, &watchlist, &assets)?;
-        let (cfg, strategy) = load_run_config(&text)?;
-        engine::validate_config(&cfg)?;
-        let catalog = Catalog::load(conn)?;
-        let warnings = engine::fee_warnings(&catalog, &cfg, strategy.as_ref());
-        let mut b = format!(
-            "<p>銘柄リスト {} の条件で、試算を実行として保存します。</p>",
-            esc(&watchlist)
-        );
-        b.push_str(&self.start_backtest(vec![("試算".into(), text)], &warnings)?);
-        Ok(b)
+        Ok(watchlist)
     }
 }
 

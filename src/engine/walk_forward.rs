@@ -12,7 +12,7 @@
 use rust_decimal::Decimal;
 use serde_json::json;
 
-use super::{RunConfig, run_backtest};
+use super::{Progress, RunConfig, run_backtest};
 use crate::catalog::Catalog;
 use crate::domain::time::DAY_MS;
 use crate::domain::{Interval, TimeRange, Timestamp, fmt_dec};
@@ -253,7 +253,30 @@ pub fn run_walk_forward(
     base: &RunConfig,
     spec: &WalkForwardSpec,
 ) -> Result<i64> {
+    run_walk_forward_with_progress(db, catalog, base, spec, None)
+}
+
+/// 予定する子の実行の数（窓ごとに、探索用と確認用の期間で全組み合わせ）。
+pub fn planned_runs(spec: &WalkForwardSpec) -> Result<usize> {
+    Ok(spec.combos.len()
+        * spec
+            .windows()?
+            .iter()
+            .map(|w| 1 + usize::from(w.test.is_some()))
+            .sum::<usize>())
+}
+
+/// 評価分析を実行し、子の実行を 1 つ終えるたびに `progress` に（親の実行 ID, 終えた数, 予定の数）を
+/// 知らせる（操作画面、#83）。
+pub fn run_walk_forward_with_progress(
+    db: &Db,
+    catalog: &Catalog,
+    base: &RunConfig,
+    spec: &WalkForwardSpec,
+    progress: Option<Progress<'_>>,
+) -> Result<i64> {
     spec.validate()?;
+    let total = planned_runs(spec)?;
     if base.scenario.is_some() {
         return Err(Error::Invalid(
             "評価分析ではストレスシナリオ（scenario）を使えません（窓ごとに期間が変わるため。シナリオは backtest で比べてください）".into(),
@@ -300,6 +323,10 @@ pub fn run_walk_forward(
     )?;
     // 親も、子を動かし終えるまで実行のロックを持つ（中断した実行と見分ける、#57）
     let _lock = super::lock_backtest_run(conn, parent)?;
+    if let Some(p) = progress {
+        p(parent, 0, total);
+    }
+    let mut done = 0;
     let result = (|| -> Result<()> {
         for (n, w) in windows.iter().enumerate() {
             let periods = std::iter::once((w.train, "train")).chain(w.test.map(|t| (t, "test")));
@@ -320,6 +347,10 @@ pub fn run_walk_forward(
                     ));
                     let mut s = p.build()?;
                     run_backtest(db, catalog, s.as_mut(), &cfg)?;
+                    done += 1;
+                    if let Some(p) = progress {
+                        p(parent, done, total);
+                    }
                 }
             }
         }

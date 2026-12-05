@@ -1327,11 +1327,7 @@ fn run(cli: Cli) -> Result<()> {
                 "{} 通りの組み合わせを、窓 {} 件（提案の窓を含む）で実行します（実行 {} 回）",
                 spec.combos.len(),
                 windows.len(),
-                spec.combos.len()
-                    * windows
-                        .iter()
-                        .map(|w| 1 + usize::from(w.test.is_some()))
-                        .sum::<usize>()
+                walk_forward::planned_runs(&spec)?
             );
             let parent = walk_forward::run_walk_forward(&db, &catalog, &cfg, &spec)?;
             print!(

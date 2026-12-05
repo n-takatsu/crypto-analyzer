@@ -8,7 +8,8 @@
 //! - 実行は、コマンドと同じく実行のロックを持つ（`engine::lock_backtest_run`）。`running` のまま残り、
 //!   ロックが取れる実行は「中断」として示し、比較には含めない（片付けは `runs delete` で行う）。
 //! - 比較は、`compare`・`risk` コマンドと同じ表と、比較基準との推移のグラフ（SVG）を示す。
-//!   総当たり（`grid`）・評価分析（`evaluate`）の結果は見るだけ（実行はコマンドで行う）。
+//!   総当たり（`grid`）の結果は見るだけ（実行はコマンドで行う）。評価分析（`evaluate`）は「パラメータを探す」
+//!   の画面からも動かせる（#83）。
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -59,13 +60,18 @@ pub(super) struct Job {
     progress: BTreeMap<i64, (usize, usize)>,
     /// 終えたか（成否は `runs.status` で見る）
     done: bool,
-    /// 複数パターンの比較か（`run_id` が親）
+    /// 親の実行か（`run_id` が親。複数パターンの比較・評価分析）
     parent: bool,
+    /// 親の進み具合の数え方（「候補」・「実行」）
+    parent_unit: &'static str,
 }
+
+/// 別のスレッドで動かす仕事（開き直したデータベースと条件で動かし、進み具合を知らせる）。
+pub(super) type Work = Box<dyn FnOnce(&Db, &Catalog, engine::Progress<'_>) -> Result<()> + Send>;
 
 /// バックテストを動かしている間は断る、画面の書き込み（同じデータベースへの書き込みが重なると、
 /// どちらかが `SQLITE_BUSY` で失敗し、取得し直した足を動いている途中のバックテストが読むことがあるため）。
-pub(super) const WRITES: [&str; 7] = [
+pub(super) const WRITES: [&str; 8] = [
     "sync",
     "watchlist/add",
     "watchlist/remove",
@@ -73,6 +79,7 @@ pub(super) const WRITES: [&str; 7] = [
     "candles/fetch",
     "setup",
     "try/save",
+    "search/start",
 ];
 
 /// スレッドが終わるとき（panic で抜けたときも）に、ジョブを終えた印にする。
@@ -1226,6 +1233,7 @@ impl App {
             return Ok((format!("実行 {id}"), b, false));
         }
         if run.strategy.starts_with("wf:") {
+            b.push_str(&self.walk_forward_summary_html(conn, id)?);
             b.push_str("<h2>評価分析の結果</h2>");
             b.push_str(&report_html(&report::walk_forward::walk_forward_table(
                 conn, id,
@@ -1311,7 +1319,7 @@ impl App {
                 continue;
             }
             let what = if *rid == id && is_parent {
-                "候補"
+                job.parent_unit
             } else {
                 "判断時刻"
             };
@@ -1471,7 +1479,22 @@ impl App {
         texts: Vec<(String, String)>,
         warnings: &[String],
     ) -> Result<String> {
-        let parent = texts.len() > 1;
+        let parent = (texts.len() > 1).then_some("候補");
+        let id = self.start_job(
+            parent,
+            Box::new(move |db, catalog, progress| run_texts(db, catalog, texts, progress)),
+        )?;
+        let mut b = format!(
+            "<p>実行 {id} を始めました。<a href=\"{}\">実行 {id} のページ</a>で状態と結果を見られます。</p>             <p class=\"note\">このページを読み直しても、もう一度は始めません。始めたかどうかは、バックテストのページの「最近の実行」で確かめられます。</p>",
+            self.link(&format!("run?id={id}"))
+        );
+        b.push_str(&warnings_html(warnings));
+        Ok(b)
+    }
+
+    /// 仕事を別のスレッドで始め、登録した実行 ID（親があれば親）を返す。同時には 1 つだけ。
+    /// `parent` は、親の実行を作る仕事の、親の進み具合の数え方。
+    pub(super) fn start_job(&self, parent: Option<&'static str>, work: Work) -> Result<i64> {
         {
             let mut job = lock_job(&self.job);
             if let Some(j) = job.as_ref().filter(|j| !j.done) {
@@ -1483,7 +1506,8 @@ impl App {
                 )));
             }
             *job = Some(Job {
-                parent,
+                parent: parent.is_some(),
+                parent_unit: parent.unwrap_or(""),
                 ..Job::default()
             });
         }
@@ -1503,7 +1527,7 @@ impl App {
                     j.progress.insert(id, (done, total));
                 }
             };
-            let result = run_job(&db_path, texts, &progress);
+            let result = run_job(&db_path, work, &progress);
             let mut job = lock_job(&slot);
             if let Some(j) = job.as_mut() {
                 // 登録する前に失敗したら、その理由を返す（登録した後の失敗は runs.status と理由に残る）
@@ -1516,18 +1540,11 @@ impl App {
                 j.done = true;
             }
         });
-        let id = match rx.recv() {
-            Ok(Ok(id)) => id,
-            Ok(Err(e)) => return Err(Error::Invalid(format!("始められませんでした: {e}"))),
-            Err(_) => return Err(Error::Invalid("始められませんでした".into())),
-        };
-        let mut b = format!(
-            "<p>実行 {id} を始めました。<a href=\"{}\">実行 {id} のページ</a>で状態と結果を見られます。</p>\
-             <p class=\"note\">このページを読み直しても、もう一度は始めません。始めたかどうかは、バックテストのページの「最近の実行」で確かめられます。</p>",
-            self.link(&format!("run?id={id}"))
-        );
-        b.push_str(&warnings_html(warnings));
-        Ok(b)
+        match rx.recv() {
+            Ok(Ok(id)) => Ok(id),
+            Ok(Err(e)) => Err(Error::Invalid(format!("始められませんでした: {e}"))),
+            Err(_) => Err(Error::Invalid("始められませんでした".into())),
+        }
     }
 }
 
@@ -1546,21 +1563,27 @@ pub(super) fn warnings_html(warnings: &[String]) -> String {
     b
 }
 
-/// 別のスレッドで、データベースを開き直してバックテストを動かす。
-fn run_job(
-    db_path: &Path,
-    texts: Vec<(String, String)>,
-    progress: &(dyn Fn(i64, usize, usize) + '_),
-) -> Result<()> {
+/// 別のスレッドで、データベースを開き直して仕事を動かす。
+fn run_job(db_path: &Path, work: Work, progress: &(dyn Fn(i64, usize, usize) + '_)) -> Result<()> {
     let db = match Db::open_without_migration(db_path)? {
         Ok(db) => db,
         Err(m) => return Err(Error::Invalid(super::mismatch_guidance(m, db_path))),
     };
     let catalog = Catalog::load(db.conn())?;
+    work(&db, &catalog, progress)
+}
+
+/// 実行設定（1 つならバックテスト、2 つ以上なら複数パターンの比較）を動かす。
+fn run_texts(
+    db: &Db,
+    catalog: &Catalog,
+    texts: Vec<(String, String)>,
+    progress: engine::Progress<'_>,
+) -> Result<()> {
     if texts.len() == 1 {
         let (_, text) = &texts[0];
         let (cfg, mut strategy) = load_run_config(text)?;
-        run_backtest_with_progress(&db, &catalog, strategy.as_mut(), &cfg, Some(progress))?;
+        run_backtest_with_progress(db, catalog, strategy.as_mut(), &cfg, Some(progress))?;
     } else {
         let mut candidates = texts
             .iter()
@@ -1573,13 +1596,13 @@ fn run_job(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        run_backtest_set_with_progress(&db, &catalog, &mut candidates, Some(progress))?;
+        run_backtest_set_with_progress(db, catalog, &mut candidates, Some(progress))?;
     }
     Ok(())
 }
 
 /// URL のパスの 1 区切りに入れる文字列（英数字と - . _ ~ 以外を % で表す）。
-fn percent_encode(s: &str) -> String {
+pub(super) fn percent_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
