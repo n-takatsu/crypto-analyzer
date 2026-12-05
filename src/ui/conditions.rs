@@ -160,6 +160,15 @@ fn table(head: &[&str], rows: &[Vec<String>]) -> String {
     s
 }
 
+/// セットアップで作ったファイルの一覧（どこに何を作ったかを、結果の中で目立つように示す）。
+fn created_files_html(paths: &[&std::path::Path]) -> String {
+    let lines: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    format!(
+        "<h2>作ったファイル</h2>{}<p class=\"note\">いらなくなったファイルは消してかまいません（記録した実行の結果はデータベースに残ります）。</p>",
+        ul(&lines)
+    )
+}
+
 fn ul(lines: &[String]) -> String {
     let mut s = String::from("<ul>");
     for l in lines {
@@ -495,11 +504,8 @@ impl App {
         let mut b = String::from(
             "<p class=\"note\"><code>setup</code> コマンドと同じ処理です。取引所の公開 API から条件を登録し、選んだ銘柄で銘柄リストを作り、開始日から昨日までの日足を取得して、実行設定ファイル（戦略はバイ・アンド・ホールドで、比較の起点）を作ります。BTC は常に含まれます。バイ・アンド・ホールドする銘柄は、BTC 以外で最初に選んだ銘柄です（BTC だけなら BTC）。取得が終わるまで画面は応答しません。</p>",
         );
-        let _ = write!(
-            b,
-            "<p class=\"note\">実行設定ファイルは、操作画面を起動したフォルダー（{}）に作ります。同じ名前のファイルがあれば作りません。</p>",
-            esc(&self.out_dir.display().to_string())
-        );
+        let default_name = self.free_config_name("run.local");
+        let stem = default_name.strip_suffix(".toml").unwrap_or(&default_name);
         b.push_str(&self.form(
             "setup",
             &format!(
@@ -512,15 +518,19 @@ impl App {
                  <label>元手（円） <input name=\"initial_jpy\" value=\"{}\" size=\"10\"></label></p>\
                  <p><label>実行設定ファイル <input name=\"out\" value=\"{}\" size=\"20\"></label></p>\
                  <p><label><input type=\"checkbox\" name=\"try_all\" value=\"on\" checked> まとめて試す（{}・{}・{} の 3 つの戦略の実行設定を作り、続けて実行して比べます）</label><br>\
-                 <span class=\"note\">ほかの 2 つの戦略の実行設定は、実行設定ファイルの名前の後ろに .momentum・.mean_reversion を付けて作ります。パラメータは動作確認用の例で、推奨値ではありません（本ツールは投資助言を行いません）。値を変えて試すときは<a href=\"{}\">試算</a>の画面を使います。</span></p>",
+                 <span class=\"note\">ほかの 2 つの戦略の実行設定は、実行設定ファイルの名前の後ろに .momentum・.mean_reversion を付けて作ります。パラメータは戦略ごとの目安の範囲の中央値で、推奨値ではありません（本ツールは投資助言を行いません）。値を変えて試すときは<a href=\"{}\">試算</a>の画面を使います。</span></p>                 <p class=\"files-notice\"><strong>「セットアップする」を押すと、次のファイルを {} に作ります。</strong><br>                 {} （まとめて試すときは {}・{} も）<br>                 <span class=\"note\">名前の欄を変えたときは、その名前で作ります。同じ名前のファイルがあれば、何も作らずに止めます。いらなくなったファイルは消してかまいません（記録した実行の結果はデータベースに残ります）。</span></p>",
                 options(&EXCHANGES, None),
                 asset_picker(self.db.conn(), "assets", &["BTC"], "BTC")?,
                 setup::DEFAULT_INITIAL_JPY,
-                esc(&self.free_config_name("run.local")),
+                esc(&default_name),
                 words::strategy_name("hold"),
                 words::strategy_name("momentum_rotation"),
                 words::strategy_name("mean_reversion"),
                 self.link("try"),
+                esc(&self.out_dir.display().to_string()),
+                esc(&default_name),
+                esc(&format!("{stem}.momentum.toml")),
+                esc(&format!("{stem}.mean_reversion.toml")),
             ),
             "セットアップする",
         ));
@@ -861,6 +871,7 @@ impl App {
             esc(out_name)
         );
         if extra.is_empty() {
+            b.push_str(&created_files_html(&[&out]));
             return Ok(b);
         }
         // まとめて試す: ほかの戦略の実行設定も作り、3 つを複数パターンの比較として動かす（#79）
@@ -874,13 +885,16 @@ impl App {
         }
         let _ = write!(
             b,
-            "<p>ほかの戦略の実行設定 {} も作りました（パラメータは動作確認用の例で、推奨値ではありません）。</p>",
+            "<p>ほかの戦略の実行設定 {} も作りました（パラメータは目安の範囲の中央値で、推奨値ではありません）。</p>",
             esc(&extra
                 .iter()
                 .map(|(n, _)| n.as_str())
                 .collect::<Vec<_>>()
                 .join("・"))
         );
+        let mut created = vec![out.as_path()];
+        created.extend(extra.iter().map(|(_, p)| p.as_path()));
+        b.push_str(&created_files_html(&created));
         b.push_str(&self.start_backtest(texts, &[])?);
         Ok(b)
     }
@@ -1375,6 +1389,9 @@ source_url = "https://example.com/fee"
             body.contains("戦略は「ETH のバイ・アンド・ホールド」"),
             "{body}"
         );
+        // 作ったファイルを、結果の中で一覧にする
+        assert!(body.contains("<h2>作ったファイル</h2>"), "{body}");
+        assert!(body.contains("run.test.toml</li>"), "{body}");
         // 結果から、バックテストのページへ進める
         assert!(
             body.contains(&format!("href=\"{}\"", e.app.link("backtest"))),
@@ -1386,6 +1403,16 @@ source_url = "https://example.com/fee"
         std::fs::write(e.dir.join("run.local.toml"), "").unwrap();
         let page = String::from_utf8(get(&mut e.app, "setup").body).unwrap();
         assert!(page.contains("value=\"run.local-2.toml\""), "{page}");
+        // 押すと作るファイルを、ボタンの近くで名前を挙げて知らせる
+        assert!(
+            page.contains("「セットアップする」を押すと、次のファイルを"),
+            "{page}"
+        );
+        assert!(
+            page.contains("run.local-2.momentum.toml・run.local-2.mean_reversion.toml"),
+            "{page}"
+        );
+        assert!(!page.contains("動作確認用の例"), "{page}");
         let text = std::fs::read_to_string(e.dir.join("run.test.toml")).unwrap();
         // コマンドと同じ処理で作ったもの
         let cmd = Db::open_in_memory().unwrap();
