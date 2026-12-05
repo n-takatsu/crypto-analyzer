@@ -186,6 +186,51 @@ fn with_mids(query: &Form) -> Form {
     Form(pairs)
 }
 
+/// 選んだ期間が、選んだ銘柄（と、いつも比べる BTC）の日足のある範囲より広いときの知らせ（範囲内なら空）。
+/// 試算・評価分析は日足のある範囲だけで計算するので、期間を広げても結果が変わらないことを示す。
+pub(super) fn candle_range_note(
+    available: &[(String, String, String, i64)],
+    assets: &[String],
+    from: &str,
+    to: &str,
+    candles_link: &str,
+) -> String {
+    let mut range: Option<(&str, &str)> = None;
+    for (_, f, t, _) in available
+        .iter()
+        .filter(|(a, ..)| a == "BTC" || assets.contains(a))
+    {
+        range = Some(match range {
+            None => (f.as_str(), t.as_str()),
+            Some((rf, rt)) => (rf.max(f.as_str()), rt.min(t.as_str())),
+        });
+    }
+    let Some((first, last)) = range else {
+        return String::new();
+    };
+    let ms = |d: &str| {
+        crate::domain::Timestamp::parse(d.trim())
+            .ok()
+            .map(|t| t.ms())
+    };
+    let early = matches!((ms(from), ms(first)), (Some(a), Some(b)) if a < b);
+    // 最後の足は前日までの確定した足なので、終わりの 2 日までの差は知らせない
+    let late = matches!(
+        (ms(to), ms(last)),
+        (Some(a), Some(b)) if a > b + 2 * crate::domain::time::DAY_MS
+    );
+    if !early && !late {
+        return String::new();
+    }
+    format!(
+        "<p class=\"stopped\">選んだ銘柄の日足は {}〜{} の分しかないため、その範囲で計算します（期間 {}〜{} のうち、日足のない部分は計算に入りません）。足りない期間の日足は<a href=\"{candles_link}\">ローソク足</a>の画面で取得できます。</p>",
+        esc(first),
+        esc(last),
+        esc(from),
+        esc(to)
+    )
+}
+
 /// 選んだ銘柄（大文字・重なりなし・名前順）。
 pub(super) fn picked_assets(form: &Form) -> Vec<String> {
     let mut v: Vec<String> = form
@@ -393,6 +438,13 @@ impl App {
         let res = run_backtest(&mem, &catalog, strategy.as_mut(), &cfg)?;
         let id = res.run_id;
         let mut b = String::from("<h2>試算の結果</h2>");
+        b.push_str(&candle_range_note(
+            &assets_with_candles(self.db.conn(), exchange)?,
+            assets,
+            query.get("from").unwrap_or(""),
+            query.get("to").unwrap_or(""),
+            &self.link("candles"),
+        ));
         // 試算の中だけの銘柄リストの名前は出さず、「選んだ銘柄」と書く
         let basket = benchmark_name(&format!("equal_weight:{TRIAL_WATCHLIST}"));
         let plain = |html: String| html.replace(&basket, TRIAL_BASKET_NAME);
@@ -616,6 +668,25 @@ mod tests {
         let page = String::from_utf8(get(&mut e.app, &q).body).unwrap();
         assert!(page.contains("試算の結果"), "{page}");
         assert!(page.contains("<svg"), "{page}");
+        // 期間が日足のある範囲に収まっていれば、知らせない
+        assert!(!page.contains("の分しかないため"), "{page}");
+        // 日足のない前の期間まで広げると、日足のある範囲で計算したことを知らせる
+        let wide = String::from_utf8(
+            get(
+                &mut e.app,
+                &q.replace(&format!("from={since}"), "from=2020-01-01"),
+            )
+            .body,
+        )
+        .unwrap();
+        assert!(
+            wide.contains(&format!("選んだ銘柄の日足は {since}〜")),
+            "{wide}"
+        );
+        assert!(
+            wide.contains("ローソク足</a>の画面で取得できます"),
+            "{wide}"
+        );
         assert!(page.contains("試算：モメンタム・ローテーション"), "{page}");
         assert!(page.contains("ETH をバイ・アンド・ホールド"), "{page}");
         // 試算の中だけの銘柄リストの名前は出さない
