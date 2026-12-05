@@ -314,6 +314,154 @@ pub fn run(
     })
 }
 
+/// 戦略のパラメータの入力の目安（#79）。日足で使う前提の範囲で、`mid` は範囲の中央値。
+///
+/// 根拠: 本ツールの例（`examples/run.*.example.toml`・`examples/grid.momentum.example.toml`）が使う値の前後で、
+/// 日足で数日〜数週間の値動きを見る範囲。市場の常識として決まった値ではなく、適した値は銘柄・期間・足の間隔で
+/// 変わる。推奨値ではない（本ツールは投資助言を行わない）。利用者のデータでの良し悪しは、総当たり（`grid`）と
+/// 評価分析（`evaluate`）で確かめる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParamGuide {
+    /// 戦略（`momentum_rotation` など）
+    pub strategy: &'static str,
+    /// 実行設定ファイルのキー
+    pub key: &'static str,
+    pub low: &'static str,
+    pub high: &'static str,
+    /// 範囲の中央値（まとめて試す・試算の初めの値）
+    pub mid: &'static str,
+    /// 値の読み方（画面の案内に添える）
+    pub meaning: &'static str,
+}
+
+/// パラメータの入力の目安の一覧（[`ParamGuide`]）。
+pub const PARAM_GUIDES: [ParamGuide; 6] = [
+    ParamGuide {
+        strategy: "momentum_rotation",
+        key: "lookback",
+        low: "7",
+        high: "21",
+        mid: "14",
+        meaning: "日足なら 1〜3 週間前の終値と比べる",
+    },
+    ParamGuide {
+        strategy: "momentum_rotation",
+        key: "switch_threshold",
+        low: "0.05",
+        high: "0.15",
+        mid: "0.10",
+        meaning: "5〜15 ポイント差で乗り換える",
+    },
+    ParamGuide {
+        strategy: "momentum_rotation",
+        key: "min_return",
+        low: "-0.05",
+        high: "0.05",
+        mid: "0",
+        meaning: "0 なら、どの銘柄も値下がりしているときに現金で待つ",
+    },
+    ParamGuide {
+        strategy: "mean_reversion",
+        key: "lookback",
+        low: "3",
+        high: "11",
+        mid: "7",
+        meaning: "日足なら数日〜1 週間半前と比べ、その間の平均に戻ったら売る",
+    },
+    ParamGuide {
+        strategy: "mean_reversion",
+        key: "entry_drop",
+        low: "0.05",
+        high: "0.15",
+        mid: "0.10",
+        meaning: "5〜15% 下げた銘柄を買う候補にする",
+    },
+    ParamGuide {
+        strategy: "mean_reversion",
+        key: "max_hold_bars",
+        low: "7",
+        high: "21",
+        mid: "14",
+        meaning: "日足なら 1〜3 週間で売る",
+    },
+];
+
+/// 戦略とキーの目安。
+pub fn param_guide(strategy: &str, key: &str) -> Option<&'static ParamGuide> {
+    PARAM_GUIDES
+        .iter()
+        .find(|g| g.strategy == strategy && g.key == key)
+}
+
+/// 戦略のパラメータの中央値（目安の順）。
+pub fn param_mids(strategy: &str) -> Vec<(&'static str, &'static str)> {
+    PARAM_GUIDES
+        .iter()
+        .filter(|g| g.strategy == strategy)
+        .map(|g| (g.key, g.mid))
+        .collect()
+}
+
+/// まとめて試すときの、ほかの戦略の実行設定（ファイル名の後ろに付ける名前, 中身）。#79
+///
+/// [`run_config_toml`] と同じ条件で、`[strategy]` だけを替える。パラメータは
+/// [`PARAM_GUIDES`] の目安の範囲の中央値で、推奨値ではない（本ツールは投資助言を行わない）。
+pub fn example_configs(plan: &SetupPlan, to: Timestamp) -> Vec<(&'static str, String)> {
+    let hold_note = [
+        "# 戦略は「保有し続ける」（hold。銘柄は BTC 以外で最初に選んだもの）で、比較の起点にするためのもの。ほかの戦略を試すときは",
+        "# examples/run.*.example.toml を参照して [strategy] を書き換える（本ツールは戦略を推奨しない）。",
+    ]
+    .join("\n");
+    let base = run_config_toml(plan, to).replace(
+        &hold_note,
+        "# setup の「まとめて試す」で作った、バイ・アンド・ホールドと比べるための実行設定。",
+    );
+    let examples: [(&str, &str, &str, &[&str]); 2] = [
+        (
+            "momentum",
+            "momentum_rotation",
+            "モメンタム・ローテーション",
+            &["cost_aware = true  # 乗り換えの売買コストを閾値に上乗せする"],
+        ),
+        (
+            "mean_reversion",
+            "mean_reversion",
+            "平均回帰（逆張り）",
+            &[
+                "# hold_basis = \"decisions\"  # 最長の保有期間を判断の回数で数える（既定は時間で数える）",
+            ],
+        ),
+    ];
+    let start = base.find("\n[strategy]\n").expect("[strategy] がある") + 1;
+    let end = start + base[start..].find("\n\n").expect("[strategy] の終わり") + 1;
+    examples
+        .into_iter()
+        .map(|(suffix, name, label, extra)| {
+            let mut lines = vec![format!("name = \"{name}\"")];
+            for g in PARAM_GUIDES.iter().filter(|g| g.strategy == name) {
+                // 整数のキーは数で、ほかは 10 進の文字列で書く
+                let value = if g.mid.contains('.') || g.key == "min_return" {
+                    format!("\"{}\"", g.mid)
+                } else {
+                    g.mid.to_string()
+                };
+                lines.push(format!(
+                    "{} = {value}  # 目安 {}〜{} の中央値（{}）",
+                    g.key, g.low, g.high, g.meaning
+                ));
+            }
+            lines.extend(extra.iter().map(|l| l.to_string()));
+            let body = format!(
+                "{}[strategy]\n# 戦略は「{label}」。パラメータは日足での目安の範囲の中央値で、推奨値ではない（本ツールは投資助言を行わない）。\n{}\n{}",
+                &base[..start],
+                lines.join("\n"),
+                &base[end..]
+            );
+            (suffix, body)
+        })
+        .collect()
+}
+
 /// 実行設定ファイル（`backtest --config` に渡す TOML）の中身を作る。期間は `plan.since` から `to` まで。
 pub fn run_config_toml(plan: &SetupPlan, to: Timestamp) -> String {
     // TOML の文字列として書く（引用符・逆斜線・改行・制御文字も読み戻せるように）
@@ -488,6 +636,39 @@ mod tests {
         let catalog = Catalog::load(db.conn()).unwrap();
         let res = run_backtest(&db, &catalog, strategy.as_mut(), &cfg).unwrap();
         assert!(res.ticks > 0);
+
+        // 目安の中央値は範囲のちょうど真ん中で、まとめて試すときの値に使う（#79）
+        for g in PARAM_GUIDES {
+            let (lo, hi, mid) = (dec(g.low), dec(g.high), dec(g.mid));
+            assert!(lo < hi, "{g:?}");
+            assert_eq!((lo + hi) / Decimal::TWO, mid, "{g:?}");
+        }
+        assert_eq!(param_guide("mean_reversion", "lookback").unwrap().mid, "7");
+        assert_eq!(
+            param_mids("momentum_rotation"),
+            [
+                ("lookback", "14"),
+                ("switch_threshold", "0.10"),
+                ("min_return", "0")
+            ]
+        );
+        // まとめて試すときのほかの戦略も、同じ条件でそのまま実行できる（#79）
+        let examples = example_configs(&p, r.to);
+        assert_eq!(
+            examples.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            ["momentum", "mean_reversion"]
+        );
+        for ((_, ex), name) in examples.iter().zip(["momentum_rotation", "mean_reversion"]) {
+            assert!(ex.contains("推奨値ではない"), "{ex}");
+            assert!(ex.contains("の中央値"), "{ex}");
+            assert!(!ex.contains("保有し続ける"), "{ex}");
+            let f = RunFile::parse(ex).unwrap();
+            let c = f.to_run_config(None).unwrap();
+            assert_eq!((c.range, &c.watchlist), (cfg.range, &cfg.watchlist));
+            let mut st = f.build_strategy().unwrap();
+            assert_eq!(st.name(), name);
+            assert!(run_backtest(&db, &catalog, st.as_mut(), &c).unwrap().ticks > 0);
+        }
 
         // やり直しても重複しない
         let r2 = run(db.conn(), &bitbank(), &FakeCandles, &p, now).unwrap();

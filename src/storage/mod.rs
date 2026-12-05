@@ -177,7 +177,7 @@ impl Db {
         Ok(db)
     }
 
-    /// テスト用のメモリ上のデータベース。
+    /// メモリ上のデータベース（テストと、操作画面の記録しない試算で使う）。
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         let mut db = Db { conn };

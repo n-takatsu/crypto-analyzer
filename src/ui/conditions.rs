@@ -8,7 +8,7 @@ use std::path::Path;
 
 use rusqlite::OptionalExtension;
 
-use super::{App, Form, Response, esc};
+use super::{App, Form, Response, esc, words};
 use crate::catalog::import::{self, CatalogFile, FeeEntry, WatchlistEntry, WatchlistMemberEntry};
 use crate::catalog::{Catalog, export, gaps, sync};
 use crate::domain::{Interval, TimeRange, Timestamp, fmt_dec, parse_dec};
@@ -493,7 +493,7 @@ impl App {
     pub(super) fn setup_page(&self) -> Result<String> {
         let year_ago = now().plus_ms(-365 * 86_400_000).to_jst_date();
         let mut b = String::from(
-            "<p class=\"note\"><code>setup</code> コマンドと同じ処理です。取引所の公開 API から条件を登録し、選んだ銘柄で銘柄リストを作り、開始日から昨日までの日足を取得して、実行設定ファイル（戦略は「保有し続ける」で、比較の起点）を作ります。BTC は常に含まれます。保有する銘柄は、BTC 以外で最初に選んだ銘柄です（BTC だけなら BTC）。取得が終わるまで画面は応答しません。</p>",
+            "<p class=\"note\"><code>setup</code> コマンドと同じ処理です。取引所の公開 API から条件を登録し、選んだ銘柄で銘柄リストを作り、開始日から昨日までの日足を取得して、実行設定ファイル（戦略はバイ・アンド・ホールドで、比較の起点）を作ります。BTC は常に含まれます。バイ・アンド・ホールドする銘柄は、BTC 以外で最初に選んだ銘柄です（BTC だけなら BTC）。取得が終わるまで画面は応答しません。</p>",
         );
         let _ = write!(
             b,
@@ -507,17 +507,24 @@ impl App {
                  <p>銘柄: {}<br><span class=\"note\">選んだ取引所にない銘柄はエラーになります（銘柄にマウスを重ねると、扱う取引所が出ます）。</span></p>\
                  <p><label>銘柄リストの名前 <input name=\"watchlist\" value=\"main\" size=\"10\"></label></p>\
                  <p><label>比較基準（任意。カンマ区切り） <input name=\"benchmarks\" size=\"40\"></label><br>\
-                 <span class=\"note\">hold:BTC は常に含まれます。選べるのは hold:&lt;選んだ銘柄&gt;・equal_weight:&lt;銘柄リスト&gt;・cash。空なら、BTC 以外の銘柄の hold、銘柄が 2 つ以上なら equal_weight、cash を使います。</span></p>\
+                 <span class=\"note\">BTC のバイ・アンド・ホールドは常に含まれます。空なら、BTC 以外の銘柄のバイ・アンド・ホールド、銘柄が 2 つ以上なら銘柄リストの均等なバイ・アンド・ホールド、現金のままを使います。書くときは hold:&lt;選んだ銘柄&gt;・equal_weight:&lt;銘柄リスト&gt;・cash の形で書きます。</span></p>\
                  <p><label>開始日（YYYY-MM-DD） <input name=\"since\" value=\"{year_ago}\" size=\"12\"></label> \
                  <label>元手（円） <input name=\"initial_jpy\" value=\"{}\" size=\"10\"></label></p>\
-                 <p><label>実行設定ファイル <input name=\"out\" value=\"{}\" size=\"20\"></label></p>",
+                 <p><label>実行設定ファイル <input name=\"out\" value=\"{}\" size=\"20\"></label></p>\
+                 <p><label><input type=\"checkbox\" name=\"try_all\" value=\"on\" checked> まとめて試す（{}・{}・{} の 3 つの戦略の実行設定を作り、続けて実行して比べます）</label><br>\
+                 <span class=\"note\">ほかの 2 つの戦略の実行設定は、実行設定ファイルの名前の後ろに .momentum・.mean_reversion を付けて作ります。パラメータは動作確認用の例で、推奨値ではありません（本ツールは投資助言を行いません）。値を変えて試すときは<a href=\"{}\">試算</a>の画面を使います。</span></p>",
                 options(&EXCHANGES, None),
                 asset_picker(self.db.conn(), "assets", &["BTC"], "BTC")?,
                 setup::DEFAULT_INITIAL_JPY,
                 esc(&self.free_config_name("run.local")),
+                words::strategy_name("hold"),
+                words::strategy_name("momentum_rotation"),
+                words::strategy_name("mean_reversion"),
+                self.link("try"),
             ),
             "セットアップする",
         ));
+        b.push_str(&words::glossary_html());
         Ok(b)
     }
 
@@ -779,6 +786,21 @@ impl App {
                 "実行設定ファイル {out_name} は既にあります（上書きしません）。別の名前を入れてください"
             )));
         }
+        // まとめて試すときに作る、ほかの戦略の実行設定ファイル（先に確かめる。上書きしない）
+        let mut extra: Vec<(String, std::path::PathBuf)> = Vec::new();
+        if f.get("try_all").is_some() {
+            let stem = out_name.strip_suffix(".toml").unwrap_or(out_name);
+            for suffix in ["momentum", "mean_reversion"] {
+                let name = config_file_name(&format!("{stem}.{suffix}.toml"))?.to_string();
+                let path = self.out_dir.join(&name);
+                if self.is_db_file(&path) || path.exists() {
+                    return Err(Error::Invalid(format!(
+                        "まとめて試すときに作る実行設定ファイル {name} は既にあります（上書きしません）。実行設定ファイルの名前を変えてください"
+                    )));
+                }
+                extra.push((name, path));
+            }
+        }
         let since = Timestamp::parse(f.required("since", "開始日")?)?;
         let initial = f.get("initial_jpy").unwrap_or(setup::DEFAULT_INITIAL_JPY);
         let initial = parse_dec(initial)
@@ -824,16 +846,42 @@ impl App {
             return Ok(b);
         }
         files::publish_new_file(&out, setup::run_config_toml(&plan, r.to).as_bytes())?;
+        let benchmarks: Vec<String> = std::iter::once("hold:BTC".to_string())
+            .chain(plan.benchmarks.iter().cloned())
+            .map(|b| words::benchmark_name(&b))
+            .collect();
         let _ = write!(
             b,
-            "<p>実行設定 {} を作りました（戦略は「{} を保有し続ける」、比較基準 hold:BTC, {}）。<a href=\"{}\">バックテストのページ</a>で選んで実行できます（コマンドなら <code>crypto-analyzer --db {} backtest --config {}</code>）。</p>",
+            "<p>実行設定 {} を作りました（戦略は「{} のバイ・アンド・ホールド」、比較基準は {}）。<a href=\"{}\">バックテストのページ</a>で選んで実行できます（コマンドなら <code>crypto-analyzer --db {} backtest --config {}</code>）。</p>",
             esc(&out.display().to_string()),
             esc(plan.hold_asset()),
-            esc(&plan.benchmarks.join(", ")),
+            esc(&benchmarks.join("・")),
             self.link("backtest"),
             esc(&self.db_label),
             esc(out_name)
         );
+        if extra.is_empty() {
+            return Ok(b);
+        }
+        // まとめて試す: ほかの戦略の実行設定も作り、3 つを複数パターンの比較として動かす（#79）
+        let mut texts = vec![(out_name.to_string(), setup::run_config_toml(&plan, r.to))];
+        for ((suffix, text), (name, path)) in
+            setup::example_configs(&plan, r.to).into_iter().zip(&extra)
+        {
+            debug_assert!(name.contains(suffix));
+            files::publish_new_file(path, text.as_bytes())?;
+            texts.push((name.clone(), text));
+        }
+        let _ = write!(
+            b,
+            "<p>ほかの戦略の実行設定 {} も作りました（パラメータは動作確認用の例で、推奨値ではありません）。</p>",
+            esc(&extra
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join("・"))
+        );
+        b.push_str(&self.start_backtest(texts, &[])?);
         Ok(b)
     }
 
@@ -1323,7 +1371,10 @@ source_url = "https://example.com/fee"
         ];
         let (s, body) = post(&mut e.app, "setup", &fields);
         assert_eq!(s, 200, "{body}");
-        assert!(body.contains("戦略は「ETH を保有し続ける」"), "{body}");
+        assert!(
+            body.contains("戦略は「ETH のバイ・アンド・ホールド」"),
+            "{body}"
+        );
         // 結果から、バックテストのページへ進める
         assert!(
             body.contains(&format!("href=\"{}\"", e.app.link("backtest"))),
