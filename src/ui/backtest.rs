@@ -829,11 +829,7 @@ impl App {
             let total = total
                 .and_then(|t| t.parse::<f64>().ok())
                 .map_or_else(|| "-".to_string(), yen);
-            let same: Vec<String> = self
-                .same_runs_of_row(conn, id, &strategy)?
-                .iter()
-                .map(|o| format!("<a href=\"{}\">{o}</a>", self.link(&format!("run?id={o}"))))
-                .collect();
+            let same = self.same_runs_cell(conn, id, &strategy)?;
             let _ = write!(
                 b,
                 "<tr><td><a href=\"{}\">{id}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
@@ -841,7 +837,7 @@ impl App {
                 esc(&strategy),
                 esc(status_text(&status, interrupted.contains(&id))),
                 esc(&total),
-                same.join("、"),
+                same,
                 esc(&Timestamp(started).to_jst_string()),
                 esc(note.as_deref().unwrap_or(""))
             );
@@ -855,7 +851,7 @@ impl App {
             };
             return Ok((msg.into(), false));
         }
-        b.push_str("<p class=\"note\">最終評価額は最後に記録した評価額です（「-」は記録がないもの。複数パターンの比較は、結果ページで候補ごとに見ます）。同じ条件の実行は、取引所・戦略とパラメータ・手数料・期間・元手などが同じで、結果も同じになる実行です（複数パターンの比較は候補ごとに比べます。要らないものは <code>runs delete</code> で消せます）。総当たり（grid:）・評価分析（wf:）の実行は、ここでは結果を見るだけです（実行は <code>grid</code>・<code>evaluate</code> コマンドで行います）。</p>");
+        b.push_str("<p class=\"note\">最終評価額は最後に記録した評価額です（「-」は記録がないもの。複数パターンの比較は、結果ページで候補ごとに見ます）。同じ条件の実行は、取引所・戦略とパラメータ・手数料・期間・元手などが同じで、結果も同じになる実行です（複数パターンの比較は「候補 → 同じ条件の実行」の形で候補ごとに示します。要らないものは <code>runs delete</code> で消せます）。総当たり（grid:）・評価分析（wf:）の実行は、ここでは結果を見るだけです（実行は <code>grid</code>・<code>evaluate</code> コマンドで行います）。</p>");
         Ok((b, more))
     }
 
@@ -888,8 +884,14 @@ impl App {
         ))
     }
 
-    /// 一覧の 1 行の実行（複数パターンの比較なら、その候補）と同じ条件の、ほかの実行。
-    fn same_runs_of_row(&self, conn: &Connection, id: i64, strategy: &str) -> Result<Vec<i64>> {
+    /// 一覧の 1 行の実行（複数パターンの比較なら、その候補ごと）と同じ条件の、ほかの実行。
+    /// 同じ条件の実行がある分だけを、（実行または候補, ほかの実行）で返す。
+    fn same_runs_of_row(
+        &self,
+        conn: &Connection,
+        id: i64,
+        strategy: &str,
+    ) -> Result<Vec<(i64, Vec<i64>)>> {
         if strategy.starts_with("grid:") || strategy.starts_with("wf:") {
             return Ok(Vec::new());
         }
@@ -900,14 +902,34 @@ impl App {
         };
         let mut out = Vec::new();
         for &i in &own {
-            for o in same_condition_runs(conn, i)? {
-                if !own.contains(&o) && !out.contains(&o) {
-                    out.push(o);
-                }
+            // 同じ組の候補どうしは示さない
+            let others: Vec<i64> = same_condition_runs(conn, i)?
+                .into_iter()
+                .filter(|o| !own.contains(o))
+                .collect();
+            if !others.is_empty() {
+                out.push((i, others));
             }
         }
-        out.sort_unstable();
         Ok(out)
+    }
+
+    /// 一覧の「同じ条件の実行」の欄（複数パターンの比較は「候補 → 同じ条件の実行」を 1 行ずつ）。
+    fn same_runs_cell(&self, conn: &Connection, id: i64, strategy: &str) -> Result<String> {
+        let link = |o: i64| format!("<a href=\"{}\">{o}</a>", self.link(&format!("run?id={o}")));
+        let lines: Vec<String> = self
+            .same_runs_of_row(conn, id, strategy)?
+            .into_iter()
+            .map(|(own, others)| {
+                let list: Vec<String> = others.into_iter().map(link).collect();
+                if own == id {
+                    list.join("、")
+                } else {
+                    format!("{} → {}", link(own), list.join("、"))
+                }
+            })
+            .collect();
+        Ok(lines.join("<br>"))
     }
 
     /// 中断した実行の知らせ（なければ空）。
@@ -1802,9 +1824,10 @@ name = \"x\"
                 .unwrap()
                 .is_empty()
         );
-        // 一覧では、複数パターンの比較の行に、候補と同じ条件の実行（自分の候補を除く）を示す
-        let mut expect: Vec<i64> = cmd_children.clone();
-        expect.push(single);
+        // 一覧では、複数パターンの比較の行に、候補ごとに同じ条件の実行（自分の組の候補を除く）を示す
+        let hold = |ids: &[i64]| -> i64 { *ids.iter().find(|i| **i != mom(ids)).unwrap() };
+        let (ui_hold, cmd_hold) = (hold(&children), hold(&cmd_children));
+        let mut expect = vec![(ui_hold, vec![cmd_hold]), (ui_mom, vec![cmd_mom, single])];
         expect.sort_unstable();
         assert_eq!(
             e.app
@@ -1813,7 +1836,26 @@ name = \"x\"
             expect
         );
         let runs = String::from_utf8(get(&mut e.app, "runs").body).unwrap();
+        let link = |o: i64| format!("<a href=\"{}\">{o}</a>", e.app.link(&format!("run?id={o}")));
         assert!(runs.contains("<th>同じ条件の実行</th>"), "{runs}");
+        assert!(
+            runs.contains(&format!(
+                "{} → {}、{}",
+                link(ui_mom),
+                link(cmd_mom),
+                link(single)
+            )),
+            "{runs}"
+        );
+        assert!(
+            runs.contains(&format!("{} → {}", link(ui_hold), link(cmd_hold))),
+            "{runs}"
+        );
+        // 単独の実行の行は、番号だけを並べる
+        assert!(
+            runs.contains(&format!("<td>{}、{}</td>", link(ui_mom), link(cmd_mom))),
+            "{runs}"
+        );
         let page = String::from_utf8(get(&mut e.app, "backtest").body).unwrap();
         assert!(page.contains(&format!("run?id={single}")), "{page}");
         assert!(page.contains(&format!("run?id={parent}")), "{page}");
