@@ -17,7 +17,9 @@ use rusqlite::{Connection, OptionalExtension};
 use super::backtest::percent_encode;
 use super::backtest::warnings_html;
 use super::conditions::{EXCHANGES, checkboxes, now};
-use super::trial::{EXEC_DEFAULTS, assets_with_candles, config_text, picked_assets};
+use super::trial::{
+    EXEC_DEFAULTS, assets_with_candles, candle_range_note, config_text, picked_assets,
+};
 use super::words::{glossary_html, param_label, strategy_name, strategy_options};
 use super::{App, Form, esc};
 use crate::config::RunFile;
@@ -303,12 +305,13 @@ impl App {
                 )
             })
             .collect();
+        let range_note = candle_range_note(&available, &picked, &from, &to, &self.link("candles"));
         let inner = format!(
             "<p><label>取引所 <select name=\"exchange\">{ex_opts}</select></label></p>\
              <p>銘柄（日足があるもの）: {assets}<br><span class=\"note\">選んだ銘柄と同じ銘柄リストがあればそれを使い、なければ「試算-BTC-ETH」のような名前で作ります。</span></p>\
              <p><label>期間の開始 <input name=\"from\" value=\"{from}\" size=\"11\"></label> \
              <label>終わり <input name=\"to\" value=\"{to}\" size=\"11\"></label> \
-             <label>元手（円） <input name=\"initial_jpy\" value=\"{initial}\" size=\"9\"></label></p>\
+             <label>元手（円） <input name=\"initial_jpy\" value=\"{initial}\" size=\"9\"></label></p>{range_note}\
              <p><label>戦略 <select name=\"strategy\">{st}</select></label></p>\
              <p class=\"note\">試す値はカンマで区切って入れます。初めの値は「入力の目安」の下限・中央値・上限です。値を増やすほど組み合わせが増え、時間がかかり、偶然よく見える値も選ばれやすくなります。</p>\
              {candidates}\
@@ -391,6 +394,13 @@ impl App {
             esc(&watchlist),
             self.link(&format!("run?id={id}"))
         );
+        b.push_str(&candle_range_note(
+            &assets_with_candles(self.db.conn(), cfg.exchange.as_str())?,
+            &assets,
+            form.get("from").unwrap_or(""),
+            form.get("to").unwrap_or(""),
+            &self.link("candles"),
+        ));
         b.push_str(&warnings_html(&warnings));
         Ok(b)
     }
@@ -577,6 +587,18 @@ mod tests {
         )
         .unwrap();
         assert!(page.contains("value=\"7, 14, 21\""), "{page}");
+        assert!(!page.contains("の分しかないため"), "{page}");
+        let wide = String::from_utf8(
+            get(
+                &mut e.app,
+                &format!(
+                    "search?exchange=bitbank&assets=ETH&from=2020-01-01&to={to}&initial_jpy=30000"
+                ),
+            )
+            .body,
+        )
+        .unwrap();
+        assert!(wide.contains("の分しかないため"), "{wide}");
         assert!(
             page.contains("name=\"c_mean_reversion_entry_drop\" value=\"0.05, 0.10, 0.15\""),
             "{page}"
