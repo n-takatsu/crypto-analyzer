@@ -456,6 +456,7 @@ impl App {
             "watchlist/add" => ("conditions", self.post_watchlist_add(form)),
             "watchlist/remove" => ("conditions", self.post_watchlist_remove(form)),
             "fees/add" => ("fees", self.post_fee_add(form)),
+            "fees/assume" => ("fees", self.post_fee_assume(form)),
             "candles/fetch" => ("candles", self.post_candles_fetch(form)),
             "setup" => ("setup", self.post_setup(form)),
             "backtest/run" => ("backtest", self.post_backtest_run(form)),

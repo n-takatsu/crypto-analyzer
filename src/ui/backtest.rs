@@ -71,11 +71,12 @@ pub(super) type Work = Box<dyn FnOnce(&Db, &Catalog, engine::Progress<'_>) -> Re
 
 /// バックテストを動かしている間は断る、画面の書き込み（同じデータベースへの書き込みが重なると、
 /// どちらかが `SQLITE_BUSY` で失敗し、取得し直した足を動いている途中のバックテストが読むことがあるため）。
-pub(super) const WRITES: [&str; 8] = [
+pub(super) const WRITES: [&str; 9] = [
     "sync",
     "watchlist/add",
     "watchlist/remove",
     "fees/add",
+    "fees/assume",
     "candles/fetch",
     "setup",
     "try/save",
