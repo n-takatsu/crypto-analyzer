@@ -31,6 +31,8 @@ use crate::{Error, Result};
 mod backtest;
 mod conditions;
 mod refill;
+mod trial;
+mod words;
 
 pub use conditions::EXCHANGES;
 
@@ -204,6 +206,11 @@ impl Form {
                 })
                 .collect(),
         )
+    }
+
+    /// 送られた値（名前, 値）を送られた順に。
+    fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
     /// 値（前後の空白を除き、空なら `None`）。
@@ -381,6 +388,7 @@ impl App {
             "" => ("ホーム", self.home(host)),
             "backtest" => ("バックテスト", self.backtest_page()),
             "runs" => ("実行結果", self.runs_page(query)),
+            "try" => ("試算", self.trial_page(query)),
             "run" => return backtest::run_response(self, query, host),
             "conditions" => ("取引所・銘柄", self.conditions_page()),
             "fees" => ("手数料", self.fees_page()),
@@ -449,6 +457,7 @@ impl App {
             "candles/fetch" => ("candles", self.post_candles_fetch(form)),
             "setup" => ("setup", self.post_setup(form)),
             "backtest/run" => ("backtest", self.post_backtest_run(form)),
+            "try/save" => ("try", self.post_trial_save(form)),
             _ => return self.not_found(),
         };
         if let Err(e) = &result
@@ -548,10 +557,18 @@ svg {{ background: #fff; border: 1px solid #d0d5dc; }}
 .legend {{ list-style: none; padding: 0; display: flex; gap: 0.4rem 1.4rem; flex-wrap: wrap; }}
 .picks {{ display: inline-flex; flex-wrap: wrap; gap: 0.2rem 0.9rem; vertical-align: top; }}
 .swatch {{ display: inline-block; width: 2rem; vertical-align: middle; margin-right: 0.4rem; }}
+fieldset {{ border: 1px solid #d0d5dc; margin: 0.4rem 0; padding: 0.3rem 0.6rem; }}
+legend {{ font-weight: bold; }}
+.trial {{ display: grid; grid-template-columns: minmax(18rem, 28rem) minmax(0, 1fr); gap: 1rem; align-items: start; }}
+.trial-result {{ position: sticky; top: 0.5rem; min-width: 0; }}
+.trial-result h2 {{ margin-top: 0.4rem; }}
+@media (max-width: 60rem) {{ .trial {{ grid-template-columns: 1fr; }} .trial-result {{ position: static; }} }}
+.glossary dt {{ font-weight: bold; margin-top: 0.5rem; }}
+.glossary dd {{ margin-left: 1rem; }}
 </style>
 </head>
 <body>
-<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/backtest">バックテスト</a><a href="/{token}/runs">実行結果</a><a href="/{token}/export">条件ファイルに書き出す</a></header>
+<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/try">試算</a><a href="/{token}/backtest">バックテスト</a><a href="/{token}/runs">実行結果</a><a href="/{token}/export">条件ファイルに書き出す</a></header>
 <main>
 <h1>{title}</h1>
 {body}
@@ -592,17 +609,19 @@ svg {{ background: #fff; border: 1px solid #d0d5dc; }}
         );
         let _ = write!(
             b,
-            "<h2>条件</h2><ul><li><a href=\"{}\">初回セットアップ</a>（取引所・銘柄・比較基準・開始日を選び、条件の登録・日足の取得・実行設定ファイルの作成まで）</li>\
+            "<h2>条件</h2><ul><li><a href=\"{}\">初回セットアップ</a>（取引所・銘柄・比較基準・開始日を選び、条件の登録・日足の取得・実行設定ファイルの作成まで。「まとめて試す」で 3 つの戦略を続けて実行して比べる）</li>\
              <li><a href=\"{}\">取引所・銘柄</a>（公開 API からの登録、銘柄リスト）</li>\
              <li><a href=\"{}\">手数料</a>（履歴、足りない期間・確かめられていない期間）</li>\
              <li><a href=\"{}\">ローソク足</a>（取得）</li>\
              <li><a href=\"{}\">条件ファイルに書き出す</a></li></ul>\
-             <h2>バックテスト</h2><p><a href=\"{}\">バックテスト</a>（実行設定ファイルの作成、実行、比較・リスクの表とグラフ、最近の実行）</p>",
+             <h2>バックテスト</h2><ul><li><a href=\"{}\">試算</a>（期間・銘柄・戦略・パラメータを変えてグラフを更新する。記録しない。残したいものだけ保存する）</li>\
+             <li><a href=\"{}\">バックテスト</a>（実行設定ファイルの作成、実行、比較・リスクの表とグラフ、最近の実行）</li></ul>",
             self.link("setup"),
             self.link("conditions"),
             self.link("fees"),
             self.link("candles"),
             self.link("export"),
+            self.link("try"),
             self.link("backtest"),
         );
         Ok(b)
@@ -650,7 +669,7 @@ svg {{ background: #fff; border: 1px solid #d0d5dc; }}
                 b,
                 "<tr><td>{id}</td><td>{}</td><td>{}</td><td>{state}</td><td>{}</td><td>{}</td><td>{last}</td></tr>",
                 esc(&ex),
-                esc(&strategy),
+                esc(&words::strategy_name(&strategy)),
                 Timestamp(started).to_jst_string(),
                 finished.map_or(String::new(), |t| Timestamp(t).to_jst_string()),
             );

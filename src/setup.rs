@@ -314,6 +314,60 @@ pub fn run(
     })
 }
 
+/// まとめて試すときの、ほかの戦略の実行設定（ファイル名の後ろに付ける名前, 中身）。#79
+///
+/// [`run_config_toml`] と同じ条件で、`[strategy]` だけを替える。パラメータは
+/// `examples/run.*.example.toml` と同じ動作確認用の例で、推奨値ではない（本ツールは投資助言を行わない）。
+pub fn example_configs(plan: &SetupPlan, to: Timestamp) -> Vec<(&'static str, String)> {
+    let hold_note = [
+        "# 戦略は「保有し続ける」（hold。銘柄は BTC 以外で最初に選んだもの）で、比較の起点にするためのもの。ほかの戦略を試すときは",
+        "# examples/run.*.example.toml を参照して [strategy] を書き換える（本ツールは戦略を推奨しない）。",
+    ]
+    .join("\n");
+    let base = run_config_toml(plan, to).replace(
+        &hold_note,
+        "# setup の「まとめて試す」で作った、バイ・アンド・ホールドと比べるための実行設定。",
+    );
+    let examples: [(&str, &str, [&str; 5]); 2] = [
+        (
+            "momentum",
+            "モメンタム・ローテーション",
+            [
+                "name = \"momentum_rotation\"",
+                "lookback = 14              # 判定期間（足の本数）。日足なら 14 日前の終値と比べる",
+                "switch_threshold = \"0.10\"  # 乗り換えの閾値。持っている銘柄を 10 ポイント以上上回ったら乗り換える",
+                "min_return = \"0\"           # 待機の基準。いちばん高い騰落率がこれ以下なら現金で待つ",
+                "cost_aware = true          # 乗り換えの売買コストを閾値に上乗せする",
+            ],
+        ),
+        (
+            "mean_reversion",
+            "平均回帰（逆張り）",
+            [
+                "name = \"mean_reversion\"",
+                "lookback = 7               # 判定期間（足の本数）。7 本前と比べ、7 本の平均に戻ったら売る",
+                "entry_drop = \"0.10\"        # 買いの基準。7 本前から 10% 以上下げた銘柄のうち、最も下げた銘柄を買う",
+                "max_hold_bars = 14         # 最長の保有期間（足の本数）。平均に戻らなくても 14 本で売る",
+                "# hold_basis = \"decisions\" # 最長の保有期間を判断の回数で数える（既定は時間で数える）",
+            ],
+        ),
+    ];
+    let start = base.find("\n[strategy]\n").expect("[strategy] がある") + 1;
+    let end = start + base[start..].find("\n\n").expect("[strategy] の終わり") + 1;
+    examples
+        .into_iter()
+        .map(|(suffix, label, lines)| {
+            let body = format!(
+                "{}[strategy]\n# 戦略は「{label}」。パラメータは動作確認用の例で、推奨値ではない（本ツールは投資助言を行わない）。\n{}\n{}",
+                &base[..start],
+                lines.join("\n"),
+                &base[end..]
+            );
+            (suffix, body)
+        })
+        .collect()
+}
+
 /// 実行設定ファイル（`backtest --config` に渡す TOML）の中身を作る。期間は `plan.since` から `to` まで。
 pub fn run_config_toml(plan: &SetupPlan, to: Timestamp) -> String {
     // TOML の文字列として書く（引用符・逆斜線・改行・制御文字も読み戻せるように）
@@ -488,6 +542,23 @@ mod tests {
         let catalog = Catalog::load(db.conn()).unwrap();
         let res = run_backtest(&db, &catalog, strategy.as_mut(), &cfg).unwrap();
         assert!(res.ticks > 0);
+
+        // まとめて試すときのほかの戦略も、同じ条件でそのまま実行できる（#79）
+        let examples = example_configs(&p, r.to);
+        assert_eq!(
+            examples.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            ["momentum", "mean_reversion"]
+        );
+        for ((_, ex), name) in examples.iter().zip(["momentum_rotation", "mean_reversion"]) {
+            assert!(ex.contains("推奨値ではない"), "{ex}");
+            assert!(!ex.contains("保有し続ける"), "{ex}");
+            let f = RunFile::parse(ex).unwrap();
+            let c = f.to_run_config(None).unwrap();
+            assert_eq!((c.range, &c.watchlist), (cfg.range, &cfg.watchlist));
+            let mut st = f.build_strategy().unwrap();
+            assert_eq!(st.name(), name);
+            assert!(run_backtest(&db, &catalog, st.as_mut(), &c).unwrap().ticks > 0);
+        }
 
         // やり直しても重複しない
         let r2 = run(db.conn(), &bitbank(), &FakeCandles, &p, now).unwrap();

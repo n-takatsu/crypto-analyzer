@@ -20,6 +20,7 @@ use rusqlite::{Connection, OptionalExtension};
 use super::conditions::{
     EXCHANGES, checkboxes, config_file_name, known_assets, now, options, split_list,
 };
+use super::words::{benchmark_name, param_label, strategy_name, strategy_options};
 use super::{App, Form, Response, esc};
 use crate::catalog::Catalog;
 use crate::config::RunFile;
@@ -34,7 +35,7 @@ use crate::strategy::Strategy;
 use crate::{Error, Result, files};
 
 /// 画面で選べる戦略（ほかの戦略・積立・段階の切替などは、実行設定ファイルを直接書く）。
-const STRATEGIES: [&str; 3] = ["hold", "momentum_rotation", "mean_reversion"];
+pub(super) const STRATEGIES: [&str; 3] = ["hold", "momentum_rotation", "mean_reversion"];
 /// 並べる実行設定ファイルの数の上限。
 const MAX_CONFIGS: usize = 200;
 /// 読む実行設定ファイルの大きさの上限。
@@ -64,13 +65,14 @@ pub(super) struct Job {
 
 /// バックテストを動かしている間は断る、画面の書き込み（同じデータベースへの書き込みが重なると、
 /// どちらかが `SQLITE_BUSY` で失敗し、取得し直した足を動いている途中のバックテストが読むことがあるため）。
-pub(super) const WRITES: [&str; 6] = [
+pub(super) const WRITES: [&str; 7] = [
     "sync",
     "watchlist/add",
     "watchlist/remove",
     "fees/add",
     "candles/fetch",
     "setup",
+    "try/save",
 ];
 
 /// スレッドが終わるとき（panic で抜けたときも）に、ジョブを終えた印にする。
@@ -140,7 +142,7 @@ pub(super) fn report_html(text: &str) -> String {
             let tag = if i == 0 { "th" } else { "td" };
             out.push_str("<tr>");
             for c in r.split(" | ") {
-                let _ = write!(out, "<{tag}>{}</{tag}>", esc(c.trim()));
+                let _ = write!(out, "<{tag}>{}</{tag}>", esc(&cell_name(c.trim())));
             }
             out.push_str("</tr>");
         }
@@ -163,6 +165,28 @@ pub(super) fn report_html(text: &str) -> String {
     out
 }
 
+/// 表の欄のうち、戦略・比較基準の名前だけを日本語にする（#79）。
+fn cell_name(c: &str) -> String {
+    let s = strategy_name(c);
+    if s != c {
+        return s;
+    }
+    if c == "cash" || c.starts_with("hold:") || c.starts_with("equal_weight:") {
+        return benchmark_name(c);
+    }
+    let status = match c {
+        "finished" => "終了",
+        "running" => "実行中",
+        "failed" => "失敗",
+        "aborted" => "中止",
+        _ => c,
+    };
+    if status != c {
+        return status.to_string();
+    }
+    c.to_string()
+}
+
 /// グラフの 1 本の線。
 struct Series {
     label: String,
@@ -173,6 +197,15 @@ struct Series {
 
 /// 評価額と比較基準の推移のグラフ（SVG。スクリプトを使わない）。点がなければ空。
 fn chart_svg(conn: &Connection, run_ids: &[i64]) -> Result<String> {
+    chart_svg_with(conn, run_ids, &|id| format!("実行 {id}"))
+}
+
+/// 評価額と比較基準の推移のグラフ。実行の線の名前を `run_label` で決める（試算では実行 ID を出さない）。
+pub(super) fn chart_svg_with(
+    conn: &Connection,
+    run_ids: &[i64],
+    run_label: &dyn Fn(i64) -> String,
+) -> Result<String> {
     let mut series = Vec::new();
     let read = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<(i64, f64)>> {
         let mut stmt = conn.prepare(sql)?;
@@ -189,8 +222,14 @@ fn chart_svg(conn: &Connection, run_ids: &[i64]) -> Result<String> {
         Ok(v)
     };
     for id in run_ids.iter().take(CHART_RUNS) {
+        let strategy: String = conn
+            .query_row("SELECT strategy FROM runs WHERE run_id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or_default();
         series.push(Series {
-            label: format!("実行 {id}"),
+            label: format!("{}（{}）", run_label(*id), strategy_name(&strategy)),
             benchmark: false,
             points: read(
                 "SELECT ts, total_jpy FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts",
@@ -211,7 +250,7 @@ fn chart_svg(conn: &Connection, run_ids: &[i64]) -> Result<String> {
                     "SELECT ts, value_jpy FROM benchmark_snapshots WHERE run_id = ?1 AND benchmark = ?2 ORDER BY ts",
                     &[first, &name],
                 )?,
-                label: name,
+                label: benchmark_name(&name),
                 benchmark: true,
             });
         }
@@ -355,7 +394,7 @@ fn chart_svg(conn: &Connection, run_ids: &[i64]) -> Result<String> {
     }
     svg.push_str("</svg>");
     legend.push_str("</ul>");
-    let note = "<p class=\"note\">実線は実行の評価額、破線は比較基準の評価額です（同じ元手で、hold:X は X を買って持ち続けた場合、equal_weight:リスト は銘柄リストの銘柄を均等に買って持ち続けた場合、cash は何もしなかった場合）。金額は最後の時点の評価額です。</p>";
+    let note = "<p class=\"note\">実線は実行の評価額、破線は比較基準の評価額です（同じ元手で、その銘柄を持ち続けた場合・銘柄リストの銘柄を均等に持ち続けた場合・現金のままだった場合）。金額は最後の時点の評価額です。</p>";
     Ok(format!("<div class=\"wide\">{svg}</div>{legend}{note}"))
 }
 
@@ -462,14 +501,14 @@ fn missing_config_fields(form: &Form) -> Vec<&'static str> {
         ("initial_jpy", "元手（円）"),
     ];
     match form.get("strategy") {
-        Some("hold") => need.push(("asset", "hold: 保有する銘柄")),
+        Some("hold") => need.push(("asset", "バイ・アンド・ホールド: 保有する銘柄")),
         Some("momentum_rotation") => need.extend([
-            ("lookback", "比べる本数（lookback）"),
-            ("switch_threshold", "乗り換えに必要な差（switch_threshold）"),
+            ("lookback", "判定期間（足の本数）"),
+            ("switch_threshold", "乗り換えの閾値"),
         ]),
         Some("mean_reversion") => need.extend([
-            ("lookback", "比べる本数（lookback）"),
-            ("entry_drop", "買う下落率（entry_drop）"),
+            ("lookback", "判定期間（足の本数）"),
+            ("entry_drop", "買いの基準（下落率）"),
         ]),
         _ => need.push(("strategy", "戦略")),
     }
@@ -479,12 +518,65 @@ fn missing_config_fields(form: &Form) -> Vec<&'static str> {
         .collect()
 }
 
-fn strategy_table(form: &Form) -> Result<toml::Table> {
+/// 戦略ごとのパラメータの欄（実行設定の作成と試算で共通）。`val` は欄の今の値（エスケープ済み）。
+pub(super) fn strategy_params_html(
+    asset_opts: &str,
+    val: &dyn Fn(&str) -> String,
+    cost_aware: bool,
+) -> String {
+    let input = |key: &str, size: u32, hint: &str| {
+        format!(
+            "<label>{} <input name=\"{key}\" value=\"{}\" size=\"{size}\"></label>{hint}",
+            param_label(key),
+            val(key)
+        )
+    };
+    format!(
+        "<fieldset><legend>{hold}</legend><label>{asset_label} <select name=\"asset\">{asset_opts}</select></label></fieldset>\
+         <fieldset><legend>{momentum}・{mean}</legend>{lookback}</fieldset>\
+         <fieldset><legend>{momentum}</legend>{switch} {min_return} \
+         <label><input type=\"checkbox\" name=\"cost_aware\"{checked}> {cost_label}</label></fieldset>\
+         <fieldset><legend>{mean}</legend>{entry} {max_hold}</fieldset>",
+        hold = strategy_name("hold"),
+        momentum = strategy_name("momentum_rotation"),
+        mean = strategy_name("mean_reversion"),
+        asset_label = param_label("asset"),
+        lookback = input(
+            "lookback",
+            5,
+            "<span class=\"note\">（日足なら 1 本 = 1 日）</span>"
+        ),
+        switch = input(
+            "switch_threshold",
+            6,
+            "<span class=\"note\">（0.04 = 4 ポイント差）</span>"
+        ),
+        min_return = input(
+            "min_return",
+            6,
+            "<span class=\"note\">（0 = どれも値下がりなら待機）</span>"
+        ),
+        checked = if cost_aware { " checked" } else { "" },
+        cost_label = param_label("cost_aware"),
+        entry = input(
+            "entry_drop",
+            6,
+            "<span class=\"note\">（0.10 = 10% の下落）</span>"
+        ),
+        max_hold = input(
+            "max_hold_bars",
+            5,
+            "<span class=\"note\">（0 = 上限なし）</span>"
+        ),
+    )
+}
+
+pub(super) fn strategy_table(form: &Form) -> Result<toml::Table> {
     let name = form.required("strategy", "戦略")?;
     if !STRATEGIES.contains(&name) {
         return Err(Error::Invalid(format!(
             "戦略 {name} は画面からは選べません（{}。ほかの戦略は実行設定ファイルを直接書いてください）",
-            STRATEGIES.join("・")
+            STRATEGIES.map(strategy_name).join("・")
         )));
     }
     let mut t = toml::Table::new();
@@ -511,7 +603,7 @@ fn strategy_table(form: &Form) -> Result<toml::Table> {
                 .map(|a| toml::Value::String(a.to_uppercase())),
         ),
         "momentum_rotation" => {
-            put("lookback", int("lookback", "比べる本数")?);
+            put("lookback", int("lookback", "判定期間")?);
             put("switch_threshold", text("switch_threshold"));
             put("min_return", text("min_return"));
             put(
@@ -520,9 +612,9 @@ fn strategy_table(form: &Form) -> Result<toml::Table> {
             );
         }
         _ => {
-            put("lookback", int("lookback", "比べる本数")?);
+            put("lookback", int("lookback", "判定期間")?);
             put("entry_drop", text("entry_drop"));
-            put("max_hold_bars", int("max_hold_bars", "保有の上限の本数")?);
+            put("max_hold_bars", int("max_hold_bars", "最長の保有期間")?);
         }
     }
     Ok(t)
@@ -596,8 +688,9 @@ impl App {
         }
 
         b.push_str("<h2>実行設定を作る</h2>");
-        b.push_str("<p class=\"note\">ここで作れるのは、保有し続ける（hold）・モメンタム・ローテーション（momentum_rotation）・平均回帰（mean_reversion）の戦略だけです。積立・段階の切替・予定イベントのルールなどは、実行設定ファイルを直接書いてください（examples/run.*.example.toml）。パラメータに既定の値はありません。入れた値は利用者が決めたもので、本ツールが推奨する値ではありません。</p>");
+        b.push_str("<p class=\"note\">ここで作れるのは、バイ・アンド・ホールド・モメンタム・ローテーション・平均回帰（逆張り）の戦略だけです。積立・段階の切替・予定イベントのルールなどは、実行設定ファイルを直接書いてください（examples/run.*.example.toml）。パラメータに既定の値はありません。入れた値は利用者が決めたもので、本ツールが推奨する値ではありません。</p>");
         b.push_str(&self.config_form(None)?);
+        b.push_str(&super::words::glossary_html());
 
         b.push_str("<h2>最近の実行</h2>");
         let (table, _) = self.runs_table_html(RECENT_RUNS, 0)?;
@@ -651,20 +744,14 @@ impl App {
         }
         members.sort();
         for a in members.iter().filter(|a| a.as_str() != "BTC") {
-            bench.push((
-                format!("hold:{a}"),
-                format!("hold:{a}"),
-                format!("{a} を買って持ち続けた場合"),
-            ));
+            let b = format!("hold:{a}");
+            bench.push((b.clone(), benchmark_name(&b), b));
         }
         for w in &watchlists {
-            bench.push((
-                format!("equal_weight:{w}"),
-                format!("equal_weight:{w}"),
-                format!("銘柄リスト {w} の銘柄を均等に買って持ち続けた場合"),
-            ));
+            let b = format!("equal_weight:{w}");
+            bench.push((b.clone(), benchmark_name(&b), b));
         }
-        bench.push(("cash".into(), "cash".into(), "何もしなかった場合".into()));
+        bench.push(("cash".into(), benchmark_name("cash"), "cash".into()));
         // 前に送った比較基準: 選択肢にあるものはチェック、ないものは欄に戻す
         let sent: Vec<String> = prev
             .map(|f| split_list(&f.joined("benchmarks").unwrap_or_default()))
@@ -691,23 +778,24 @@ impl App {
                  <label>元手（円） <input name=\"initial_jpy\" value=\"{initial}\" size=\"10\"></label><br>\
                  <span class=\"note\">期間と元手は、初回セットアップと同じく 1 年前から今日まで・{default_initial} 円で始めます（比べる実行どうしは、取引所・足の間隔・期間・元手をそろえてください）。</span></p>\
                  <p>比較基準（任意）: {bench}<br><label>そのほかの比較基準（任意。カンマ区切り） <input name=\"benchmarks\" value=\"{bench_other}\" size=\"30\"></label><br>\
-                 <span class=\"note\">hold:BTC は常に含まれます。書き方: hold:&lt;銘柄&gt;、equal_weight:&lt;銘柄リスト&gt;、cash。銘柄にはローソク足が要ります（銘柄名にマウスを重ねると説明が出ます）。</span></p>\
+                 <span class=\"note\">BTC のバイ・アンド・ホールドは常に含まれます。そのほかの比較基準の書き方: hold:&lt;銘柄&gt;（その銘柄を持ち続ける）、equal_weight:&lt;銘柄リスト&gt;（均等に持ち続ける）、cash（現金のまま）。銘柄にはローソク足が要ります（名前にマウスを重ねると、設定ファイルでの書き方が出ます）。</span></p>\
                  <p><label>戦略 <select name=\"strategy\">{st}</select></label></p>\
-                 <p>hold: <label>保有する銘柄 <select name=\"asset\">{asset_opts}</select></label></p>\
-                 <p>momentum_rotation・mean_reversion: <label>比べる本数（lookback） <input name=\"lookback\" value=\"{lookback}\" size=\"5\"></label></p>\
-                 <p>momentum_rotation: <label>乗り換えに必要な差（switch_threshold） <input name=\"switch_threshold\" value=\"{switch_threshold}\" size=\"6\"></label> \
-                 <label>待機する騰落率（min_return） <input name=\"min_return\" value=\"{min_return}\" size=\"6\"></label> \
-                 <label><input type=\"checkbox\" name=\"cost_aware\"{cost_aware}> 往復コストを差に上乗せする（cost_aware）</label></p>\
-                 <p>mean_reversion: <label>買う下落率（entry_drop） <input name=\"entry_drop\" value=\"{entry_drop}\" size=\"6\"></label> \
-                 <label>保有の上限の本数（max_hold_bars） <input name=\"max_hold_bars\" value=\"{max_hold_bars}\" size=\"5\"></label></p>\
-                 <p>約定の見積もり: <label>片側スプレッド <input name=\"half_spread_rate\" value=\"{half_spread}\" size=\"7\"></label> \
-                 <label>滑り <input name=\"slippage_rate\" value=\"{slippage}\" size=\"7\"></label> \
-                 <label>上場廃止時の滑り <input name=\"delist_slippage_rate\" value=\"{delist}\" size=\"7\"></label><br>\
+                 {params}\
+                 <p>約定の見積もり: <label>スプレッド（片側） <input name=\"half_spread_rate\" value=\"{half_spread}\" size=\"7\"></label> \
+                 <label>スリッページ <input name=\"slippage_rate\" value=\"{slippage}\" size=\"7\"></label> \
+                 <label>上場廃止時のスリッページ <input name=\"delist_slippage_rate\" value=\"{delist}\" size=\"7\"></label><br>\
                  <span class=\"note\">約定の見積もりの値は、初回セットアップと同じ動作確認用の例です（<code>book-stats</code> で記録した板から見積もり直せます）。手数料は登録した履歴どおり（historical）です。</span></p>",
                 ex = options(&EXCHANGES, pick("exchange")),
-                iv = options(&intervals, Some(pick("interval").unwrap_or("1day"))),
+                iv = super::words::labeled_options(
+                    &intervals
+                        .iter()
+                        .map(|i| (*i, super::words::interval_name(i)))
+                        .collect::<Vec<_>>(),
+                    Some(pick("interval").unwrap_or("1day"))
+                ),
                 wl = options(&wl_refs, Some(pick("watchlist").unwrap_or("main"))),
-                st = options(&STRATEGIES, pick("strategy")),
+                st = strategy_options(&STRATEGIES, pick("strategy")),
+                params = strategy_params_html(&asset_opts, &val, prev.is_some_and(|f| f.get("cost_aware").is_some())),
                 bench = checkboxes("benchmarks", &bench, &bench_checked),
                 bench_other = esc(&bench_other.join(", ")),
                 name = esc(&pick("name").map_or_else(|| self.free_config_name("run.ui"), String::from)),
@@ -715,12 +803,6 @@ impl App {
                 to = esc(pick("to").unwrap_or(&default_to)),
                 initial = esc(pick("initial_jpy").unwrap_or(setup::DEFAULT_INITIAL_JPY)),
                 default_initial = setup::DEFAULT_INITIAL_JPY,
-                lookback = val("lookback"),
-                switch_threshold = val("switch_threshold"),
-                min_return = val("min_return"),
-                cost_aware = if prev.is_some_and(|f| f.get("cost_aware").is_some()) { " checked" } else { "" },
-                entry_drop = val("entry_drop"),
-                max_hold_bars = val("max_hold_bars"),
                 half_spread = esc(pick("half_spread_rate").unwrap_or("0.0005")),
                 slippage = esc(pick("slippage_rate").unwrap_or("0.0005")),
                 delist = esc(pick("delist_slippage_rate").unwrap_or("0.02")),
@@ -834,7 +916,7 @@ impl App {
                 b,
                 "<tr><td><a href=\"{}\">{id}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 self.link(&format!("run?id={id}")),
-                esc(&strategy),
+                esc(&strategy_name(&strategy)),
                 esc(status_text(&status, interrupted.contains(&id))),
                 esc(&total),
                 same,
@@ -970,7 +1052,7 @@ impl App {
     }
 
     /// 銘柄リストの今の銘柄（銘柄リストがなければ `None`）。
-    fn watchlist_assets(&self, name: &str) -> Option<Vec<String>> {
+    pub(super) fn watchlist_assets(&self, name: &str) -> Option<Vec<String>> {
         let conn = self.db.conn();
         let mut stmt = conn
             .prepare(
@@ -1083,7 +1165,7 @@ impl App {
              <tr><th>状態</th><td>{}</td></tr><tr><th>始めた時刻</th><td>{}</td></tr><tr><th>メモ</th><td>{}</td></tr></table>",
             run.run_id,
             esc(&run.mode),
-            esc(&run.strategy),
+            esc(&strategy_name(&run.strategy)),
             esc(status_text(&run.status, is_interrupted)),
             esc(&Timestamp(run.started_at).to_jst_string()),
             esc(run.note.as_deref().unwrap_or("")),
@@ -1359,6 +1441,17 @@ impl App {
             );
             texts.push((n.clone(), text));
         }
+        self.start_backtest(texts, &warnings)
+    }
+
+    /// 実行設定（名前, 中身）でバックテストを始め、始めたことを示す HTML を返す（終わるのは待たない）。
+    /// 2 つ以上なら複数パターンの比較として動かす。`warnings` は結果に添える手数料の警告。
+    pub(super) fn start_backtest(
+        &self,
+        texts: Vec<(String, String)>,
+        warnings: &[String],
+    ) -> Result<String> {
+        let parent = texts.len() > 1;
         {
             let mut job = lock_job(&self.job);
             if let Some(j) = job.as_ref().filter(|j| !j.done) {
@@ -1370,7 +1463,7 @@ impl App {
                 )));
             }
             *job = Some(Job {
-                parent: names.len() > 1,
+                parent,
                 ..Job::default()
             });
         }
@@ -1413,13 +1506,13 @@ impl App {
              <p class=\"note\">このページを読み直しても、もう一度は始めません。始めたかどうかは、バックテストのページの「最近の実行」で確かめられます。</p>",
             self.link(&format!("run?id={id}"))
         );
-        b.push_str(&warnings_html(&warnings));
+        b.push_str(&warnings_html(warnings));
         Ok(b)
     }
 }
 
 /// 手数料の行がない期間・確かめられていない期間の知らせ（コマンドの警告と同じ）。
-fn warnings_html(warnings: &[String]) -> String {
+pub(super) fn warnings_html(warnings: &[String]) -> String {
     if warnings.is_empty() {
         return String::new();
     }
@@ -1621,8 +1714,8 @@ mod tests {
         assert_eq!(s, 400, "{body}");
         for label in [
             "「期間の開始」",
-            "「比べる本数（lookback）」",
-            "「乗り換えに必要な差（switch_threshold）」",
+            "「判定期間（足の本数）」",
+            "「乗り換えの閾値」",
         ] {
             assert!(body.contains(label), "{label}: {body}");
         }
@@ -1644,13 +1737,9 @@ mod tests {
         // 戦略に要る値が空なら、画面の欄の名前で案内する
         for (strategy, key, label) in [
             ("hold", "asset", "保有する銘柄"),
-            ("momentum_rotation", "lookback", "比べる本数"),
-            (
-                "momentum_rotation",
-                "switch_threshold",
-                "乗り換えに必要な差",
-            ),
-            ("mean_reversion", "entry_drop", "買う下落率"),
+            ("momentum_rotation", "lookback", "判定期間"),
+            ("momentum_rotation", "switch_threshold", "乗り換えの閾値"),
+            ("mean_reversion", "entry_drop", "買いの基準"),
         ] {
             let mut f = momentum_fields("run.need.toml", &from, &to);
             for (k, v) in f.iter_mut() {
@@ -1743,8 +1832,8 @@ name = \"x\"
             page.contains("#g.mark=line&amp;g.x_column=jst_time"),
             "{page}"
         );
-        // ETH を保有し続ける実行と、比較基準 hold:ETH の線は重なる（凡例でそう示す）
-        assert!(page.contains("hold:ETH <b>"), "{page}");
+        // ETH を保有し続ける実行と、比較基準 ETH のバイ・アンド・ホールドの線は重なる（凡例でそう示す）
+        assert!(page.contains("ETH をバイ・アンド・ホールド <b>"), "{page}");
         assert!(page.contains("と重なっています"), "{page}");
         assert!(!page.contains("http-equiv=\"refresh\""), "{page}");
         // 終えた実行のロックのファイルは残さない
