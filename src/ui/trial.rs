@@ -800,3 +800,80 @@ mod tests {
         assert_eq!(e.app.watchlist_assets("試算-BTC"), Some(vec!["BTC".into()]));
     }
 }
+
+#[cfg(test)]
+mod fee_gap_tests {
+    use super::*;
+    use crate::domain::time::DAY_MS;
+    use crate::ui::conditions::tests::{env, get, post};
+
+    /// 前の期間の足を足して手数料の行がない期間を作り、ボタンで直後の行の率を仮に当てると、試算できる（#86）。
+    #[test]
+    fn assuming_fees_for_missing_periods_lets_trials_run() {
+        let mut e = env("feegap");
+        let since = now().plus_ms(-20 * DAY_MS).to_jst_date();
+        let (s, body) = post(
+            &mut e.app,
+            "setup",
+            &[
+                ("exchange", "bitbank"),
+                ("assets", "ETH"),
+                ("watchlist", "main"),
+                ("since", since.as_str()),
+                ("initial_jpy", "30000"),
+                ("out", "run.f.toml"),
+            ],
+        );
+        assert_eq!(s, 200, "{body}");
+        // 手数料の行より前の足（10 日分）を足す
+        let conn = e.app.db.conn();
+        for pair in ["btc_jpy", "eth_jpy"] {
+            conn.execute(
+                "INSERT INTO candles (exchange, pair, interval, open_time, open, high, low, close, volume, source, fetched_at)
+                 SELECT exchange, pair, interval, open_time - 10 * ?2, open, high, low, close, volume, source, fetched_at
+                 FROM candles WHERE exchange = 'bitbank' AND pair = ?1 AND interval = '1day'
+                 ORDER BY open_time LIMIT 10",
+                rusqlite::params![pair, DAY_MS],
+            )
+            .unwrap();
+        }
+        let early = now().plus_ms(-30 * DAY_MS).to_jst_date();
+        let to = now().to_jst_date();
+        let q = format!(
+            "try?exchange=bitbank&assets=BTC&assets=ETH&from={early}&to={to}&initial_jpy=30000&strategy=hold&asset=ETH"
+        );
+        // 最初の足で買うので、手数料の行がない期間で止まる
+        let page = String::from_utf8(get(&mut e.app, &q).body).unwrap();
+        assert!(page.contains("計算できませんでした"), "{page}");
+        // 手数料の画面に、行がない期間のボタンが出る
+        let fees = String::from_utf8(get(&mut e.app, "fees").body).unwrap();
+        assert!(
+            fees.contains("行がない期間すべてに、直後の行の率を仮に当てる"),
+            "{fees}"
+        );
+        assert!(fees.contains("このペアの行がない期間に"), "{fees}");
+        // 1 つのペアだけ当てる
+        let (s, body) = post(
+            &mut e.app,
+            "fees/assume",
+            &[("exchange", "bitbank"), ("pair", "eth_jpy")],
+        );
+        assert_eq!(s, 200, "{body}");
+        assert!(body.contains("bitbank eth_jpy:"), "{body}");
+        assert!(!body.contains("bitbank btc_jpy:"), "{body}");
+        // 残りすべてに当てる
+        let (s, body) = post(&mut e.app, "fees/assume", &[]);
+        assert_eq!(s, 200, "{body}");
+        assert!(body.contains("bitbank btc_jpy:"), "{body}");
+        assert!(body.contains("確かめていない期間"), "{body}");
+        // 行がない期間はもうない
+        let (s, body) = post(&mut e.app, "fees/assume", &[]);
+        assert_eq!(s, 400, "{body}");
+        assert!(body.contains("見つかりませんでした"), "{body}");
+        // 試算ができ、確かめていない期間の警告が出る
+        let page = String::from_utf8(get(&mut e.app, &q).body).unwrap();
+        assert!(!page.contains("計算できませんでした"), "{page}");
+        assert!(page.contains("試算の結果"), "{page}");
+        assert!(page.contains("確かめていない期間"), "{page}");
+    }
+}

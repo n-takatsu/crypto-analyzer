@@ -618,6 +618,66 @@ pub fn add_to_watchlist(conn: &Connection, name: &str, assets: &[String]) -> Res
     Ok(added)
 }
 
+/// 手数料の行がない期間 `[from, to)` に、`to` の時点で有効な行の率を、確かめずに当てる（#86）。
+///
+/// 行を足し、その期間を確かめていない期間（`unchecked`）として記録する（`catalog sync --since` と同じ
+/// 扱い。計算はでき、結果には確かめていない期間の警告が出る）。当てた率（maker, taker）を返す。
+/// 期間に行が重なるとき・`to` の時点で有効な行がないときはエラー（何も書かない）。
+pub fn assume_fee_for_gap(
+    conn: &Connection,
+    exchange: &str,
+    pair: &str,
+    from: Timestamp,
+    to: Timestamp,
+    now: Timestamp,
+) -> Result<(Decimal, Decimal)> {
+    if from >= to {
+        return Err(Error::Invalid(
+            "当てる期間の開始は、終わりより前にしてください".into(),
+        ));
+    }
+    let span = format!("{}〜{}", from.to_jst_string(), to.to_jst_string());
+    let tx = conn.unchecked_transaction()?;
+    let overlap: bool = tx.query_row(
+        "SELECT COUNT(*) > 0 FROM fee_schedules
+         WHERE exchange = ?1 AND (pair = ?2 OR pair IS NULL)
+           AND effective_from < ?4 AND (effective_to IS NULL OR effective_to > ?3)",
+        params![exchange, pair, from.ms(), to.ms()],
+        |r| r.get(0),
+    )?;
+    if overlap {
+        return Err(Error::Invalid(format!(
+            "{exchange} {pair} の {span} には手数料の行があります（行がない期間にだけ当てます）"
+        )));
+    }
+    let Some((id, effective, maker, taker)) = current_fee(&tx, exchange, pair, to)? else {
+        return Err(Error::Invalid(format!(
+            "{exchange} {pair} は {span} の直後に有効な手数料の行がないため、当てる率がありません（「手数料の行を足す」で入れてください）"
+        )));
+    };
+    let note = format!(
+        "手数料の行 {id}（{} から有効）の率を、確かめずに {span} にも当てた（操作画面、#86）。取引所の公式のお知らせで確かめたら直す",
+        effective.to_jst_string()
+    );
+    tx.execute(
+        "INSERT INTO fee_schedules (exchange, pair, effective_from, effective_to, maker_rate, taker_rate,
+                                    fee_currency, source_url, note)
+         SELECT ?1, ?2, ?3, ?4, maker_rate, taker_rate, fee_currency, NULL, ?5
+         FROM fee_schedules WHERE fee_schedule_id = ?6",
+        params![exchange, pair, from.ms(), to.ms(), note, id],
+    )?;
+    let (m, t) = (fmt_dec(maker), fmt_dec(taker));
+    tx.execute(
+        "INSERT INTO fee_unverified_periods (exchange, pair, kind, period_from, period_to, detected_at,
+                                             max_fee_schedule_id, start_maker_rate, start_taker_rate)
+         VALUES (?1, ?2, 'unchecked', ?3, ?4, ?5,
+                 (SELECT COALESCE(MAX(fee_schedule_id), 0) FROM fee_schedules), ?6, ?7)",
+        params![exchange, pair, from.ms(), to.ms(), now.ms(), m, t],
+    )?;
+    tx.commit()?;
+    Ok((maker, taker))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1115,6 +1175,73 @@ taker_rate = "0.0012"
         let c = Catalog::load(db.conn()).unwrap();
         assert!(c.fee_at("bitbank", "btc_jpy", t("2025-06-01")).is_ok());
         assert!(c.fee_at("bitbank", "eth_jpy", t("2026-02-15")).is_err());
+    }
+
+    #[test]
+    fn assume_fee_fills_only_missing_periods_and_records_them_as_unchecked() {
+        let db = Db::open_in_memory().unwrap();
+        crate::catalog::import::import_str(
+            db.conn(),
+            r#"
+[[exchanges]]
+exchange = "bitbank"
+name = "bitbank"
+[[assets]]
+asset = "ETH"
+[[instruments]]
+exchange = "bitbank"
+pair = "eth_jpy"
+base = "ETH"
+[[fee_schedules]]
+exchange = "bitbank"
+pair = "eth_jpy"
+effective_from = "2026-01-01"
+maker_rate = "-0.0002"
+taker_rate = "0.0012"
+"#,
+        )
+        .unwrap();
+        let conn = db.conn();
+        let (from, to, now) = (t("2023-01-01"), t("2026-01-01"), t("2026-03-01"));
+        let fee = assume_fee_for_gap(conn, "bitbank", "eth_jpy", from, to, now).unwrap();
+        assert_eq!(fee, (dec("-0.0002"), dec("0.0012")));
+        let c = Catalog::load(conn).unwrap();
+        // 行がない期間はなくなり、確かめていない期間として残る
+        assert!(
+            c.missing_fee_periods("bitbank", "eth_jpy", from, now)
+                .is_empty()
+        );
+        assert!(c.fee_at("bitbank", "eth_jpy", t("2024-06-01")).is_ok());
+        let u = c.unverified_fee_periods(Some("bitbank"), Some("eth_jpy"), from, now);
+        assert_eq!(u.len(), 1);
+        assert_eq!((u[0].from, u[0].to, u[0].changed), (from, to, false));
+        let note: String = conn
+            .query_row(
+                "SELECT note FROM fee_schedules WHERE effective_from = ?1",
+                [from.ms()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(note.contains("確かめずに"), "{note}");
+        // 行が重なる期間・直後に行がない期間には当てない（何も書かない）
+        let rows = |c: &Connection| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM fee_schedules", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = rows(conn);
+        let e = assume_fee_for_gap(
+            conn,
+            "bitbank",
+            "eth_jpy",
+            t("2025-06-01"),
+            t("2026-02-01"),
+            now,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("行があります"), "{e}");
+        let e = assume_fee_for_gap(conn, "bitbank", "btc_jpy", from, to, now).unwrap_err();
+        assert!(e.to_string().contains("当てる率がありません"), "{e}");
+        assert_eq!(rows(conn), before);
     }
 
     #[test]

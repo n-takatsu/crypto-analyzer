@@ -200,6 +200,9 @@ pub(super) fn config_file_name(name: &str) -> Result<&str> {
     }
 }
 
+/// 手数料の行がない期間（取引所, ペア, 期間の一覧）。
+type FeeGaps = (String, String, Vec<(Timestamp, Timestamp)>);
+
 impl App {
     /// 画面の中のページへのリンク（合言葉のパスの下）。
     pub(super) fn link(&self, path: &str) -> String {
@@ -358,6 +361,18 @@ impl App {
         } else if g.found.is_empty() {
             let _ = write!(b, "<p>見つかりませんでした（{} ペア）。</p>", g.pairs);
         } else {
+            let missing = self.missing_fee_gaps(&catalog, None, None)?;
+            if !missing.is_empty() {
+                let _ = write!(
+                    b,
+                    "<p class=\"note\">手数料の行がない期間があると、その期間を含むバックテスト・試算は止まります。取引所の公式のお知らせで確かめた率を「手数料の行を足す」で入れるのが確かです。確かめられないときは、下のボタンで、その期間の直後に有効な行の率を仮に当てられます（確かめていない期間として記録し、結果には警告が出続けます）。</p>{}",
+                    self.form(
+                        "fees/assume",
+                        "",
+                        "行がない期間すべてに、直後の行の率を仮に当てる"
+                    )
+                );
+            }
             for p in &g.found {
                 let _ = write!(
                     b,
@@ -366,6 +381,20 @@ impl App {
                     esc(&p.pair),
                     ul(&p.lines)
                 );
+                if missing
+                    .iter()
+                    .any(|(ex, pair, _)| ex == &p.exchange && pair == &p.pair)
+                {
+                    b.push_str(&self.form(
+                        "fees/assume",
+                        &format!(
+                            "<input type=\"hidden\" name=\"exchange\" value=\"{}\"><input type=\"hidden\" name=\"pair\" value=\"{}\">",
+                            esc(&p.exchange),
+                            esc(&p.pair)
+                        ),
+                        "このペアの行がない期間に、直後の行の率を仮に当てる",
+                    ));
+                }
             }
         }
 
@@ -711,6 +740,80 @@ impl App {
     }
 
     /// 手数料の行を足す（条件ファイルの `[[fee_schedules]]` を取り込むのと同じ）。
+    /// 手数料の行がない期間（取引所, ペア, 期間）。各ペアの最も古いローソク足から今まで（`catalog gaps` と同じ範囲）。
+    fn missing_fee_gaps(
+        &self,
+        catalog: &Catalog,
+        exchange: Option<&str>,
+        pair: Option<&str>,
+    ) -> Result<Vec<FeeGaps>> {
+        let conn = self.db.conn();
+        let pairs: Vec<(String, String, Option<i64>)> = conn
+            .prepare(
+                "SELECT i.exchange, i.pair,
+                        (SELECT MIN(open_time) FROM candles c WHERE c.exchange = i.exchange AND c.pair = i.pair)
+                 FROM instruments i
+                 WHERE (?1 IS NULL OR i.exchange = ?1) AND (?2 IS NULL OR i.pair = ?2)
+                 ORDER BY i.exchange, i.pair",
+            )?
+            .query_map(rusqlite::params![exchange, pair], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let to = now();
+        Ok(pairs
+            .into_iter()
+            .filter_map(|(ex, p, first)| {
+                let first = Timestamp(first?);
+                (first < to).then(|| {
+                    let gaps = catalog.missing_fee_periods(&ex, &p, first, to);
+                    (ex, p, gaps)
+                })
+            })
+            .filter(|(_, _, gaps)| !gaps.is_empty())
+            .collect())
+    }
+
+    /// 手数料の行がない期間に、その期間の直後に有効な行の率を仮に当てる（#86）。
+    pub(super) fn post_fee_assume(&mut self, f: &Form) -> Result<String> {
+        let catalog = Catalog::load(self.db.conn())?;
+        let pair = f.get("pair").map(str::to_lowercase);
+        let missing = self.missing_fee_gaps(&catalog, f.get("exchange"), pair.as_deref())?;
+        if missing.is_empty() {
+            return Err(Error::Invalid(
+                "手数料の行がない期間は見つかりませんでした".into(),
+            ));
+        }
+        let conn = self.db.conn();
+        let at = now();
+        let (mut done, mut skipped) = (Vec::new(), Vec::new());
+        for (ex, p, gaps) in &missing {
+            for (from, to) in gaps {
+                let span = format!("{}〜{}", from.to_jst_date(), to.to_jst_date());
+                match sync::assume_fee_for_gap(conn, ex, p, *from, *to, at) {
+                    Ok((m, t)) => done.push(format!(
+                        "{ex} {p}: {span} に maker {}・taker {} を仮に当てました",
+                        fmt_dec(m),
+                        fmt_dec(t)
+                    )),
+                    Err(e) => skipped.push(format!("{ex} {p}: {span} は当てませんでした（{e}）")),
+                }
+            }
+        }
+        let mut b = String::new();
+        if !done.is_empty() {
+            let _ = write!(
+                b,
+                "{}<p class=\"note\">当てた期間は「確かめていない期間」として記録しました。バックテスト・試算はできますが、結果には警告が出続けます。取引所の公式のお知らせで確かめた率が分かったら、「手数料の行を足す」で、同じ適用開始の行を直してください。</p>",
+                ul(&done)
+            );
+        }
+        if !skipped.is_empty() {
+            b.push_str(&ul(&skipped));
+        }
+        Ok(b)
+    }
+
     pub(super) fn post_fee_add(&mut self, f: &Form) -> Result<String> {
         let conn = self.db.conn();
         let exchange = f.required("exchange", "取引所")?;
