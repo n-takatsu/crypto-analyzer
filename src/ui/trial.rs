@@ -601,10 +601,7 @@ mod tests {
         let page = String::from_utf8(get(&mut e.app, &q).body).unwrap();
         assert!(page.contains("試算の結果"), "{page}");
         assert!(page.contains("<svg"), "{page}");
-        assert!(
-            page.contains("試算（モメンタム・ローテーション）"),
-            "{page}"
-        );
+        assert!(page.contains("試算：モメンタム・ローテーション"), "{page}");
         assert!(page.contains("ETH をバイ・アンド・ホールド"), "{page}");
         // 送った値が残る
         assert!(
@@ -635,7 +632,7 @@ mod tests {
             .body,
         )
         .unwrap();
-        assert!(page.contains("試算（平均回帰（逆張り））"), "{page}");
+        assert!(page.contains("試算：平均回帰（逆張り）"), "{page}");
         assert!(page.contains("name=\"lookback\" value=\"7\""), "{page}");
         assert!(
             page.contains("name=\"entry_drop\" value=\"0.10\""),

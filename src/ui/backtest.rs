@@ -190,6 +190,8 @@ fn cell_name(c: &str) -> String {
 /// グラフの 1 本の線。
 struct Series {
     label: String,
+    /// 重なりを知らせるときの短い名前（実行は「実行 N」、比較基準は label と同じ）
+    short: String,
     /// 比較基準（破線で描く）
     benchmark: bool,
     points: Vec<(i64, f64)>,
@@ -198,6 +200,17 @@ struct Series {
 /// 評価額と比較基準の推移のグラフ（SVG。スクリプトを使わない）。点がなければ空。
 fn chart_svg(conn: &Connection, run_ids: &[i64]) -> Result<String> {
     chart_svg_with(conn, run_ids, &|id| format!("実行 {id}"))
+}
+
+/// 凡例に出す戦略の説明。保有し続ける戦略は、持ち続ける銘柄も示す（例: ETH のバイ・アンド・ホールド）。
+fn strategy_desc(strategy: &str, params_json: &str) -> String {
+    if strategy == "hold"
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(params_json)
+        && let Some(asset) = v.get("asset").and_then(|a| a.as_str())
+    {
+        return format!("{asset} のバイ・アンド・ホールド");
+    }
+    strategy_name(strategy)
 }
 
 /// 評価額と比較基準の推移のグラフ。実行の線の名前を `run_label` で決める（試算では実行 ID を出さない）。
@@ -222,14 +235,18 @@ pub(super) fn chart_svg_with(
         Ok(v)
     };
     for id in run_ids.iter().take(CHART_RUNS) {
-        let strategy: String = conn
-            .query_row("SELECT strategy FROM runs WHERE run_id = ?1", [id], |r| {
-                r.get(0)
-            })
+        let (strategy, params): (String, String) = conn
+            .query_row(
+                "SELECT strategy, params_json FROM runs WHERE run_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?
             .unwrap_or_default();
+        let short = run_label(*id);
         series.push(Series {
-            label: format!("{}（{}）", run_label(*id), strategy_name(&strategy)),
+            label: format!("{short}：{}", strategy_desc(&strategy, &params)),
+            short,
             benchmark: false,
             points: read(
                 "SELECT ts, total_jpy FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts",
@@ -250,6 +267,7 @@ pub(super) fn chart_svg_with(
                     "SELECT ts, value_jpy FROM benchmark_snapshots WHERE run_id = ?1 AND benchmark = ?2 ORDER BY ts",
                     &[first, &name],
                 )?,
+                short: benchmark_name(&name),
                 label: benchmark_name(&name),
                 benchmark: true,
             });
@@ -373,7 +391,7 @@ pub(super) fn chart_svg_with(
             series
                 .iter()
                 .find(|r| !r.benchmark && overlaps(s, r))
-                .map(|r| format!("（{} と重なっています）", r.label))
+                .map(|r| format!("（{} と同じ線）", r.short))
                 .unwrap_or_default()
         } else {
             String::new()
@@ -1836,7 +1854,11 @@ name = \"x\"
         );
         // ETH を保有し続ける実行と、比較基準 ETH のバイ・アンド・ホールドの線は重なる（凡例でそう示す）
         assert!(page.contains("ETH をバイ・アンド・ホールド <b>"), "{page}");
-        assert!(page.contains("と重なっています"), "{page}");
+        assert!(page.contains("（実行 2 と同じ線）"), "{page}");
+        assert!(
+            page.contains("実行 2：ETH のバイ・アンド・ホールド"),
+            "{page}"
+        );
         assert!(!page.contains("http-equiv=\"refresh\""), "{page}");
         // 終えた実行のロックのファイルは残さない
         for id in children.iter().chain([&parent]) {
