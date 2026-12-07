@@ -1,0 +1,44 @@
+name: 不具合
+description: 動かない・おかしな結果になる・エラーが出る
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        画面の写しを貼るときは、ブラウザのアドレス欄（合言葉が入っています）を写さないでください。データベースのファイルも貼らないでください。
+  - type: input
+    id: version
+    attributes:
+      label: 版
+      description: Windows の「設定」→「アプリ」の crypto-analyzer に出る版、または `crypto-analyzer --version`
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS
+      options:
+        - Windows（インストーラで入れた）
+        - Windows（zip、または自分でビルドした）
+        - Linux
+        - その他
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: したこと
+      description: どの画面（またはコマンド）で、何をしたか
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 起きたこと・出たメッセージ
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待していたこと

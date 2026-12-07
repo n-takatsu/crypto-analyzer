@@ -11,7 +11,7 @@
 
 **1. インストールする**
 
-[リリース](https://github.com/n-takatsu/crypto-analyzer/releases)の最新版から `crypto-analyzer-setup-v<版>.exe` を取得して実行します。管理者権限は要りません。リポジトリは非公開なので、取得できるのは招待された人だけです。
+[リリース](https://github.com/n-takatsu/crypto-analyzer/releases)の最新版から `crypto-analyzer-setup-v<版>.exe` を取得して実行します。管理者権限は要りません。
 
 - 「Windows によって PC が保護されました」と出ることがあります。そのときは「詳細情報」→「実行」で進めます（署名をしていないため）。
 
@@ -80,6 +80,10 @@ target/release/crypto-analyzer report --run 1 --total-average
 - `deploy/systemd/`・`compose.yaml`・`Dockerfile` — 常駐運用の例
 - `viewer/` — 閲覧ツール（Datasette）
 - `docs/` — 使い方・運用・設計の文書
+
+## 試す・意見を送る
+
+不具合・分かりにくかった所・要望は [Issues](https://github.com/n-takatsu/crypto-analyzer/issues/new/choose) へ。送り方、手元でのビルドと試験、PR の決まりは [CONTRIBUTING.md](CONTRIBUTING.md)、弱点の知らせ方は [SECURITY.md](SECURITY.md) にあります。
 
 ## ライセンス
 

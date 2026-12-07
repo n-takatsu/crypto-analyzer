@@ -19,7 +19,7 @@
 
 ### Windows（インストールして使う）
 
-1. [リリース](https://github.com/n-takatsu/crypto-analyzer/releases)の最新版から `crypto-analyzer-setup-v<版>.exe` を取得して実行します（#96）。リポジトリは非公開なので、取得できるのは招待された人だけです。
+1. [リリース](https://github.com/n-takatsu/crypto-analyzer/releases)の最新版から `crypto-analyzer-setup-v<版>.exe` を取得して実行します（#96）。
    - 管理者権限は要りません。自分のアカウントだけに入ります（`%LOCALAPPDATA%\Programs\crypto-analyzer`）。
    - 「Windows によって PC が保護されました」と出ることがあります（署名をしていないため）。そのときは「詳細情報」→「実行」で進めます。
    - 取得したファイルが壊れていないかは、同じリリースの `SHA256SUMS.txt` と比べて確かめられます。
