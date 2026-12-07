@@ -1,7 +1,7 @@
 # ビルド済みの実行ファイルをリリースに置く（#53）。
 #
 # - タグ v<版>（Cargo.toml の version と同じ。例: v0.1.0）を push すると、Windows・Linux（x86_64）向けに
-#   ビルドし、同じ名前のリリースを作って置く。
+#   ビルドし、同じ名前のリリースを作って置く。Windows はインストーラ（Inno Setup の setup.exe、#96）も作る。
 # - このファイルを変える PR では、ビルドと起動の確認だけを行う（リリースは作らない）。
 # - API キー・秘密情報は使わない（使うのは GitHub が渡す GITHUB_TOKEN だけ）。
 name: release
@@ -10,7 +10,7 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [".github/workflows/release.yml"]
+    paths: [".github/workflows/release.yml", "installer/**"]
 
 permissions:
   contents: read
@@ -74,6 +74,10 @@ jobs:
           name="crypto-analyzer-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" README.md "dist/$name/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            # コンソールを出さないアプリの入り口（#96）
+            cp "target/${{ matrix.target }}/release/crypto-analyzer-app.exe" "dist/$name/"
+          fi
           cp -r examples "dist/$name/"
           cd dist
           if [ "${{ runner.os }}" = "Windows" ]; then
@@ -84,10 +88,26 @@ jobs:
             echo "file=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: インストーラを作る（Windows、Inno Setup、#96）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          $src = Join-Path $PWD 'target\${{ matrix.target }}\release'
+          $out = Join-Path $PWD 'dist'
+          & $iscc "/DAppVersion=$version" "/DSourceDir=$src" "/DOutputDir=$out" installer\crypto-analyzer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem dist\crypto-analyzer-setup-*.exe
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: ${{ steps.pack.outputs.file }}
+          path: |
+            ${{ steps.pack.outputs.file }}
+            dist/crypto-analyzer-setup-*.exe
           retention-days: 7
 
   release:
@@ -113,4 +133,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
-            --notes "Windows は .zip、Linux（x86_64、静的リンク）は .tar.gz です。取得と起動の手順は README の「クイックスタート」を参照してください。本ツールは投資助言を行いません。"
+            --notes "Windows は crypto-analyzer-setup-v<版>.exe（インストーラ）を使ってください（.zip はインストールせずに使うとき）。Linux（x86_64、静的リンク）は .tar.gz です。取得と起動の手順は README の「クイックスタート」を参照してください。本ツールは投資助言を行いません。"

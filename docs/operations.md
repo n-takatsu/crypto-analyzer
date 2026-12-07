@@ -186,11 +186,12 @@ target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-n<番
    git push origin v0.1.0
    ```
 
-3. Actions の `release` が、Windows（`x86_64-pc-windows-msvc`、.zip）と Linux（`x86_64-unknown-linux-musl`、静的リンク、.tar.gz）向けにビルドし、`--help` と `db init` で起動を確かめてから、タグと同じ名前のリリースを作って置く（`SHA256SUMS.txt` も置く）。
+3. Actions の `release` が、Windows（`x86_64-pc-windows-msvc`、.zip）と Linux（`x86_64-unknown-linux-musl`、静的リンク、.tar.gz）向けにビルドし、`--help` と `db init` で起動を確かめてから、タグと同じ名前のリリースを作って置く（`SHA256SUMS.txt` も置く）。Windows はインストーラ `crypto-analyzer-setup-v<版>.exe`（Inno Setup、`installer/crypto-analyzer.iss`、#96）も作って置く。
 
 - タグと `Cargo.toml` の版が違うと、ビルドの前に止まる。
 - 中身は実行ファイル・`README.md`・`examples/`。閲覧ツール（Datasette）は Python で入れるので含めない（docs/viewer.md）。
 - 実行の記録（`runs.code_version`）には、タグのコミットを残す。
 - 実行ファイルには署名をしていない。Windows では、初めて起動するときに SmartScreen の確認が出ることがある。
 - リポジトリは非公開なので、リリースを取得できるのは招待された人だけ。非公開のリポジトリの Actions は、使った時間が GitHub の無料枠（Windows は 2 倍で数える）から引かれる。
-- `.github/workflows/release.yml` を変える PR では、リリースは作らずに、ビルドと起動の確認だけを行う。
+- `.github/workflows/release.yml` か `installer/` を変える PR では、リリースは作らずに、ビルドと起動の確認（とインストーラの作成）だけを行う。
+- インストーラの `AppId` は変えない（変えると、別のアプリとして入り、前の版のアンインストールの登録が残る）。
