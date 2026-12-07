@@ -175,7 +175,7 @@ pub fn backup(
             Some(why) => (None, Some(why.clone())),
             None => judge_state(state_before, state_after, |id| has_paper_run(&partial, id))?,
         };
-        std::fs::File::open(&partial)?.sync_all()?;
+        crate::daemon::sync_file(&partial)?;
         let path = publish(&partial, dir, &name)?;
         Ok((check, state_recorded, state_skipped, path))
     })();
@@ -191,7 +191,7 @@ pub fn backup(
         create_private_file(&tmp)?;
         // データベースの識別子も記録する（復元するとき、写しと記録の組み合わせを確かめる、#42）
         std::fs::write(&tmp, crate::daemon::format_state(id, Some(&db_id)))?;
-        std::fs::File::open(&tmp)?.sync_all()?;
+        crate::daemon::sync_file(&tmp)?;
         std::fs::rename(&tmp, &companion)?;
     }
     sync_dir(dir)?;
@@ -549,7 +549,7 @@ fn prepare_copy(from: &Path, tmp: &Path) -> Result<()> {
     check_restorable(&c, from)?;
     // 起動時と同じ確認（必要なテーブル・列、古い版なら移行）を通ること。写しそのもの（from）は変えない
     drop(Db::open_copy(tmp)?);
-    std::fs::File::open(tmp)?.sync_all()?;
+    crate::daemon::sync_file(tmp)?;
     Ok(())
 }
 
@@ -685,7 +685,7 @@ fn keep_file(src: &Path, dst: &Path) -> Result<()> {
     create_private_file(dst)?;
     let copied = (|| -> Result<()> {
         std::fs::copy(src, dst)?;
-        std::fs::File::open(dst)?.sync_all()?;
+        crate::daemon::sync_file(dst)?;
         Ok(())
     })();
     if copied.is_err() {
@@ -936,7 +936,7 @@ pub fn restore_checked(
             None => entry,
         };
         std::fs::write(&pending_tmp, body)?;
-        std::fs::File::open(&pending_tmp)?.sync_all()?;
+        crate::daemon::sync_file(&pending_tmp)?;
         std::fs::rename(&pending_tmp, &pending)?;
         sync_dir(&dir)
     })();
@@ -1620,6 +1620,7 @@ mod tests {
         assert!(r.not_private.is_empty(), "{:?}", r.not_private);
         r.finish().unwrap();
         assert_eq!(mode_of(&path), "wal");
+        assert!(kept.exists(), "置き換える前のデータベースを残す");
         // 置き換える前の組は持ち主だけの権限にし、今のデータベースはグループが読めるまま（#43）
         #[cfg(unix)]
         {
@@ -1691,7 +1692,11 @@ mod tests {
                 .filter(|p| p.extension().is_some_and(|x| x == "bak"))
                 .collect();
             assert_eq!(left.len(), 1, "{left:?}");
-            assert!(made.contains(&left[0]), "残るのは今作った写しのどちらか");
+            // 作った写しの場所は正規化した形（Windows では `\\?\` で始まる）なので、ファイル名で比べる
+            assert!(
+                made.iter().any(|m| m.file_name() == left[0].file_name()),
+                "残るのは今作った写しのどちらか"
+            );
         }
     }
 
@@ -1752,10 +1757,22 @@ mod tests {
         let db = Db::open(&path).unwrap();
         // 名前の時刻が今より後の写し（時計の戻りなど）があっても、今作った写しを残す
         let future = d.join("m.db.backup-29990101T000000000Z.bak");
-        std::fs::write(&future, "x").unwrap();
+        // 識別子のない写し（前の版が作ったもの）は、この DB の写しとして数える。中身が SQLite でないと
+        // 識別子を読めず、古い写しを消さない（keep_skips_pruning_when_an_identity_is_unreadable）ので、
+        // SQLite のファイルにする
+        Connection::open(&future)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (x)")
+            .unwrap();
         let r = backup(&db, &path, &d, Some(1), None).unwrap();
         assert!(r.path.exists(), "今作った写しは残す");
-        assert_eq!(r.removed, vec![future.clone()]);
+        // 写しの置き場所は正規化した形（Windows では `\\?\` で始まる）で返るので、ファイル名で比べる
+        let names = |ps: &[PathBuf]| -> Vec<std::ffi::OsString> {
+            ps.iter()
+                .filter_map(|p| p.file_name().map(ToOwned::to_owned))
+                .collect()
+        };
+        assert_eq!(names(&r.removed), names(std::slice::from_ref(&future)));
         assert!(!future.exists());
         // 公開の途中で止まって残った確保（.reserve）は世代に数えず、正常な写しを消さない
         let stale = d.join("m.db.backup-30000101T000000000Z.bak.reserve");

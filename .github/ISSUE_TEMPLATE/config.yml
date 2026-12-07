@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 弱点（セキュリティの問題）を知らせる
+    url: https://github.com/n-takatsu/crypto-analyzer/security/advisories/new
+    about: 弱点は公開の Issue にせず、非公開の報告で知らせてください（SECURITY.md）。

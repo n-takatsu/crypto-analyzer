@@ -417,6 +417,8 @@ fn viewer_refuses_while_a_restore_is_pending() {
         .arg(&serve)
         .arg("--db")
         .arg(&path)
+        // Windows の Python は既定で cp932 で出すので、UTF-8 で出させて文面を比べる
+        .env("PYTHONUTF8", "1")
         .output()
         .expect("python3 を起動できません");
     assert_eq!(

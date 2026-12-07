@@ -516,6 +516,28 @@ fn same_condition_runs(conn: &Connection, id: i64) -> Result<Vec<i64>> {
     Ok(ids)
 }
 
+/// 実行結果の一覧の上に出す、バックテストの実行の件数と内訳（#101）。
+/// 一覧には親を持たない実行だけが出るので、比較などの中の実行（候補など）の件数も示す。
+fn runs_count_html(conn: &Connection) -> Result<String> {
+    let (total, top): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE parent_run_id IS NULL)
+         FROM runs WHERE mode = 'backtest'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let inner = total - top;
+    Ok(if total == 0 {
+        String::new()
+    } else if inner == 0 {
+        format!("<p>バックテストの実行は全 {total} 件です。</p>")
+    } else {
+        format!(
+            "<p>バックテストの実行は全 {total} 件です（この一覧に {top} 件、複数パターンの比較などの中に {inner} 件）。\
+             比較などの中の実行（候補）は、親の実行のページか、「同じ条件の実行」の欄から開きます。</p>"
+        )
+    })
+}
+
 /// 画面の入力から、`[strategy]` の表を作る（入れた項目だけを書く。値の確かめは設定の読み込みで行う）。
 /// 実行設定を作るのに要る欄のうち、空のもの（画面の欄の名前。戦略ごとに要る欄も含む）。
 /// 1 つずつ断らず、まとめて示すため。
@@ -879,6 +901,7 @@ impl App {
         let mut b = String::from(
             "<p>バックテストの実行結果です（新しい順）。番号を押すと、比較・リスクの表と推移のグラフを開きます。</p>",
         );
+        b.push_str(&runs_count_html(self.db.conn())?);
         b.push_str(&table);
         let mut nav = Vec::new();
         if page > 1 {
@@ -1720,6 +1743,28 @@ mod tests {
             .unwrap()
     }
 
+    /// バックテストの実行のうち、`cond` に当たるものの件数。
+    fn count_runs(conn: &Connection, cond: &str) -> i64 {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM runs WHERE mode = 'backtest' AND {cond}"),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// 件数の内訳は、実行がなければ出さず、比較などの中の実行がなければ全件数だけを出す（#101）。
+    #[test]
+    fn runs_count_shows_the_breakdown_only_when_needed() {
+        let mut e = env("bt-count");
+        assert_eq!(runs_count_html(e.app.db.conn()).unwrap(), "");
+        prepare(&mut e);
+        let id = start(&mut e.app, &["run.hold.toml"]);
+        assert_eq!(status(&e.app, id), "finished");
+        let html = runs_count_html(e.app.db.conn()).unwrap();
+        assert_eq!(html, "<p>バックテストの実行は全 1 件です。</p>");
+    }
+
     #[test]
     fn chart_ticks_are_round_numbers() {
         assert_eq!(nice_step(7_731.0), 10_000.0);
@@ -1862,6 +1907,18 @@ name = \"x\"
         let runs = String::from_utf8(get(&mut e.app, "runs").body).unwrap();
         assert!(runs.contains(&format!("run?id={parent}")), "{runs}");
         assert!(!runs.contains("古い実行"), "{runs}");
+        // 件数の内訳（親 1 件と候補 2 件、#101）
+        let (total, top) = (
+            count_runs(e.app.db.conn(), "1=1"),
+            count_runs(e.app.db.conn(), "parent_run_id IS NULL"),
+        );
+        assert_eq!(total - top, 2);
+        assert!(
+            runs.contains(&format!(
+                "全 {total} 件です（この一覧に {top} 件、複数パターンの比較などの中に 2 件）"
+            )),
+            "{runs}"
+        );
         let empty = String::from_utf8(get(&mut e.app, "runs?page=2").body).unwrap();
         assert!(empty.contains("このページに実行はありません"), "{empty}");
         assert!(empty.contains("新しい実行"), "{empty}");

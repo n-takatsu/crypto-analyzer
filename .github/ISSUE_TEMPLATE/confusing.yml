@@ -1,0 +1,22 @@
+name: 分かりにくかった所
+description: 画面の言葉・手順・文書で、迷った所や分からなかった所
+labels: ["ux"]
+body:
+  - type: input
+    id: where
+    attributes:
+      label: どこで
+      description: 画面の名前、文書の名前と節など
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 分かりにくかったこと
+      description: 何をしようとして、どこで迷ったか
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: こうなっていれば分かった（あれば）

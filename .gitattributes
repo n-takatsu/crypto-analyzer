@@ -1,0 +1,3 @@
+# どの OS で取得しても改行を LF にそろえる（#103）。
+# 試験が schema.sql などを読んで文字列を置き換えるため、Windows で CRLF になると一致しなくなる。
+* text=auto eol=lf

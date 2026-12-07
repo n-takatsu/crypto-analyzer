@@ -33,6 +33,7 @@ use rust_decimal::Decimal;
 #[derive(Parser)]
 #[command(
     name = "crypto-analyzer",
+    version,
     about = "暗号資産の売買戦略を検証するツール（投資助言ではありません）"
 )]
 struct Cli {
