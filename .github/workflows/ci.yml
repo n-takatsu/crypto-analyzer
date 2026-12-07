@@ -58,8 +58,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          dir=$(dirname "$(command -v python)")
-          cp "$dir/python.exe" "$dir/python3.exe"
+          if ! command -v python3 > /dev/null; then
+            dir=$(dirname "$(command -v python)")
+            cp "$dir/python.exe" "$dir/python3.exe"
+          fi
           python3 --version
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --no-fail-fast
