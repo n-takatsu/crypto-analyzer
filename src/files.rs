@@ -14,7 +14,7 @@ fn temp_beside(path: &Path) -> Result<PathBuf> {
     };
     let name = path
         .file_name()
-        .ok_or_else(|| Error::Invalid(format!("{} はファイル名ではありません", path.display())))?;
+        .ok_or_else(|| Error::Invalid(format!("{} はファイル名ではありません", path.shown())))?;
     Ok(dir.join(format!(
         ".{}.{}.tmp",
         name.to_string_lossy(),
@@ -23,7 +23,7 @@ fn temp_beside(path: &Path) -> Result<PathBuf> {
 }
 
 fn io_err(what: &str, path: &Path, e: std::io::Error) -> Error {
-    Error::Invalid(format!("{} を{what}: {e}", path.display()))
+    Error::Invalid(format!("{} を{what}: {e}", path.shown()))
 }
 
 /// 一時ファイルに書いて同期する。
@@ -62,9 +62,78 @@ pub fn publish_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     r
 }
 
+/// 利用者に見せる場所（`path.shown()`。`Path::display` の代わりに使う、#107）。
+///
+/// 場所を正規化すると、Windows では長いパスの形（`\\?\C:\…`・`\\?\UNC\server\share\…`）で返る。
+/// ロックや同じファイルかの判定にはその形のまま使い、見せるときだけふだんの形（`C:\…`・`\\server\share\…`）に戻す。
+pub trait ShowPath {
+    fn shown(&self) -> Shown<'_>;
+}
+
+impl ShowPath for Path {
+    fn shown(&self) -> Shown<'_> {
+        Shown(self)
+    }
+}
+
+/// [`ShowPath::shown`] の表示。
+pub struct Shown<'a>(&'a Path);
+
+impl std::fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = self.0.to_string_lossy();
+        if cfg!(windows) {
+            f.write_str(&plain_windows_path(&s))
+        } else {
+            f.write_str(&s)
+        }
+    }
+}
+
+/// Windows の長いパスの形を、ふだんの形に戻す（ドライブ文字の場所と UNC の場所だけ。ほかはそのまま）。
+fn plain_windows_path(s: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}").into();
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return rest.into();
+        }
+    }
+    s.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 長いパスの形は、ドライブ文字と UNC の場所だけ、ふだんの形に戻す（#107）。
+    #[test]
+    fn plain_windows_path_drops_the_verbatim_prefix() {
+        assert_eq!(
+            plain_windows_path(r"\\?\C:\Users\a\m.db.bak"),
+            r"C:\Users\a\m.db.bak"
+        );
+        assert_eq!(
+            plain_windows_path(r"\\?\UNC\nas\share\m.db"),
+            r"\\nas\share\m.db"
+        );
+        // ふだんの形・ほかの長いパスの形（ボリュームの GUID など）・Unix の場所はそのまま
+        for s in [
+            r"C:\Users\a\m.db",
+            r"\\nas\share\m.db",
+            r"\\?\Volume{0b1c}\m.db",
+            r"\\?\C:",
+            "/home/a/m.db",
+        ] {
+            assert_eq!(plain_windows_path(s), s);
+        }
+        let p = Path::new("data").join("m.db");
+        #[allow(clippy::disallowed_methods)]
+        let display = p.display().to_string();
+        assert_eq!(p.shown().to_string(), display);
+    }
 
     #[test]
     fn publish_does_not_overwrite_and_replace_does() {

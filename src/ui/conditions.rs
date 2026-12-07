@@ -3,6 +3,7 @@
 //! 画面から行う処理は、コマンドと同じ lib の関数を通す（`catalog::sync`・`catalog::import`・
 //! `catalog::gaps`・`market_data::fetch_and_store`・`setup`）。画面のために処理を二重に持たない。
 
+use crate::files::ShowPath as _;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -162,7 +163,7 @@ fn table(head: &[&str], rows: &[Vec<String>]) -> String {
 
 /// セットアップで作ったファイルの一覧（どこに何を作ったかを、結果の中で目立つように示す）。
 fn created_files_html(paths: &[&std::path::Path]) -> String {
-    let lines: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    let lines: Vec<String> = paths.iter().map(|p| p.shown().to_string()).collect();
     format!(
         "<h2>作ったファイル</h2>{}<p class=\"note\">いらなくなったファイルは消してかまいません（記録した実行の結果はデータベースに残ります）。</p>",
         ul(&lines)
@@ -576,7 +577,7 @@ impl App {
                 words::strategy_name("momentum_rotation"),
                 words::strategy_name("mean_reversion"),
                 self.link("try"),
-                esc(&self.out_dir.display().to_string()),
+                esc(&self.out_dir.shown().to_string()),
                 esc(&default_name),
                 esc(&format!("{stem}.momentum.toml")),
                 esc(&format!("{stem}.mean_reversion.toml")),
@@ -968,7 +969,7 @@ impl App {
         let _ = write!(
             b,
             "<p>実行設定 {} を作りました（戦略は「{} のバイ・アンド・ホールド」、比較基準は {}）。<a href=\"{}\">バックテストのページ</a>で選んで実行できます（コマンドなら <code>crypto-analyzer --db {} backtest --config {}</code>）。</p>",
-            esc(&out.display().to_string()),
+            esc(&out.shown().to_string()),
             esc(plan.hold_asset()),
             esc(&benchmarks.join("・")),
             self.link("backtest"),

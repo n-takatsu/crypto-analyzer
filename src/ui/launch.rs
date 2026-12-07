@@ -7,6 +7,7 @@
 //! - [`running_url`] — 同じデータベースの操作画面がもう動いていれば、その URL（2 つ目は起動しない）。
 //! - [`open_browser`]・[`show_error`] — ブラウザで開く・コンソールのないアプリでエラーを知らせる。
 
+use crate::files::ShowPath as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -48,7 +49,7 @@ pub fn open(db_path: &Path, port: u16, viewer_port: u16) -> Result<Launched> {
     let app = App::new(
         db,
         canonical,
-        db_path.display().to_string(),
+        db_path.shown().to_string(),
         port,
         viewer_port,
     )?;
@@ -121,7 +122,7 @@ fn choose_dir(
             path: l.join(APP_DIR_NAME),
             notice: Some(format!(
                 "ドキュメント（{}）は OneDrive で同期されているため、データベースはこちらに置きました。同期のフォルダーでは、データベース（SQLite）が壊れることがあります。",
-                d.display()
+                d.shown()
             )),
         }),
         (None, Some(l)) => Ok(AppDir {

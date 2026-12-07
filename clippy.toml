@@ -1,0 +1,4 @@
+# 利用者に見せる場所は crate::files::ShowPath の .shown() で表示する（Windows で長いパスの形を見せない、#107）
+disallowed-methods = [
+    { path = "std::path::Path::display", reason = "場所を見せるときは files::ShowPath の .shown() を使う（Windows で長いパスの形を見せないため、#107）" },
+]
