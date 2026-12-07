@@ -8,14 +8,22 @@
 ## クイックスタート
 
 ブラウザの操作画面で、最初の比較を見るまでの手順です。API キーは要りません。
-[Rust](https://www.rust-lang.org/tools/install)（1.85 以上）を入れておきます。
 
-**1. 起動する**（リポジトリの最上位で）
+**1. 実行ファイルを取得して起動する**
+
+[リリース](https://github.com/n-takatsu/crypto-analyzer/releases)の最新版から、Windows は `…-x86_64-pc-windows-msvc.zip`、Linux（x86_64）は `…-x86_64-unknown-linux-musl.tar.gz` を取得して展開し、展開したフォルダーで起動します。リポジトリは非公開なので、取得できるのは招待された人だけです。
+
+```powershell
+.\crypto-analyzer.exe ui
+```
 
 ```bash
-cargo build --release
-target/release/crypto-analyzer ui
+./crypto-analyzer ui
 ```
+
+- データベースは、起動したフォルダーの `data/crypto-analyzer.db` に作ります。
+- Windows で「Windows によって PC が保護されました」と出ることがあります。そのときは「詳細情報」→「実行」で起動します（実行ファイルに署名をしていないため）。
+- 自分でビルドするときは、[Rust](https://www.rust-lang.org/tools/install)（1.85 以上）を入れ、リポジトリの最上位で `cargo build --release` の後に `target/release/crypto-analyzer ui` を実行します。
 
 **2. 表示された URL をブラウザで開く**
 
@@ -45,7 +53,7 @@ target/release/crypto-analyzer ui
 
 ## はじめかた（コマンドで行う）
 
-操作画面を使わずに、コマンドで最初のバックテストを動かす手順です。
+操作画面を使わずに、コマンドで最初のバックテストを動かす手順です。リリースの実行ファイルを使うときは、`target/release/crypto-analyzer` を展開したフォルダーの `./crypto-analyzer`（Windows は `.\crypto-analyzer.exe`）に読み替えます。
 
 ```bash
 cargo build --release

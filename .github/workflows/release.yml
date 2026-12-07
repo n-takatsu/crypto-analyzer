@@ -1,0 +1,116 @@
+# ビルド済みの実行ファイルをリリースに置く（#53）。
+#
+# - タグ v<版>（Cargo.toml の version と同じ。例: v0.1.0）を push すると、Windows・Linux（x86_64）向けに
+#   ビルドし、同じ名前のリリースを作って置く。
+# - このファイルを変える PR では、ビルドと起動の確認だけを行う（リリースは作らない）。
+# - API キー・秘密情報は使わない（使うのは GitHub が渡す GITHUB_TOKEN だけ）。
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: crypto-analyzer.exe
+          - os: ubuntu-latest
+            # musl で静的にリンクし、glibc の版に左右されないようにする
+            target: x86_64-unknown-linux-musl
+            exe: crypto-analyzer
+    env:
+      # 実行の記録（runs.code_version）に残すコミット。改行の変換などで -dirty にならないよう明示する
+      CRYPTO_ANALYZER_GIT_HASH: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: タグと Cargo.toml の版が同じか確かめる
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "タグ ${GITHUB_REF_NAME} と Cargo.toml の版 ${version} が違います" >&2
+            exit 1
+          fi
+
+      - name: Rust を用意する
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+
+      - name: musl のツールを入れる
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: ビルドする
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: 起動を確かめる（データベースを作って開く）
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          "$bin" --help > /dev/null
+          "$bin" --db "$RUNNER_TEMP/check.db" db init
+
+      - name: まとめる
+        id: pack
+        shell: bash
+        run: |
+          name="crypto-analyzer-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" README.md "dist/$name/"
+          cp -r examples "dist/$name/"
+          cd dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+            echo "file=dist/$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            tar czf "$name.tar.gz" "$name"
+            echo "file=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ steps.pack.outputs.file }}
+          retention-days: 7
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: チェックサムを作る
+        run: cd dist && sha256sum * > SHA256SUMS.txt
+
+      - name: リリースを作って置く
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --notes "Windows は .zip、Linux（x86_64、静的リンク）は .tar.gz です。取得と起動の手順は README の「クイックスタート」を参照してください。本ツールは投資助言を行いません。"

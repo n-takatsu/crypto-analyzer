@@ -12,6 +12,7 @@
 - [復元が途中で止まったとき](#復元が途中で止まったとき)
 - [復元と状態ファイル](#復元と状態ファイル)
 - [定期的なバックアップ](#定期的なバックアップ)
+- [リリースを作る（管理する人向け）](#リリースを作る管理する人向け)
 
 ## デモ運用
 
@@ -170,3 +171,26 @@ target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-n<番
 ```cron
 17 4 * * * /opt/crypto-analyzer/crypto-analyzer --db /var/lib/crypto-analyzer/crypto-analyzer.db db backup --to /var/backups/crypto-analyzer --keep 14 --state-file /var/lib/crypto-analyzer/paper.state >> /var/log/crypto-analyzer/backup.log 2>&1
 ```
+
+## リリースを作る（管理する人向け）
+
+ビルド済みの実行ファイルは、タグを push すると GitHub Actions（`.github/workflows/release.yml`）がビルドしてリリースに置きます（#53）。
+
+1. `main` に取り込む内容を決め、`Cargo.toml` の `version` を上げる（`develop` で PR にして、`main` へ取り込む）。
+2. `main` の取り込んだコミットに、`v` を付けた同じ版のタグを付けて push する。
+
+   ```bash
+   git switch main
+   git pull --ff-only
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+3. Actions の `release` が、Windows（`x86_64-pc-windows-msvc`、.zip）と Linux（`x86_64-unknown-linux-musl`、静的リンク、.tar.gz）向けにビルドし、`--help` と `db init` で起動を確かめてから、タグと同じ名前のリリースを作って置く（`SHA256SUMS.txt` も置く）。
+
+- タグと `Cargo.toml` の版が違うと、ビルドの前に止まる。
+- 中身は実行ファイル・`README.md`・`examples/`。閲覧ツール（Datasette）は Python で入れるので含めない（docs/viewer.md）。
+- 実行の記録（`runs.code_version`）には、タグのコミットを残す。
+- 実行ファイルには署名をしていない。Windows では、初めて起動するときに SmartScreen の確認が出ることがある。
+- リポジトリは非公開なので、リリースを取得できるのは招待された人だけ。非公開のリポジトリの Actions は、使った時間が GitHub の無料枠（Windows は 2 倍で数える）から引かれる。
+- `.github/workflows/release.yml` を変える PR では、リリースは作らずに、ビルドと起動の確認だけを行う。
