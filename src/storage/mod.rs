@@ -400,7 +400,7 @@ fn backup_before_migration(
                 copied.map_or("なし".into(), |v| v.to_string())
             )));
         }
-        std::fs::File::open(&partial)?.sync_all()?;
+        crate::daemon::sync_file(&partial)?;
         // 同じ名前があれば置き換えない（ハードリンクは同じ名前があれば失敗する）
         std::fs::hard_link(&partial, &backup)
             .or_else(|_| {

@@ -451,6 +451,18 @@ pub fn create_dir_all_synced(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 書き終えたファイルの中身をディスクに同期する。
+/// Windows では、書き込みの権限で開かないと同期（FlushFileBuffers）がアクセス拒否になるため、書き込みで開く
+/// （中身は変えない）。Unix では読み取りで開く（読み取り専用のファイルも同期できる）。
+pub fn sync_file(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let f = std::fs::OpenOptions::new().write(true).open(path)?;
+    #[cfg(not(windows))]
+    let f = File::open(path)?;
+    f.sync_all()?;
+    Ok(())
+}
+
 /// ディレクトリの内容（名前の付け替え）をディスクに同期する（Unix。ほかでは何もしない）。
 pub fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]

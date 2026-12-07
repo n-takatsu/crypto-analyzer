@@ -1,0 +1,65 @@
+# PR と develop・main への取り込みで、書式・静的検査・試験を確かめる（#103）。
+#
+# - Linux と Windows の両方で試験を流す（データベースのファイル操作は OS ごとに違うため）。
+# - 閲覧ツールの試験（tests/viewer.rs）は python3 で viewer/serve.py を動かす（Datasette は入れない）。
+# - API キー・秘密情報は使わない。
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # 実行の記録（runs.code_version）に残すコミット。改行の変換などで -dirty にならないよう明示する
+  CRYPTO_ANALYZER_GIT_HASH: ${{ github.sha }}
+
+jobs:
+  lint:
+    name: fmt・clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust を用意する
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust を用意する
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: python3 の名前で呼べるようにする（Windows）
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          dir=$(dirname "$(command -v python)")
+          cp "$dir/python.exe" "$dir/python3.exe"
+          python3 --version
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --no-fail-fast

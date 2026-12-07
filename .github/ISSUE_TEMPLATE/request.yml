@@ -1,0 +1,18 @@
+name: 要望
+description: 足してほしい機能・変えてほしい動き
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: やりたいこと
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: なぜ必要か（あれば）
+  - type: markdown
+    attributes:
+      value: |
+        本ツールは投資助言を行いません。特定の銘柄や戦略を推奨する機能は足しません。

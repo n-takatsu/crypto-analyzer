@@ -13,6 +13,7 @@
 - [復元と状態ファイル](#復元と状態ファイル)
 - [定期的なバックアップ](#定期的なバックアップ)
 - [リリースを作る（管理する人向け）](#リリースを作る管理する人向け)
+- [リポジトリの公開と、公開したあとの設定（管理する人向け）](#リポジトリの公開と公開したあとの設定管理する人向け)
 
 ## デモ運用
 
@@ -192,7 +193,31 @@ target/release/crypto-analyzer db restore backup/crypto-analyzer.db.backup-n<番
 - 中身は実行ファイル・`README.md`・`examples/`・ライセンス（`LICENSE-MIT`・`LICENSE-APACHE`・`THIRD_PARTY_LICENSES.txt`）。インストーラにも、ライセンスの三つを入れる。閲覧ツール（Datasette）は Python で入れるので含めない（docs/viewer.md）。
 - 実行の記録（`runs.code_version`）には、タグのコミットを残す。
 - 実行ファイルには署名をしていない。Windows では、初めて起動するときに SmartScreen の確認が出ることがある。
-- リポジトリは非公開なので、リリースを取得できるのは招待された人だけ。非公開のリポジトリの Actions は、使った時間が GitHub の無料枠（Windows は 2 倍で数える）から引かれる。
+- リリースは誰でも取得できる（公開のリポジトリ、#103）。
 - `THIRD_PARTY_LICENSES.txt`（外部の部品のライセンスの一覧）は、ビルドのたびに cargo-about で作る（`about.toml`・`about.hbs`、#98）。`about.toml` の許すライセンスにない部品が入ると、ここで止まる。そのときは、その部品のライセンスで実行ファイルを配ってよいかを確かめ、よければ `about.toml` に足す（ソースの公開を求める GPL などは足さず、部品を替える）。
 - `.github/workflows/release.yml`・`installer/`・`about.toml`・`about.hbs`・`Cargo.lock` を変える PR では、リリースは作らずに、ビルドと起動の確認（とインストーラの作成）だけを行う。
 - インストーラの `AppId` は変えない（変えると、別のアプリとして入り、前の版のアンインストールの登録が残る）。
+
+## リポジトリの公開と、公開したあとの設定（管理する人向け）
+
+一般の人に試してもらい、コードも見てもらうため、リポジトリを公開する（#103）。
+
+公開の前に確かめること:
+
+- 履歴（すべてのブランチ・タグ）に、API キー・トークン・秘密鍵・ウォレットアドレス・データベースや設定ファイルがないこと。
+- コミットの作成者のメールアドレスは公開される。GitHub の「Settings → Emails」で「Keep my email addresses private」を有効にすると、それ以降に GitHub の画面で作るコミットは noreply のアドレスになる（すでにあるコミットは変わらない）。
+- Issue・PR の本文やコメントに、手元のフォルダーの場所・操作画面の URL（合言葉）・個人の情報を書いていないこと。
+
+公開は「Settings → General → Danger Zone → Change repository visibility」で行う（取り消しはできるが、公開していた間に取得された内容は戻らない）。
+
+公開したあとに設定すること:
+
+1. ブランチを守る（「Settings → Rules → Rulesets」）。`main` と `develop` に対して:
+   - 直接の push と強制 push・削除を禁止し、PR を必須にする。
+   - CI（`.github/workflows/ci.yml`）の `fmt・clippy`・`test (ubuntu-latest)`・`test (windows-latest)` の成功を必須にする。
+2. 弱点の非公開の報告を受けられるようにする（「Settings → Code security → Private vulnerability reporting」を有効にする。SECURITY.md の案内先）。
+3. 初めての人の PR で Actions を動かす前に承認を求める（「Settings → Actions → General → Fork pull request workflows」。既定のままでよい）。
+4. 必要なら Discussions を有効にする（質問や雑談を Issue と分けたいとき）。
+
+- 公開のリポジトリでは、Actions（CI・リリース）は無料で使える。
+- 意見は Issue のひな形（不具合・分かりにくかった所・要望）で受ける。ラベルは `bug`・`ux`・`enhancement`。
