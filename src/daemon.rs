@@ -8,6 +8,7 @@
 //!
 //! ロックファイルと状態ファイルには実行 ID 以外を書かない（秘密情報を置かない）。
 
+use crate::files::ShowPath as _;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
@@ -134,7 +135,7 @@ fn canonical_path_inner(path: &Path, depth: usize) -> Result<PathBuf> {
         if depth >= 40 {
             return Err(Error::Invalid(format!(
                 "シンボリックリンクをたどりきれません: {}",
-                path.display()
+                path.shown()
             )));
         }
         let target = std::fs::read_link(path)?;
@@ -154,7 +155,7 @@ fn canonical_path_inner(path: &Path, depth: usize) -> Result<PathBuf> {
     };
     let name = path
         .file_name()
-        .ok_or_else(|| Error::Invalid(format!("ファイル名がありません: {}", path.display())))?;
+        .ok_or_else(|| Error::Invalid(format!("ファイル名がありません: {}", path.shown())))?;
     Ok(parent.join(name))
 }
 
@@ -174,7 +175,7 @@ pub fn lock_run(db: &Path, run_id: i64) -> Result<FileLock> {
     try_lock_exclusive(&path)?.ok_or_else(|| {
         Error::Invalid(format!(
             "実行 {run_id} は別のプロセスで動いています（{} がロックされています）",
-            path.display()
+            path.shown()
         ))
     })
 }
@@ -319,7 +320,7 @@ impl StateFile {
         {
             return Err(Error::Invalid(format!(
                 "状態ファイル {} は別のデータベース（識別子 {theirs}）の実行 {id} を指しています。このデータベースの識別子は {mine} です（--db と --state-file の組み合わせを確かめてください）",
-                self.path.display()
+                self.path.shown()
             )));
         }
         Ok(Some(id))
@@ -334,7 +335,7 @@ impl StateFile {
             Ok(s) => parse_state(&s).map(Some).ok_or_else(|| {
                 Error::Invalid(format!(
                     "状態ファイル {} の内容（実行 ID）を読めません",
-                    self.path.display()
+                    self.path.shown()
                 ))
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -352,8 +353,8 @@ impl StateFile {
         let lock = try_lock_exclusive(&path)?.ok_or_else(|| {
             Error::Invalid(format!(
                 "状態ファイル {} は別のプロセスが使っています（{} がロックされています）",
-                self.path.display(),
-                path.display()
+                self.path.shown(),
+                path.shown()
             ))
         })?;
         // 複製が別のスレッドで先に別の場所に固定していたら、ロックと書き込み先がずれるので渡さない
@@ -361,8 +362,8 @@ impl StateFile {
         if *fixed != target {
             return Err(Error::Invalid(format!(
                 "状態ファイル {} は別の場所（{}）に固定されています（ロックの間にリンクが付け替えられた可能性があります）",
-                self.path.display(),
-                fixed.display()
+                self.path.shown(),
+                fixed.shown()
             )));
         }
         Ok(lock)
@@ -519,13 +520,13 @@ pub fn plan_start(conn: &Connection, state: &StateFile) -> Result<StartPlan> {
     let Some((mode, status, in_set)) = row else {
         return Err(Error::Invalid(format!(
             "状態ファイル {} の実行 {run_id} がデータベースにありません（別のデータベースを指していないか確かめ、不要なら状態ファイルを消してください）",
-            state.path().display()
+            state.path().shown()
         )));
     };
     if mode != "paper" {
         return Err(Error::Invalid(format!(
             "状態ファイル {} の実行 {run_id} はデモの実行ではありません",
-            state.path().display()
+            state.path().shown()
         )));
     }
     // 複数候補・総当たりの親や候補の実行は、その束ねる処理が動かすもので、状態ファイルでは扱わない
@@ -533,7 +534,7 @@ pub fn plan_start(conn: &Connection, state: &StateFile) -> Result<StartPlan> {
     if in_set {
         return Err(Error::Invalid(format!(
             "状態ファイル {} の実行 {run_id} は複数候補（または総当たり）の親か候補の実行のため、状態ファイルでは扱えません（状態ファイルを消してから起動してください）",
-            state.path().display()
+            state.path().shown()
         )));
     }
     if status == "finished" {
@@ -563,7 +564,7 @@ pub fn plan_start(conn: &Connection, state: &StateFile) -> Result<StartPlan> {
     if recorded {
         return Err(Error::Invalid(format!(
             "状態ファイル {} の実行 {run_id} は判断を記録していますが、再開に使う状態の写しがありません（写しを保存しない版で記録した実行の可能性があります）。続けられないため、新しく始めるなら状態ファイルを消してから起動してください",
-            state.path().display()
+            state.path().shown()
         )));
     }
     Ok(StartPlan::Abandon {

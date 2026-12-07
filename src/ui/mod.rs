@@ -13,6 +13,7 @@
 //! HTTP の待ち受けは `tiny_http`（同期の小さなクレート。非同期ランタイムを入れない、§11）。
 //! 要求は 1 つずつ順に処理する。バックテストだけは別のスレッドで動かす（[`backtest`]、#57）。
 
+use crate::files::ShowPath as _;
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -144,7 +145,7 @@ impl Response {
 
 /// 版が合わないときの案内（版によって分ける、architecture.md §10.1・§10.5）。
 pub fn mismatch_guidance(m: SchemaMismatch, db: &Path) -> String {
-    let db = db.display();
+    let db = db.shown();
     match m {
         SchemaMismatch::Old { found, latest } => format!(
             "データベース {db} のスキーマ（v{found}）は、このプログラム（v{latest}）より古い版です。操作画面は移行しません。\
