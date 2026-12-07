@@ -1965,30 +1965,20 @@ fn same_target(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 /// 操作画面を開き、Ctrl+C まで要求を処理する（#55）。
 fn run_ui(db_path: &std::path::Path, port: u16, viewer_port: u16) -> Result<()> {
-    use crypto_analyzer::ui;
-    let canonical = daemon::canonical_path(db_path)?;
-    let existed = db_path.exists();
-    // 移行しない開き方で開く（なければ新規作成として作る）
-    let db = match Db::open_without_migration(db_path)? {
-        Ok(db) => db,
-        Err(m) => bail!("{}", ui::mismatch_guidance(m, db_path)),
-    };
-    if !existed {
+    use crypto_analyzer::ui::{self, launch};
+    // 移行しない開き方で開き（なければ新規作成として作る）、待ち受けを始める（アプリと同じ処理、#96）
+    let launch::Launched {
+        app,
+        server,
+        url,
+        url_file,
+        created,
+    } = launch::open(db_path, port, viewer_port)?;
+    if created {
         println!("データベース {} を新しく作りました", db_path.display());
     }
-    let server = ui::bind(port)?;
-    let port = ui::bound_port(&server)?;
-    let mut app = ui::App::new(
-        db,
-        canonical,
-        db_path.display().to_string(),
-        port,
-        viewer_port,
-    )?;
-    let url = app.url();
-    let url_file = ui::UrlFile::write(&ui::url_file_path(db_path, port), &url)
-        .context("合言葉つきの URL のファイルを書けません")?;
     let stop = Arc::new(AtomicBool::new(false));
+    let mut app = app.with_quit(stop.clone());
     {
         let stop = stop.clone();
         ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst))
@@ -2001,7 +1991,7 @@ fn run_ui(db_path: &std::path::Path, port: u16, viewer_port: u16) -> Result<()> 
         "この URL は {} にも書きました（持ち主だけが読めるファイル。終了すると消します）。URL を人に渡さないでください。",
         url_file.path().display()
     );
-    println!("Ctrl+C で止めます。");
+    println!("Ctrl+C か、画面の上の帯の「終了」で止めます。");
     // 知らせを作れなくても、起動は続ける
     match app.interrupted_notice() {
         Ok(Some(n)) => println!("{n}"),

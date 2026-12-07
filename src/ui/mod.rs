@@ -16,6 +16,7 @@
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ use crate::{Error, Result};
 
 mod backtest;
 mod conditions;
+pub mod launch;
 mod refill;
 mod search;
 mod trial;
@@ -297,6 +299,10 @@ pub struct App {
     out_dir: PathBuf,
     /// 動かしているバックテスト（#57。別のスレッドが進み具合を書く）
     job: backtest::JobSlot,
+    /// 画面の「終了」で立てる旗（[`serve`] の `stop`。渡したときだけ「終了」を出す、#96）
+    quit: Option<Arc<AtomicBool>>,
+    /// ホームに出す知らせ（アプリがデータの置き場所を変えたときなど）
+    notice: Option<String>,
 }
 
 impl App {
@@ -319,7 +325,21 @@ impl App {
             public: Box::new(RealPublic),
             out_dir: std::env::current_dir()?,
             job: Default::default(),
+            quit: None,
+            notice: None,
         })
+    }
+
+    /// 画面の上の帯に「終了」を出し、押されたら `stop` を立てる（#96）。
+    pub fn with_quit(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.quit = Some(stop);
+        self
+    }
+
+    /// ホームの先頭に知らせを出す。
+    pub fn with_notice(mut self, notice: Option<String>) -> Self {
+        self.notice = notice;
+        self
     }
 
     /// 公開 API を差し替える（テスト用）。
@@ -423,6 +443,9 @@ impl App {
 
     /// 書き込みの処理。結果のページを返す（ブラウザは同じ要求を自動では送り直さない）。
     fn post(&mut self, path: &str, form: &Form) -> Response {
+        if path == "quit" {
+            return self.post_quit();
+        }
         if backtest::WRITES.contains(&path) && self.backtest_running() {
             return Response::html(
                 400,
@@ -523,6 +546,31 @@ impl App {
         )
     }
 
+    /// 「終了」: 待ち受けを止める（バックテストが動いている間は、中断にしないよう断る、#96）。
+    fn post_quit(&mut self) -> Response {
+        let Some(stop) = self.quit.clone() else {
+            return self.not_found();
+        };
+        if self.backtest_running() {
+            return Response::html(
+                400,
+                self.page(
+                    "終了できませんでした",
+                    &format!(
+                        "<p>バックテストを動かしています。今終了すると、その実行は「中断」になります。終わってから、もう一度「終了」を押してください。</p><p><a href=\"{}\">実行結果</a></p>",
+                        self.link("runs")
+                    ),
+                ),
+            );
+        }
+        stop.store(true, Ordering::SeqCst);
+        // 止めた後はリンクが使えないので、帯のない短いページを返す
+        Response::html(
+            200,
+            "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"same-origin\"><title>終了しました — crypto-analyzer</title></head><body style=\"font-family: system-ui, sans-serif; margin: 2rem;\"><h1>操作画面を終了しました</h1><p>このタブは閉じてかまいません。もう一度使うときは、スタートメニューの crypto-analyzer から（コマンドなら <code>ui</code> で）起動します。</p></body></html>".to_string(),
+        )
+    }
+
     /// 画面の枠。リンクとフォームの送り先は、すべて合言葉のパスの下に置く。
     fn page(&self, title: &str, body: &str) -> String {
         self.page_with(title, body, None)
@@ -533,6 +581,14 @@ impl App {
         let refresh = refresh
             .map(|s| format!("<meta http-equiv=\"refresh\" content=\"{s}\">\n"))
             .unwrap_or_default();
+        let quit = if self.quit.is_some() {
+            format!(
+                "<span class=\"quit\">{}</span>",
+                self.form("quit", "", "終了")
+            )
+        } else {
+            String::new()
+        };
         format!(
             r#"<!doctype html>
 <html lang="ja">
@@ -545,6 +601,8 @@ impl App {
 body {{ font-family: system-ui, sans-serif; margin: 0; color: #1d232a; background: #f7f8fa; }}
 header {{ background: #1d3557; color: #fff; padding: 0.6rem 1rem; display: flex; gap: 1.2rem; align-items: baseline; flex-wrap: wrap; }}
 header a {{ color: #fff; }}
+header .quit {{ margin-left: auto; }}
+header .quit form {{ display: inline; border: 0; padding: 0; margin: 0; background: none; }}
 main {{ padding: 1rem; max-width: 100rem; }}
 table {{ border-collapse: collapse; background: #fff; }}
 th, td {{ border: 1px solid #d0d5dc; padding: 0.3rem 0.6rem; text-align: left; vertical-align: top; }}
@@ -575,7 +633,7 @@ legend {{ font-weight: bold; }}
 </style>
 </head>
 <body>
-<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/try">試算</a><a href="/{token}/search">パラメータを探す</a><a href="/{token}/backtest">バックテスト</a><a href="/{token}/runs">実行結果</a><a href="/{token}/export">条件ファイルに書き出す</a></header>
+<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/try">試算</a><a href="/{token}/search">パラメータを探す</a><a href="/{token}/backtest">バックテスト</a><a href="/{token}/runs">実行結果</a><a href="/{token}/export">条件ファイルに書き出す</a>{quit}</header>
 <main>
 <h1>{title}</h1>
 {body}
@@ -592,6 +650,9 @@ legend {{ font-weight: bold; }}
         let conn = self.db.conn();
         let mut b = String::new();
         let version = self.db.schema_version()?.unwrap_or(0);
+        if let Some(n) = &self.notice {
+            let _ = write!(b, "<p class=\"files-notice\">{}</p>", esc(n));
+        }
         let _ = write!(
             b,
             "<h2>データベース</h2><p>{}（スキーマ v{version}）</p>",
@@ -966,6 +1027,49 @@ mod tests {
         });
         assert_eq!(r.status, 404);
         assert!(r.body.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 「終了」は、旗を渡したときだけ出し、押すと旗を立てる（#96）。
+    #[test]
+    fn quit_button_stops_only_when_enabled() {
+        let (a, dir) = app("quit");
+        let quit = |a: &mut App| {
+            let body = format!("csrf={}", a.csrf);
+            a.handle(&Request {
+                method: "POST",
+                url: &format!("/{}/quit", a.token),
+                host: Some("localhost:8765"),
+                origin: Some("http://localhost:8765"),
+                body: body.as_bytes(),
+            })
+        };
+        // 旗がなければ、帯に出さず、送っても何もしない
+        let mut a = a;
+        let home = String::from_utf8(
+            a.handle(&get(&format!("/{}/", a.token), "localhost:8765"))
+                .body,
+        )
+        .unwrap();
+        assert!(!home.contains("/quit"), "{home}");
+        assert_eq!(quit(&mut a).status, 404);
+        // 旗を渡すと、帯に「終了」を出し、押すと旗を立てる
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut a = a
+            .with_quit(stop.clone())
+            .with_notice(Some("置き場所を変えました".into()));
+        let home = String::from_utf8(
+            a.handle(&get(&format!("/{}/", a.token), "localhost:8765"))
+                .body,
+        )
+        .unwrap();
+        assert!(home.contains(&format!("/{}/quit", a.token)), "{home}");
+        assert!(home.contains("置き場所を変えました"), "{home}");
+        assert!(!stop.load(Ordering::SeqCst));
+        let r = quit(&mut a);
+        assert_eq!(r.status, 200);
+        assert!(String::from_utf8(r.body).unwrap().contains("終了しました"));
+        assert!(stop.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(dir);
     }
 
