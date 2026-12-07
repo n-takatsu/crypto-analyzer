@@ -58,3 +58,5 @@ __pycache__/
 
 # インストーラ・リリースのまとめの出力先（installer/crypto-analyzer.iss、.github/workflows/release.yml、#96）
 /dist/
+# 外部の部品のライセンスの一覧（リリースのワークフローで作る、about.toml、#98）
+/THIRD_PARTY_LICENSES.txt

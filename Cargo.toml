@@ -3,6 +3,7 @@ name = "crypto-analyzer"
 version = "0.1.0"
 edition = "2024"
 description = "暗号資産の売買戦略をバックテスト・デモ運用で検証するツール（bitbank 対応）"
+license = "MIT OR Apache-2.0"
 publish = false
 # `cargo run` で動かすのはコマンド（アプリの入り口 crypto-analyzer-app は --bin で選ぶ、#96）
 default-run = "crypto-analyzer"
