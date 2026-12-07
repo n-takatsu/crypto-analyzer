@@ -200,6 +200,26 @@ pub(super) fn config_file_name(name: &str) -> Result<&str> {
     }
 }
 
+/// 手数料の行がない期間に仮の率を当てた結果の HTML（当てたものがなければ当てなかった理由だけ。何もなければ空）。
+fn assumed_fees_html(results: &[(&str, &str, sync::AssumedFee)]) -> String {
+    let (done, skipped): (Vec<_>, Vec<_>) = results.iter().partition(|(_, _, a)| a.result.is_ok());
+    let lines = |v: &[&(&str, &str, sync::AssumedFee)]| -> Vec<String> {
+        v.iter().map(|(ex, p, a)| a.line(ex, p)).collect()
+    };
+    let mut b = String::new();
+    if !done.is_empty() {
+        let _ = write!(
+            b,
+            "{}<p class=\"note\">当てた期間は「確かめていない期間」として記録しました。バックテスト・試算はできますが、結果には警告が出続けます。取引所の公式のお知らせで確かめた率が分かったら、手数料の画面の「手数料の行を足す」で、同じ適用開始の行を直してください。</p>",
+            ul(&lines(&done))
+        );
+    }
+    if !skipped.is_empty() {
+        b.push_str(&ul(&lines(&skipped)));
+    }
+    b
+}
+
 /// 手数料の行がない期間（取引所, ペア, 期間の一覧）。
 type FeeGaps = (String, String, Vec<(Timestamp, Timestamp)>);
 
@@ -739,7 +759,6 @@ impl App {
         )]))
     }
 
-    /// 手数料の行を足す（条件ファイルの `[[fee_schedules]]` を取り込むのと同じ）。
     /// 手数料の行がない期間（取引所, ペア, 期間）。各ペアの最も古いローソク足から今まで（`catalog gaps` と同じ範囲）。
     fn missing_fee_gaps(
         &self,
@@ -786,34 +805,16 @@ impl App {
         }
         let conn = self.db.conn();
         let at = now();
-        let (mut done, mut skipped) = (Vec::new(), Vec::new());
-        for (ex, p, gaps) in &missing {
-            for (from, to) in gaps {
-                let span = format!("{}〜{}", from.to_jst_date(), to.to_jst_date());
-                match sync::assume_fee_for_gap(conn, ex, p, *from, *to, at) {
-                    Ok((m, t)) => done.push(format!(
-                        "{ex} {p}: {span} に maker {}・taker {} を仮に当てました",
-                        fmt_dec(m),
-                        fmt_dec(t)
-                    )),
-                    Err(e) => skipped.push(format!("{ex} {p}: {span} は当てませんでした（{e}）")),
-                }
+        let mut results = Vec::new();
+        for (ex, p, _) in &missing {
+            for a in sync::assume_fees_for_missing(conn, ex, p, at)? {
+                results.push((ex.as_str(), p.as_str(), a));
             }
         }
-        let mut b = String::new();
-        if !done.is_empty() {
-            let _ = write!(
-                b,
-                "{}<p class=\"note\">当てた期間は「確かめていない期間」として記録しました。バックテスト・試算はできますが、結果には警告が出続けます。取引所の公式のお知らせで確かめた率が分かったら、「手数料の行を足す」で、同じ適用開始の行を直してください。</p>",
-                ul(&done)
-            );
-        }
-        if !skipped.is_empty() {
-            b.push_str(&ul(&skipped));
-        }
-        Ok(b)
+        Ok(assumed_fees_html(&results))
     }
 
+    /// 手数料の行を足す（条件ファイルの `[[fee_schedules]]` を取り込むのと同じ）。
     pub(super) fn post_fee_add(&mut self, f: &Form) -> Result<String> {
         let conn = self.db.conn();
         let exchange = f.required("exchange", "取引所")?;
@@ -870,18 +871,19 @@ impl App {
             .unwrap_or_else(now);
         let range = TimeRange::new(from, to)?;
         let src = self.public.candles(exchange)?;
-        let n = market_data::fetch_and_store(
-            self.db.conn(),
-            src.as_ref(),
-            pair,
-            interval,
-            range,
-            now(),
-        )?;
-        Ok(ul(&[format!(
+        let conn = self.db.conn();
+        let n = market_data::fetch_and_store(conn, src.as_ref(), pair, interval, range, now())?;
+        let mut b = ul(&[format!(
             "{exchange} {pair} {}: {n} 本を保存しました",
             interval.as_str()
-        )]))
+        )]);
+        // 前の期間まで取得したら、手数料の行がない期間に今の率を仮に当てる（#90）
+        let results: Vec<_> = sync::assume_fees_for_missing(conn, exchange, pair, now())?
+            .into_iter()
+            .map(|a| (exchange, pair, a))
+            .collect();
+        b.push_str(&assumed_fees_html(&results));
+        Ok(b)
     }
 
     /// 初回セットアップ（`setup` と同じ）。
@@ -1439,6 +1441,28 @@ source_url = "https://example.com/fee"
         );
         assert_eq!(s, 200, "{body}");
         assert!(body.contains("10 本を保存しました"), "{body}");
+        // 手数料の行は今からしかないので、足の最初から今までに今の率を仮に当てる（#90）
+        assert!(
+            body.contains("bitbank btc_jpy: 手数料の行がない 2024-01-01〜"),
+            "{body}"
+        );
+        assert!(body.contains("を仮に当てました"), "{body}");
+        assert!(body.contains("確かめていない期間"), "{body}");
+        let fees = String::from_utf8(get(app, "fees").body).unwrap();
+        assert!(!fees.contains("直後の行の率を仮に当てる"), "{fees}");
+        // 同じ期間をもう一度取得しても、もう行がない期間はないので何も当てない
+        let (s, body) = post(
+            app,
+            "candles/fetch",
+            &[
+                ("pair", "bitbank btc_jpy"),
+                ("interval", "1day"),
+                ("from", "2024-01-01"),
+                ("to", "2024-01-11"),
+            ],
+        );
+        assert_eq!(s, 200, "{body}");
+        assert!(!body.contains("仮に当て"), "{body}");
         let page = String::from_utf8(get(app, "candles").body).unwrap();
         assert!(page.contains("<td>10</td>"), "{page}");
         // 登録していないペアの手数料・対応していない取引所・入れ忘れ

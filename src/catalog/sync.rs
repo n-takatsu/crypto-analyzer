@@ -678,6 +678,60 @@ pub fn assume_fee_for_gap(
     Ok((maker, taker))
 }
 
+/// 手数料の行がない期間に仮の率を当てた結果（期間ごと）。
+pub struct AssumedFee {
+    pub from: Timestamp,
+    pub to: Timestamp,
+    /// 当てた率（maker, taker）。当てなかったときはその理由。
+    pub result: Result<(Decimal, Decimal)>,
+}
+
+impl AssumedFee {
+    /// 画面とコマンドに出す 1 行。
+    pub fn line(&self, exchange: &str, pair: &str) -> String {
+        let span = format!("{}〜{}", self.from.to_jst_date(), self.to.to_jst_date());
+        match &self.result {
+            Ok((m, t)) => format!(
+                "{exchange} {pair}: 手数料の行がない {span} に、maker {}・taker {} を仮に当てました（確かめていない期間として記録）",
+                fmt_dec(*m),
+                fmt_dec(*t)
+            ),
+            Err(e) => {
+                format!("{exchange} {pair}: 手数料の行がない {span} には当てませんでした（{e}）")
+            }
+        }
+    }
+}
+
+/// `pair` の最も古いローソク足から `now` までの、手数料の行がない期間すべてに、
+/// その期間の直後に有効な行の率を仮に当てる（#86 の手数料の画面のボタン、#90 のローソク足の保存の後）。
+/// 期間ごとの結果を返す（行がない期間がなければ空）。
+pub fn assume_fees_for_missing(
+    conn: &Connection,
+    exchange: &str,
+    pair: &str,
+    now: Timestamp,
+) -> Result<Vec<AssumedFee>> {
+    let first: Option<i64> = conn.query_row(
+        "SELECT MIN(open_time) FROM candles WHERE exchange = ?1 AND pair = ?2",
+        params![exchange, pair],
+        |r| r.get(0),
+    )?;
+    let Some(first) = first.map(Timestamp).filter(|f| *f < now) else {
+        return Ok(Vec::new());
+    };
+    let catalog = super::Catalog::load(conn)?;
+    Ok(catalog
+        .missing_fee_periods(exchange, pair, first, now)
+        .into_iter()
+        .map(|(from, to)| AssumedFee {
+            from,
+            to,
+            result: assume_fee_for_gap(conn, exchange, pair, from, to, now),
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

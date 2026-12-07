@@ -987,6 +987,7 @@ fn run(cli: Cli) -> Result<()> {
             let now = Timestamp(chrono::Utc::now().timestamp_millis());
             let n = market_data::fetch_and_store(db.conn(), src.as_ref(), &pair, iv, range, now)?;
             println!("{exchange} {pair} {interval}: {n} 本を保存しました");
+            print_assumed_fees(db.conn(), &exchange, &pair, now)?;
         }
         Command::ImportCsv {
             exchange,
@@ -1003,6 +1004,7 @@ fn run(cli: Cli) -> Result<()> {
             let now = Timestamp(chrono::Utc::now().timestamp_millis());
             let n = upsert_candles(db.conn(), &exchange, &pair, iv, &candles, "csv", now)?;
             println!("{exchange} {pair} {interval}: {n} 本を取り込みました");
+            print_assumed_fees(db.conn(), &exchange, &pair, now)?;
         }
         Command::Backtest { config } => {
             let db = Db::open(&cli.db)?;
@@ -1563,6 +1565,25 @@ fn ask(yes: bool, question: &str, default: &str) -> Result<String> {
 }
 
 /// カンマ区切りの答えを分ける（空白では分けない。名前の中の空白を残すため）。
+/// ローソク足を保存した後、手数料の行がない期間に、直後に有効な行の率を仮に当てて知らせる（#90）。
+fn print_assumed_fees(
+    conn: &rusqlite::Connection,
+    exchange: &str,
+    pair: &str,
+    now: Timestamp,
+) -> Result<()> {
+    let results = sync::assume_fees_for_missing(conn, exchange, pair, now)?;
+    for a in &results {
+        println!("{}", a.line(exchange, pair));
+    }
+    if results.iter().any(|a| a.result.is_ok()) {
+        println!(
+            "（仮の率です。結果には確かめていない期間の警告が出ます。確かめた率は条件ファイルの [[fee_schedules]] で直してください）"
+        );
+    }
+    Ok(())
+}
+
 fn split_list(s: &str) -> Vec<String> {
     s.split([',', '、'])
         .map(str::trim)
