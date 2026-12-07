@@ -80,3 +80,11 @@ target/release/crypto-analyzer report --run 1 --total-average
 - `deploy/systemd/`・`compose.yaml`・`Dockerfile` — 常駐運用の例
 - `viewer/` — 閲覧ツール（Datasette）
 - `docs/` — 使い方・運用・設計の文書
+
+## ライセンス
+
+MIT License と Apache License 2.0 のどちらかを選んで使えます（`MIT OR Apache-2.0`。文面は [LICENSE-MIT](LICENSE-MIT)・[LICENSE-APACHE](LICENSE-APACHE)）。
+
+- 無保証です。本ツールを使って生じた損失などについて、作者は責任を負いません。
+- 本ツールは投資助言を目的としたものではありません（冒頭の注意を参照）。
+- 配っている実行ファイル・インストーラには、外部の部品（クレート）のライセンスの一覧 `THIRD_PARTY_LICENSES.txt` を同梱しています（#98）。

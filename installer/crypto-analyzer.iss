@@ -53,6 +53,10 @@ Source: "{#SourceDir}\crypto-analyzer-app.exe"; DestDir: "{app}"; Flags: ignorev
 Source: "{#SourceDir}\crypto-analyzer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\ui-guide.md"; DestDir: "{app}"; Flags: ignoreversion
+; ライセンス（本ツールと、外部の部品の一覧。一覧はリリースのワークフローで作る、#98）
+Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\crypto-analyzer"; Filename: "{app}\crypto-analyzer-app.exe"; Comment: "操作画面をブラウザで開きます"

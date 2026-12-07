@@ -1,0 +1,24 @@
+crypto-analyzer が使っている外部の部品（クレート）のライセンス
+================================================================
+
+crypto-analyzer 自体のライセンスは MIT OR Apache-2.0 です（LICENSE-MIT、LICENSE-APACHE）。
+以下は、配布している実行ファイルに含まれる外部の部品と、そのライセンスの文面です。
+このファイルは cargo-about で作っています。
+
+使われているライセンス
+{{#each overview}}
+- {{{name}}}（部品 {{count}} 個）
+{{/each}}
+
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{{name}}} ({{{id}}})
+
+使っている部品:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}
