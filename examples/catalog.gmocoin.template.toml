@@ -1,0 +1,67 @@
+# GMOコイン用の条件ファイルのひな形（取引所間の比較用。#6）。
+#
+# 値は必ず GMOコインの公式情報（手数料ページ・お知らせ・API ドキュメント）で確認して記入すること。
+# 「要確認」のまま取り込むとエラーになる。本ツールは手数料などの既定値を持たない。
+# GMOコインには「販売所」と「取引所（板取引）」があり、本ツールが扱うのは取引所（板取引）の現物。
+#
+# 売買ペアと現在の手数料は、公開 API から取得して登録できる（このファイルがなくても始められる）:
+#   crypto-analyzer catalog sync --exchange gmocoin
+# このファイルは、API で取れない過去の手数料の改定・送金手数料・廃止告知・利回りサービス・銘柄リストを補うために使う。
+#
+# 取り込み:
+#   cp examples/catalog.gmocoin.template.toml catalog/gmocoin.toml   # コピーして「要確認」を記入する
+#   crypto-analyzer catalog import catalog/gmocoin.toml
+# ローソク足の取得（ペアは本ツールの表記 btc_jpy。API の銘柄 BTC に変換して取得する）:
+#   crypto-analyzer fetch --exchange gmocoin --pair btc_jpy --interval 1day --from 2024-01-01 --to 2025-01-01
+
+[[exchanges]]
+exchange = "gmocoin"
+name = "GMOコイン"
+
+[[assets]]
+asset = "BTC"
+name = "Bitcoin"
+
+[[assets]]
+asset = "ETH"
+name = "Ethereum"
+
+# 売買ペア（取引所の現物）。最小注文数量・数量の刻みは公開 API の取引ルール（GET /public/v1/symbols）の
+# minOrderSize・sizeStep で確認できる（現物は symbol = BTC など。BTC_JPY はレバレッジ取引なので使わない）。
+[[instruments]]
+exchange = "gmocoin"
+pair = "btc_jpy"
+base = "BTC"
+# min_order_qty = "要確認"
+# qty_step = "要確認"
+
+[[instruments]]
+exchange = "gmocoin"
+pair = "eth_jpy"
+base = "ETH"
+
+# 売買手数料。まず現在の料率の行を 1 つ書けばよい。過去の改定は、検証する期間の分だけ後から足す。
+# 行の順番は自由で、新しい改定を上に書き足してよい。ある時点では、その時点までに始まった行のうち
+# 最も新しいものが使われるので、effective_to は通常不要（ペア個別の行を終わらせて共通の行に戻すときに使う）。
+# バックテストが「有効な手数料（fee_schedules）」が見つからないと止まったら、その時点の料率と改定日を
+# お知らせで確かめて行を足し、取り込み直す（取り込み直しても重複しない）。
+# 銘柄ごとに料率が違う場合は pair を指定した行を足す（pair 指定の行が優先される）。
+# 現在の料率は取引ルール（GET /public/v1/symbols）の takerFee・makerFee でも確認できるが、返るのは現在の値だけ。
+# 過去の改定履歴は公式のお知らせ・手数料ページで確認し、適用期間ごとに記入する。
+[[fee_schedules]]
+exchange = "gmocoin"
+effective_from = "要確認"   # 例: "2024-01-01"
+maker_rate = "要確認"       # 例: "-0.0001"（リベートは負）
+taker_rate = "要確認"
+source_url = "要確認"
+
+# BTC の送金手数料。利確分の移送（実行設定の [sweep]）を使う場合だけコメントを外して記入する。
+# [[withdrawal_fees]]
+# exchange = "gmocoin"
+# asset = "BTC"
+# effective_from = "要確認"
+# fee_qty = "要確認"
+# source_url = "要確認"
+
+# 銘柄リスト（watchlists）は取引所をまたいで共通。bitbank のひな形などで登録したものをそのまま使える。
+# 取引所に売買ペアがない銘柄は、その取引所の実行では対象外になる。

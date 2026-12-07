@@ -1,0 +1,44 @@
+# モメンタム・ローテーション戦略の実行設定の例。
+#
+#   crypto-analyzer backtest --config examples/run.momentum.example.toml
+#
+# パラメータの値は動作確認用の例であり、推奨値ではない（本ツールは投資助言を行わない）。
+
+[run]
+exchange = "bitbank"
+interval = "1day"
+from = "2024-01-01"
+to = "2025-01-01"
+watchlist = "main"
+initial_jpy = "50000"
+benchmarks = ["hold:ETH", "equal_weight:main", "cash"]   # hold:BTC は常に含まれる
+
+[strategy]
+name = "momentum_rotation"
+lookback = 14              # 何本前の終値と比べるか（日足なら 14 日）
+switch_threshold = "0.10"  # 保有銘柄を 10 ポイント以上上回ったら乗り換える
+min_return = "0"           # 最上位の騰落率がこの値以下なら JPY で待機
+cost_aware = true          # 乗り換えの往復コスト（手数料・スプレッド・滑り）を必要な差に上乗せする
+
+[fees]
+mode = "historical"
+
+[exec_model]
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"
+
+# 予定イベントのルール（docs/architecture.md §13.2）。使う場合はコメントを外す。
+# 市場イベントの条件ファイル（examples/market_events.template.toml）を取り込んでおくこと。
+# 同じ設定でルールの有無だけを変えた実行は `compare --rule-peers-of <実行ID>` で並べられる。
+# [event_rule]
+# categories = ["fomc", "us_nfp", "us_cpi"]   # market_events.category の名前
+# pre_hours = 12            # イベントの何時間前から
+# post_hours = 12           # イベントの何時間後まで
+# mode = "no_trade"         # no_trade: 売買を見送る / exclude_from_signal: 売買はするが、前後の足を指標から外す
+
+# 異常な値動きの検出（docs/architecture.md §13.3）。使う場合はコメントを外す。
+# [anomaly_rule]
+# lookback = 30             # 比べる過去の変化率の本数
+# multiplier = "3.0"        # 直前の足の変化率の絶対値が、過去の平均のこの倍数を超えたら見送る
+# action = "skip_once"      # その判断時刻の売買を見送る（現在はこれだけ）

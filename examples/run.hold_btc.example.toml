@@ -1,0 +1,60 @@
+# バックテストの実行設定の例（BTC を保有し続ける動作確認用の戦略）。
+#
+#   crypto-analyzer backtest --config examples/run.hold_btc.example.toml
+#
+# 自分用の設定は *.local.toml（.gitignore 済み）にコピーして編集するとよい。
+
+[run]
+exchange = "bitbank"
+interval = "1day"
+from = "2024-01-01"          # 判断時刻（足の確定時刻）の範囲。YYYY-MM-DD は JST の 0 時
+to = "2025-01-01"
+watchlist = "main"
+initial_jpy = "50000"
+benchmarks = ["hold:ETH", "equal_weight:main", "cash"]   # hold:BTC は常に含まれる
+# split_role = "train"       # 探索用（train）／確認用（test）の区別
+# note = "メモ"
+
+[strategy]
+name = "hold"
+asset = "BTC"
+
+[fees]
+mode = "historical"          # fee_schedules の履歴どおり。別取引所の体系を当てるなら fee_exchange を指定
+# fee_exchange = "other"
+# mode = "fixed"             # 一定の料率で比較する場合
+# maker_rate = "0"
+# taker_rate = "0.001"
+
+[exec_model]
+# ローソク足ベースの約定価格モデル。初期値はデモ運用で記録した板から見直す。
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"
+# [exec_model.pairs.eth_jpy]
+# half_spread_rate = "0.001"
+# slippage_rate = "0.001"
+
+# 利確分の BTC 移送。使わなければ節ごと削除する。
+# [sweep]
+# base_capital_jpy = "50000"
+# threshold_jpy = "10000"
+# min_transfer_btc = "0.001"
+# destination = "external_wallet"   # または "lending"（取引所の BTC 貸出に回す。条件は [yield] の sweep_program）
+# destination_label = "cold-wallet-1"  # アドレスは書かない
+
+# 利回りサービス（ステーキング・貸出）。使わなければ節ごと削除する。条件は catalog の [[yield_programs]] で登録する。
+# [yield]
+# holding_kind = "staking"          # 保有中の銘柄を入れる種類（staking / lending）。省略すると保有中は使わない
+# holding_program = "名前"          # 同じ銘柄・種類で条件が複数あるときに指定
+# on_exit = "request"               # ロック期間中に売却を判断したとき: request（解除申請を待つ）/ early_exit（途中解約）
+# sweep_program = "名前"            # [sweep] destination = "lending" のときに使う条件
+
+# ストレスシナリオ（#15。バックテストのみ、デモでは指定できない）。最悪の場合を仮定した実行に使う。
+# 損失率は仮定の値で、推奨値ではない。同じ設定でシナリオだけを変えた実行は compare --scenario-peers-of で並べる。
+# [scenario]
+# delist_haircut = "0.3"            # 廃止時の換金割引: 廃止発表後の売却・強制換金の価格をこの比率だけ下げる
+# [scenario.exchange_haircut]       # 取引所内資産の毀損（移送済みの BTC は減らない）
+# at = "2024-06-01"                 # この時刻以後の最初の判断時刻に 1 回だけ当てる（実行の期間の中）
+# rate = "0.5"                      # JPY・売却可能な保有・保全される利回りサービス中の保有の損失率
+# unprotected_rate = "1"            # 保全されない利回りサービス中の保有（貸出中など）の損失率。省略時は rate と同じ

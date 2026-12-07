@@ -1,0 +1,51 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit 設定
+#
+# 方針: 1時間あたりのレビュー回数上限に当たらないよう、自動レビューは無効にする。
+#       PR の作業がまとまった時点で、PR に次のコメントを書いて手動でレビューを依頼する。
+#         @coderabbitai review       … 前回レビュー以降の差分をレビュー（通常はこちら）
+#         @coderabbitai full review  … PR 全体を最初からレビュー（回数を消費するので必要時のみ）
+#       運用ルールの詳細は CLAUDE.md の「コードレビュー（CodeRabbit）」を参照。
+
+language: "ja-JP"
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  review_status: true
+  poem: false
+
+  auto_review:
+    # 自動レビューは行わない（push や PR 作成のたびに回数を消費しないため）
+    enabled: false
+    auto_incremental_review: false
+    drafts: false
+    # develop 向けの PR も対象にする（既定では main 向けのみ）
+    base_branches:
+      - "develop"
+
+  path_filters:
+    - "!**/Cargo.lock"
+    - "!target/**"
+
+  path_instructions:
+    - path: "**/*.rs"
+      instructions: |
+        - 金額・数量・価格は f64 ではなく rust_decimal で扱っているか確認する（税務計算の誤差防止）。
+        - API キーやシークレットをログ出力・エラーメッセージ・ファイルに含めていないか確認する。
+        - バックテストで未来のデータを参照していないか（判断時点より後の価格を使っていないか）確認する。
+        - 手数料・スプレッド・滑りが損益計算から漏れていないか確認する。
+        - 本番用コードでは、発注額の上限チェックを迂回する経路がないか確認する。
+    - path: "schema.sql"
+      instructions: |
+        - 時刻は UTC の UNIX ミリ秒（INTEGER）、金額・数量・価格は TEXT の規約に従っているか確認する。
+        - 既存の列やテーブルを壊す変更の場合は、移行手順が用意されているか確認する。
+
+  tools:
+    clippy:
+      enabled: true
+
+chat:
+  auto_reply: true

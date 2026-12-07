@@ -1,0 +1,49 @@
+# 積立（#22）の実行設定の例。期間ごとの予算を入金として記録し、期間内のどの判断時刻で買うかを相場を見て決める。売らない。
+#
+#   crypto-analyzer backtest --config examples/run.accumulate.example.toml
+#   crypto-analyzer report --run <実行 ID>     # 入金の累計・評価額・損益、時間加重の損益率、税額の見込み
+#
+# 買う時期をずらす規則の有無で比べる（入金の流れが同じ候補どうしで比べられる。比較は参考で、設定は自動で切り替えない）:
+#   crypto-analyzer backtest --config examples/run.accumulate.example.toml --config my_deadline_only.local.toml
+#   crypto-analyzer risk --children-of <親の実行 ID>
+#
+# 予算・期間・規則の値と税率は動作確認用の例であり、推奨値ではない（本ツールは投資助言を行わない）。
+# 税率は利用者が自分の状況に合わせて指定する（コードに決め打ちの税率はない）。
+
+[run]
+exchange = "bitbank"
+interval = "1day"
+from = "2024-01-01"
+to = "2025-01-01"
+watchlist = "main"           # 買う銘柄は銘柄リストに含めておく
+initial_jpy = "0"            # 積立は元手 0 から入金だけで始められる（元手を入れてもよい）
+# 比較基準（hold:BTC は常に含まれる。入金のある実行では、どの比較基準にも同じ時期に同じ額を入金する）
+#   dca:first_day … 期間の最初の判断時刻に、同じ銘柄・配分で必ず買う単純な積立
+#   lump:BTC      … 元手と期間中の入金の合計を、最初の判断時刻にまとめて BTC で買う
+#   cash          … JPY のまま持つ
+benchmarks = ["dca:first_day", "lump:BTC", "cash"]
+
+[strategy]
+name = "accumulate"
+period = "weekly"            # weekly（JST の月曜 0 時で区切る）または days（period_days 日ごと、from の日から数える）
+budget_jpy = "10000"         # 期間ごとの予算（入金額）
+targets = [                  # 1 銘柄なら asset = "BTC" でもよい。配分比率の合計は 1
+  { asset = "BTC", weight = "0.7" },
+  { asset = "ETH", weight = "0.3" },
+]
+lookback = 7                 # 急騰・平均の判定に使う足の本数
+delay_rise = "0.10"          # 直近 7 本で 10% 以上上がっていれば、その判断時刻は見送る（省略で使わない）
+buy_below_mean = true        # 終値が直近 7 本の平均を下回れば前倒しで買う（省略で false）
+# どれにも当たらなければ、期間の最後の判断時刻に必ず買う（予算は繰り越さない）
+
+[fees]
+mode = "historical"
+
+[exec_model]
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"
+
+# 税額の見込み（任意）。売却益にかかる税率を比率で指定する。report に実現損益・含み益と税額の見込みを出す
+[tax]
+rate = "0.2"

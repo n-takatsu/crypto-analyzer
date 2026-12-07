@@ -1,0 +1,36 @@
+# 取引所間の比較用: run.momentum.example.toml と同じ戦略・期間・元手で、取引所だけを GMOコインにした例。
+#
+#   crypto-analyzer backtest --config examples/run.momentum.example.toml
+#   crypto-analyzer backtest --config examples/run.momentum.gmocoin.example.toml
+#   crypto-analyzer compare --peers-of <どちらかの実行 ID> --out compare.csv
+#
+# 別の取引所の手数料体系を当てた仮定比較は、[fees] に fee_exchange を指定した実行を足す
+# （価格は [run] の取引所、手数料は fee_exchange の取引所の履歴を使う）。
+# パラメータの値は動作確認用の例であり、推奨値ではない（本ツールは投資助言を行わない）。
+
+[run]
+exchange = "gmocoin"
+interval = "1day"
+from = "2024-01-01"
+to = "2025-01-01"
+watchlist = "main"
+initial_jpy = "50000"
+benchmarks = ["hold:ETH", "equal_weight:main", "cash"]   # hold:BTC は常に含まれる
+
+[strategy]
+name = "momentum_rotation"
+lookback = 14
+switch_threshold = "0.10"
+min_return = "0"
+cost_aware = true
+
+[fees]
+mode = "historical"
+# fee_exchange = "bitbank"   # GMOコインの価格に bitbank の手数料体系を当てる仮定比較
+
+# 約定モデルは取引所ごとに値を持たせる（板の厚さ・スプレッドが取引所で違うため）。
+# 初期値はデモ運用で記録した板から見直す。
+[exec_model]
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"

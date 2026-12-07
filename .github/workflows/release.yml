@@ -1,0 +1,147 @@
+# ビルド済みの実行ファイルをリリースに置く（#53）。
+#
+# - タグ v<版>（Cargo.toml の version と同じ。例: v0.1.0）を push すると、Windows・Linux（x86_64）向けに
+#   ビルドし、同じ名前のリリースを作って置く。Windows はインストーラ（Inno Setup の setup.exe、#96）も作る。
+# - 本ツールのライセンス（LICENSE-MIT・LICENSE-APACHE）と、外部の部品のライセンスの一覧
+#   （THIRD_PARTY_LICENSES.txt。cargo-about で作る、about.toml、#98）を同梱する。
+# - このファイル・インストーラ・一覧の設定を変える PR では、ビルドと起動の確認だけを行う（リリースは作らない）。
+# - API キー・秘密情報は使わない（使うのは GitHub が渡す GITHUB_TOKEN だけ）。
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml", "installer/**", "about.toml", "about.hbs", "Cargo.lock"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: crypto-analyzer.exe
+          - os: ubuntu-latest
+            # musl で静的にリンクし、glibc の版に左右されないようにする
+            target: x86_64-unknown-linux-musl
+            exe: crypto-analyzer
+    env:
+      # 実行の記録（runs.code_version）に残すコミット。改行の変換などで -dirty にならないよう明示する
+      CRYPTO_ANALYZER_GIT_HASH: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: タグと Cargo.toml の版が同じか確かめる
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "タグ ${GITHUB_REF_NAME} と Cargo.toml の版 ${version} が違います" >&2
+            exit 1
+          fi
+
+      - name: Rust を用意する
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+
+      - name: musl のツールを入れる
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: ビルドする
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: 起動を確かめる（データベースを作って開く）
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          "$bin" --help > /dev/null
+          "$bin" --db "$RUNNER_TEMP/check.db" db init
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: 外部の部品のライセンスの一覧を作る（about.toml にないライセンスなら止まる、#98）
+        shell: bash
+        run: cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.txt
+
+      - name: まとめる
+        id: pack
+        shell: bash
+        run: |
+          name="crypto-analyzer-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" README.md "dist/$name/"
+          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_LICENSES.txt "dist/$name/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            # コンソールを出さないアプリの入り口（#96）
+            cp "target/${{ matrix.target }}/release/crypto-analyzer-app.exe" "dist/$name/"
+          fi
+          cp -r examples "dist/$name/"
+          cd dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+            echo "file=dist/$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            tar czf "$name.tar.gz" "$name"
+            echo "file=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: インストーラを作る（Windows、Inno Setup、#96）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          $src = Join-Path $PWD 'target\${{ matrix.target }}\release'
+          $out = Join-Path $PWD 'dist'
+          & $iscc "/DAppVersion=$version" "/DSourceDir=$src" "/DOutputDir=$out" installer\crypto-analyzer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem dist\crypto-analyzer-setup-*.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            ${{ steps.pack.outputs.file }}
+            dist/crypto-analyzer-setup-*.exe
+          retention-days: 7
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: チェックサムを作る
+        run: cd dist && sha256sum * > SHA256SUMS.txt
+
+      - name: リリースを作って置く
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --notes "Windows は crypto-analyzer-setup-v<版>.exe（インストーラ）を使ってください（.zip はインストールせずに使うとき）。Linux（x86_64、静的リンク）は .tar.gz です。取得と起動の手順は README の「クイックスタート」を参照してください。本ツールは投資助言を行いません。"

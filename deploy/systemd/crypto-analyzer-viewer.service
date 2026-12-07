@@ -1,0 +1,34 @@
+# 閲覧ツール（Datasette）を systemd で常駐させる例（#16）。使い方は docs/viewer.md。
+# 待ち受けは 127.0.0.1 だけ（serve.py で固定）。別の PC からは SSH のポート転送で見る。
+# パス（/opt/crypto-analyzer など）は環境に合わせて書き換える。viewer/.venv は docs/viewer.md の「入れる（初回だけ）」の手順で作る。
+# 取引（crypto）とは別の閲覧専用のアカウントで動かし、データの置き場は読み取りだけにする（#43）。
+# アカウント・グループ・データの置き場の権限は docs/viewer.md の「閲覧専用のアカウントで動かす」の手順で用意する。
+[Unit]
+Description=crypto-analyzer viewer (Datasette, 127.0.0.1 only, read-only)
+After=network.target
+
+[Service]
+Type=simple
+User=crypto-viewer
+Group=crypto-view
+WorkingDirectory=/opt/crypto-analyzer
+ExecStart=/opt/crypto-analyzer/viewer/.venv/bin/python /opt/crypto-analyzer/viewer/serve.py \
+  --db /opt/crypto-analyzer/data/crypto-analyzer.db --port 8001
+Restart=on-failure
+RestartSec=10
+# 復元の最中で起動できなかったとき（終了コード 3）は、自動で再起動しない。復元が途中で止まった
+# データベースを確かめる前に画面に出さないよう、復元を確かめてから手動で起動する（systemctl start）。
+# スキーマが古く移行が要るとき（終了コード 4）、ロックのファイルを読めないとき（終了コード 6、権限の
+# 設定の誤り）も、再起動を繰り返さない。データベースの -wal・-shm がまだないとき（終了コード 7）は、
+# デモなどが一度開けば作られて読めるようになるので、再起動して待つ
+RestartPreventExitStatus=3 4 6
+NoNewPrivileges=true
+PrivateTmp=true
+# 閲覧ツールはデータの置き場に書き込まない。-wal・-shm は crypto-analyzer が作って残すので、
+# 読み取りだけで読める（-shm を書けなくても読める。SQLite 3.22 以上）。ロックは読み取りだけで開いて取る
+ProtectSystem=strict
+ReadOnlyPaths=/opt/crypto-analyzer/data
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

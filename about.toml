@@ -1,0 +1,25 @@
+# 外部の部品（クレート）のライセンスの一覧 THIRD_PARTY_LICENSES.txt を作る設定（cargo-about、#98）。
+#
+# - リリースのワークフロー（.github/workflows/release.yml）が `cargo about generate` で作り、
+#   zip・tar.gz・インストーラに同梱する。
+# - ここにないライセンスの部品が入ると、一覧を作れずにビルドが止まる。部品を足して止まったときは、
+#   そのライセンスで配ってよいかを確かめてから足す（GPL などの、ソースの公開を求めるものは足さない）。
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "Zlib",
+    "BSL-1.0",
+    "Unlicense",
+]
+# 配る実行ファイルの対象（ほかの OS だけの部品は一覧に入れない）
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl"]
+# 試験やビルドのときだけ使う部品は、配るものに入らない
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+# 本ツール自体（publish = false）は一覧に入れない（ライセンスは LICENSE-MIT・LICENSE-APACHE）
+private = { ignore = true }
