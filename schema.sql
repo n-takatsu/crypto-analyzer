@@ -303,6 +303,7 @@ CREATE TABLE IF NOT EXISTS runs (
     sweep_json          TEXT,                   -- 利確分の BTC 移送の設定。NULL なら移送しない
     yield_json          TEXT,                   -- 利回りサービス（ステーキング・貸出）の利用設定。NULL なら使わない
     scenario_json       TEXT,                   -- ストレスシナリオ（廃止時の換金割引率など）。NULL なら通常
+    deposits_json       TEXT,                   -- 日付と額を指定した入金の予定（#109。[{"at": UTC ms, "jpy": 額}] の時刻の順）。NULL なら予定の入金はない
     event_rule_json     TEXT,                   -- 予定イベント前後の売買見送り・指標除外ルール。NULL なら使わない
     anomaly_rule_json   TEXT,                   -- 異常な値動きの検出ルール。NULL なら使わない
     market_events_digest TEXT,                  -- 実行で使った市場イベントの写し（run_market_events）の要約値。イベントがなければ NULL
@@ -547,14 +548,16 @@ CREATE TABLE IF NOT EXISTS equity_snapshots (
     PRIMARY KEY (run_id, ts)
 ) WITHOUT ROWID;
 
--- 入金（積立の期間ごとの予算、#22）。実行の元手（runs.initial_jpy）とは分けて記録する
+-- 入金（積立の期間ごとの予算 #22、日付と額を指定した予定 #109）。実行の元手（runs.initial_jpy）とは分けて記録する
 CREATE TABLE IF NOT EXISTS deposits (
     deposit_id      INTEGER PRIMARY KEY,
     run_id          INTEGER NOT NULL REFERENCES runs(run_id),
     ts              INTEGER NOT NULL,           -- 入金した判断時刻
     amount_jpy      TEXT NOT NULL,
-    periods         INTEGER NOT NULL CHECK (periods >= 1), -- 何期間分か（#27 以降、判断時刻が抜けた期間の分は見送るため通常 1）
-    deposited_after TEXT NOT NULL               -- 入金後の元手と入金の累計
+    periods         INTEGER NOT NULL CHECK (periods >= 1), -- 何期間分か（#27 以降、判断時刻が抜けた期間の分は見送るため通常 1。予定の入金は 1）
+    deposited_after TEXT NOT NULL,              -- 入金後の元手と入金の累計
+    kind            TEXT NOT NULL DEFAULT 'periodic'
+                    CHECK (kind IN ('periodic', 'scheduled')) -- periodic: 積立の期間ごと、scheduled: 日付と額を指定した予定（#109）
 );
 CREATE INDEX IF NOT EXISTS idx_deposits_run_ts ON deposits (run_id, ts);
 
@@ -876,6 +879,6 @@ GROUP BY run_id, bucket;
 
 -- すべてのオブジェクトを作成した後に、適用済みのバージョンを記録する。
 INSERT OR IGNORE INTO schema_version (version, applied_at)
-VALUES (5, CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+VALUES (6, CAST(strftime('%s', 'now') AS INTEGER) * 1000);
 
 COMMIT;

@@ -433,4 +433,55 @@ pub struct RunConfig {
     pub tax: Option<TaxConfig>,
     /// ストレスシナリオ（#15）。`None` なら通常の実行。デモでは使えない。
     pub scenario: Option<ScenarioConfig>,
+    /// 日付と額を指定した入金の予定（#109。時刻の順）。空なら予定の入金はない。
+    pub deposits: Vec<ScheduledDeposit>,
+}
+
+/// 日付と額を指定した入金（#109）。`at` 以後の最初の判断時刻に入金する。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduledDeposit {
+    pub at: Timestamp,
+    pub jpy: Decimal,
+}
+
+impl ScheduledDeposit {
+    /// 入金の予定の一覧を検証する（額は 0 より大きい・時刻は実行の期間の中・時刻の順で重ならない）。
+    pub fn validate_all(deposits: &[ScheduledDeposit], range: &TimeRange) -> crate::Result<()> {
+        let mut prev: Option<Timestamp> = None;
+        for d in deposits {
+            if d.jpy <= Decimal::ZERO {
+                return Err(crate::Error::Invalid(format!(
+                    "入金の額は 0 より大きくしてください（{} の {}）",
+                    d.at.to_jst_string(),
+                    d.jpy
+                )));
+            }
+            if d.at <= range.from || d.at > range.to {
+                return Err(crate::Error::Invalid(format!(
+                    "入金の日時 {} は、実行の期間の開始より後・終わりまでにしてください（期間の開始の資金は initial_jpy で指定します）",
+                    d.at.to_jst_string()
+                )));
+            }
+            if prev.is_some_and(|p| p >= d.at) {
+                return Err(crate::Error::Invalid(format!(
+                    "入金の予定は日時の早い順に、同じ日時を重ねずに書いてください（{}）",
+                    d.at.to_jst_string()
+                )));
+            }
+            prev = Some(d.at);
+        }
+        Ok(())
+    }
+
+    /// `runs.deposits_json` に残す形（空なら `None`）。
+    pub fn to_json(deposits: &[ScheduledDeposit]) -> Option<String> {
+        if deposits.is_empty() {
+            return None;
+        }
+        let items: Vec<serde_json::Value> = deposits
+            .iter()
+            .map(|d| serde_json::json!({ "at": d.at.ms(), "jpy": fmt_dec(d.jpy) }))
+            .collect();
+        Some(serde_json::Value::Array(items).to_string())
+    }
 }

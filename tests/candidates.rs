@@ -150,6 +150,7 @@ fn config() -> RunConfig {
         anomaly_rule: None,
         tax: None,
         scenario: None,
+        deposits: Vec::new(),
     }
 }
 

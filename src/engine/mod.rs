@@ -47,7 +47,7 @@ use crate::{Error, Result};
 pub use clock::{Clock, HistoricalClock, RealtimeClock};
 pub use config::{
     AnomalyRule, EventRule, EventRuleMode, ExchangeHaircut, ExecModel, FeeMode, OnExit, RunConfig,
-    ScenarioConfig, SweepConfig, TaxConfig, YieldConfig,
+    ScenarioConfig, ScheduledDeposit, SweepConfig, TaxConfig, YieldConfig,
 };
 
 const BTC: &str = "BTC";
@@ -107,6 +107,9 @@ struct Checkpoint {
     deposit_active: bool,
     deposited_through: Option<i64>,
     deposited_jpy: Decimal,
+    /// 日付と額を指定した入金（#109）のうち、入金した数（前から順）。#109 より前の写しにはないので 0。
+    #[serde(default)]
+    scheduled_done: usize,
     phase: PhaseState,
     strategy: serde_json::Value,
 }
@@ -531,6 +534,28 @@ pub(crate) fn reject_scenario_in_paper(cfg: &RunConfig) -> Result<()> {
 
 /// 戦略の入金の予定と実行設定の組み合わせを確かめる。
 fn validate_with_deposits(cfg: &RunConfig, plan: Option<&DepositPlan>) -> Result<()> {
+    // 日付と額を指定した入金（#109）。積立と同じく、元手を基準にする移送・保有の乗り換えを前提にする
+    // 利回りサービスとは組み合わせない。一括購入の比較基準は最初に入金の合計を持つので組み合わせない
+    if !cfg.deposits.is_empty() {
+        ScheduledDeposit::validate_all(&cfg.deposits, &cfg.range)?;
+        if cfg.sweep.is_some() {
+            return Err(Error::Invalid(
+                "入金の予定（[[run.deposits]]）と利確分の移送（[sweep]）は組み合わせられません"
+                    .into(),
+            ));
+        }
+        if cfg.yield_cfg.is_some() {
+            return Err(Error::Invalid(
+                "入金の予定（[[run.deposits]]）と利回りサービス（[yield]）は組み合わせられません"
+                    .into(),
+            ));
+        }
+        if let Some(b) = cfg.benchmarks.iter().find(|b| b.starts_with("lump:")) {
+            return Err(Error::Invalid(format!(
+                "比較基準 {b} は入金の予定（[[run.deposits]]）と組み合わせられません（一括購入は最初に入金の合計を持つため）"
+            )));
+        }
+    }
     match plan {
         None => {
             if cfg.initial_jpy <= Decimal::ZERO {
@@ -594,6 +619,8 @@ struct Runner<'a> {
     pre_deposit_jpy: Option<Decimal>,
     /// 元手と入金の累計。
     deposited_jpy: Decimal,
+    /// 日付と額を指定した入金（`cfg.deposits`、#109）のうち、入金した数（前から順）。
+    scheduled_done: usize,
     /// 入金の起点を外から決める場合の時刻（複数候補のデモで全候補にそろえる）。`None` なら
     /// バックテストは実行の期間の開始時刻、デモはその実行の最初の判断時刻。
     deposit_origin: Option<Timestamp>,
@@ -973,6 +1000,7 @@ impl<'a> Runner<'a> {
             deposited_through: None,
             pre_deposit_jpy: None,
             deposited_jpy: cfg.initial_jpy,
+            scheduled_done: 0,
             deposit_origin: None,
             phase: PhaseState::default(),
             resumed_from: None,
@@ -1256,6 +1284,7 @@ impl<'a> Runner<'a> {
             ),
             tax_json: self.cfg.tax.as_ref().map(|x| x.to_json().to_string()),
             scenario_json: self.cfg.scenario.as_ref().map(|x| x.to_json().to_string()),
+            deposits_json: ScheduledDeposit::to_json(&self.cfg.deposits),
             conditions_digest: self.conditions_digest.clone(),
             initial_jpy: self.cfg.initial_jpy,
             code_version: self.cfg.code_version.as_deref(),
@@ -1741,6 +1770,8 @@ impl<'a> Runner<'a> {
         }
         // 積立の入金（#22）。期間に入った最初の判断時刻に、その期間の分を入金する
         self.credit_deposits(t)?;
+        // 日付と額を指定した入金（#109）
+        self.credit_scheduled(t)?;
         // 段階の切替（#23）。予定日の後の最初の判断時刻に、延期の条件を見てから切り替える（売買はしない）
         self.update_phase(t)?;
         // ストレスシナリオの取引所内資産の毀損（#15）。指定時刻以後の最初の判断時刻に 1 回だけ当てる
@@ -1996,6 +2027,7 @@ impl<'a> Runner<'a> {
             deposit_active: self.deposit.is_some(),
             deposited_through: self.deposited_through,
             deposited_jpy: self.deposited_jpy,
+            scheduled_done: self.scheduled_done,
             phase: self.phase_copy(),
             strategy: self.strategy.state(),
         }
@@ -2224,6 +2256,7 @@ impl<'a> Runner<'a> {
         };
         self.deposited_through = cp.deposited_through;
         self.deposited_jpy = cp.deposited_jpy;
+        self.scheduled_done = cp.scheduled_done;
         self.phase = cp.phase;
         self.last_tick = Some(cp.ts);
         // 元の実行との違い（プログラムの版・条件）は拒否せず、警告として再開の履歴に残す
@@ -2296,13 +2329,42 @@ impl<'a> Runner<'a> {
         }
         let periods = cur - through;
         let amount = plan.amount * Decimal::from(periods);
+        self.deposited_through = Some(cur);
+        self.apply_deposit(t, amount, periods, "periodic")
+    }
+
+    /// 日付と額を指定した入金（#109）。`at` が判断時刻 `t` 以前で、まだ入金していないものを入金する
+    /// （判断時刻のない日の予定や、デモの中断中の予定は、次の判断時刻に入金する）。比較基準にも同じ額を入金する。
+    /// 入金したお金は、この判断時刻の判断から戦略の目標に沿って使う（目標の銘柄を持っていれば買い増す）。
+    fn credit_scheduled(&mut self, t: Timestamp) -> Result<()> {
+        while let Some(d) = self.cfg.deposits.get(self.scheduled_done) {
+            if d.at > t {
+                break;
+            }
+            let amount = d.jpy;
+            self.scheduled_done += 1;
+            self.apply_deposit(t, amount, 1, "scheduled")?;
+        }
+        Ok(())
+    }
+
+    /// 入金を口座と比較基準に加えて記録する（積立 #22・予定 #109 の共通）。
+    fn apply_deposit(
+        &mut self,
+        t: Timestamp,
+        amount: Decimal,
+        periods: i64,
+        kind: &str,
+    ) -> Result<()> {
         // 入金直前の評価額（この判断時刻の価格）を区間の終わりとして残す
-        let prices = self.prices(t);
-        self.pre_deposit_jpy =
-            Some(self.portfolio.hot_value(&prices) + self.portfolio.cold_value(&prices));
+        // （同じ判断時刻に積立と予定の入金が重なれば、最初の入金の前の値）
+        if self.pre_deposit_jpy.is_none() {
+            let prices = self.prices(t);
+            self.pre_deposit_jpy =
+                Some(self.portfolio.hot_value(&prices) + self.portfolio.cold_value(&prices));
+        }
         self.portfolio.jpy += amount;
         self.deposited_jpy += amount;
-        self.deposited_through = Some(cur);
         recorder::insert_deposit(
             self.conn,
             self.run_id,
@@ -2310,6 +2372,7 @@ impl<'a> Runner<'a> {
             amount,
             periods,
             self.deposited_jpy,
+            kind,
         )?;
         for b in &mut self.benches {
             b.deposit(amount);
@@ -3794,6 +3857,7 @@ mod tests {
             anomaly_rule: None,
             tax: None,
             scenario: None,
+            deposits: Vec::new(),
         };
         assert!(reject_scenario_in_paper(&cfg).is_ok());
         cfg.scenario = Some(ScenarioConfig {
@@ -3900,6 +3964,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
             anomaly_rule: None,
             tax: None,
             scenario: None,
+            deposits: Vec::new(),
         };
         let mut strategy = HoldStrategy::new("NONE");
         let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
@@ -3922,6 +3987,7 @@ members = [{ asset = "BTC", added_at = "2023-01-01" }]
                 market_events_digest: None,
                 tax_json: None,
                 scenario_json: None,
+                deposits_json: None,
                 conditions_digest: None,
                 initial_jpy: dec("20000"),
                 code_version: None,
@@ -4066,6 +4132,7 @@ members = [
             anomaly_rule: None,
             tax: None,
             scenario: None,
+            deposits: Vec::new(),
         };
         let mut strategy = HoldStrategy::new("BTC");
         let mut runner = Runner::prepare(db.conn(), &catalog, &mut strategy, &cfg, true).unwrap();
@@ -4088,6 +4155,7 @@ members = [
                 market_events_digest: None,
                 tax_json: None,
                 scenario_json: None,
+                deposits_json: None,
                 conditions_digest: None,
                 initial_jpy: dec("10000"),
                 code_version: None,

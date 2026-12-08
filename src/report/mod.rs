@@ -581,7 +581,7 @@ pub fn exchange_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
            AND p.data_from IS b.data_from AND p.data_to IS b.data_to AND p.interval = b.interval
            AND p.initial_jpy = b.initial_jpy
            AND p.sweep_json IS b.sweep_json AND p.yield_json IS b.yield_json
-           AND p.scenario_json IS b.scenario_json
+           AND p.scenario_json IS b.scenario_json AND p.deposits_json IS b.deposits_json
            AND p.market_events_digest IS b.market_events_digest
            AND p.event_rule_json IS b.event_rule_json AND p.anomaly_rule_json IS b.anomaly_rule_json
            AND p.mode = b.mode AND p.strategy NOT LIKE 'grid:%' AND p.strategy NOT LIKE 'set:%'
@@ -765,7 +765,7 @@ pub fn rule_peers(conn: &Connection, run_id: i64) -> Result<Vec<i64>> {
            AND p.data_from IS b.data_from AND p.data_to IS b.data_to AND p.interval = b.interval
            AND p.initial_jpy = b.initial_jpy
            AND p.sweep_json IS b.sweep_json AND p.yield_json IS b.yield_json
-           AND p.scenario_json IS b.scenario_json
+           AND p.scenario_json IS b.scenario_json AND p.deposits_json IS b.deposits_json
            AND p.market_events_digest IS b.market_events_digest
            AND p.mode = b.mode AND p.strategy NOT LIKE 'grid:%' AND p.strategy NOT LIKE 'set:%'
          ORDER BY p.run_id",
