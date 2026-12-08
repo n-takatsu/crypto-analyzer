@@ -282,6 +282,11 @@ pub fn run_walk_forward_with_progress(
             "評価分析ではストレスシナリオ（scenario）を使えません（窓ごとに期間が変わるため。シナリオは backtest で比べてください）".into(),
         ));
     }
+    if !base.deposits.is_empty() {
+        return Err(Error::Invalid(
+            "評価分析では入金の予定（[[run.deposits]]）を使えません（窓ごとに期間が変わるため。入金のある場合は backtest で比べてください）".into(),
+        ));
+    }
     let conn = db.conn();
     let windows = spec.windows()?;
     let name = spec.combos[0].name();
@@ -310,6 +315,7 @@ pub fn run_walk_forward_with_progress(
             market_events_digest: crate::catalog::market_events_digest(catalog.market_events()),
             tax_json: None,
             scenario_json: None,
+            deposits_json: None,
             conditions_digest: None,
             initial_jpy: base.initial_jpy,
             code_version: base.code_version.as_deref(),

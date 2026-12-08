@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use super::{RunConfig, run_backtest};
+use super::{RunConfig, ScheduledDeposit, run_backtest};
 use crate::catalog::Catalog;
 use crate::config::GridSpec;
 use crate::recorder::{self, RunRecord};
@@ -96,6 +96,7 @@ pub fn run_grid(
             market_events_digest: crate::catalog::market_events_digest(catalog.market_events()),
             tax_json: None,
             scenario_json: base.scenario.as_ref().map(|x| x.to_json().to_string()),
+            deposits_json: ScheduledDeposit::to_json(&base.deposits),
             conditions_digest: None,
             initial_jpy: base.initial_jpy,
             code_version: base.code_version.as_deref(),

@@ -35,6 +35,8 @@ pub struct RunRecord<'a> {
     pub tax_json: Option<String>,
     /// ストレスシナリオ（`runs.scenario_json`、#15）。
     pub scenario_json: Option<String>,
+    /// 日付と額を指定した入金の予定（`runs.deposits_json`、#109）。
+    pub deposits_json: Option<String>,
     /// 実行の開始時の条件の要約値（`runs.conditions_digest`、#17）。
     pub conditions_digest: Option<String>,
     pub initial_jpy: Decimal,
@@ -56,11 +58,11 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
                            fee_override_json, exec_model_json, sweep_json, initial_jpy, code_version,
                            data_from, data_to, split_role, parent_run_id, started_at, status, note, yield_json,
                            event_rule_json, anomaly_rule_json, interval, market_events_digest, tax_json,
-                           conditions_digest, scenario_json)
+                           conditions_digest, scenario_json, deposits_json)
          VALUES ((SELECT MAX(COALESCE((SELECT MAX(run_id) FROM runs), 0),
                              COALESCE((SELECT MAX(run_id) FROM deleted_runs), 0)) + 1),
                  ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'running', ?18, ?19,
-                 ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                 ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
         params![
             r.mode,
             r.exchange,
@@ -88,6 +90,7 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<i64> {
             r.tax_json,
             r.conditions_digest,
             r.scenario_json,
+            r.deposits_json,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -520,7 +523,8 @@ pub fn insert_equity(conn: &Connection, run_id: i64, e: &EquityRecord) -> Result
     Ok(())
 }
 
-/// 入金を記録する（#22）。`periods` は何期間分の入金か。
+/// 入金を記録する（#22）。`periods` は何期間分の入金か（予定の入金は 1）。
+/// `kind` は `periodic`（積立の期間ごと）か `scheduled`（日付と額を指定した予定、#109）。
 pub fn insert_deposit(
     conn: &Connection,
     run_id: i64,
@@ -528,10 +532,19 @@ pub fn insert_deposit(
     amount: Decimal,
     periods: i64,
     deposited_after: Decimal,
+    kind: &str,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO deposits (run_id, ts, amount_jpy, periods, deposited_after) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![run_id, ts.ms(), d(amount), periods, d(deposited_after)],
+        "INSERT INTO deposits (run_id, ts, amount_jpy, periods, deposited_after, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            run_id,
+            ts.ms(),
+            d(amount),
+            periods,
+            d(deposited_after),
+            kind
+        ],
     )?;
     Ok(())
 }

@@ -40,6 +40,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "公開 API で手数料を確かめた記録（#47）",
         sql: include_str!("../../migrations/0005_fee_checks.sql"),
     },
+    Migration {
+        version: 6,
+        name: "日付と額を指定した入金の予定（#109）",
+        sql: include_str!("../../migrations/0006_scheduled_deposits.sql"),
+    },
 ];
 
 /// 移行の起点（v1）の凍結した写し。起動時の形の確認（必要なテーブル・列、#34）と移行のテストに使う。

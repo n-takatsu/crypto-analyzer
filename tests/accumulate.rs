@@ -155,6 +155,7 @@ fn config() -> RunConfig {
         anomaly_rule: None,
         tax: Some(TaxConfig::flat(dec("0.2"))),
         scenario: None,
+        deposits: Vec::new(),
     }
 }
 
@@ -718,4 +719,176 @@ fn lump_is_funded_for_all_weeks_without_gaps() {
     let mut s = strategy(&cfg);
     let r = run_backtest(&db, &catalog, &mut s, &cfg).unwrap();
     assert_eq!(lump_funded(&db, r.run_id), dec("40000"));
+}
+
+/// 日付と額を指定した入金（#109）。積立以外の戦略でも、指定日以後の最初の判断時刻に入金し、
+/// 戦略の目標に沿って使う（保有し続けるなら買い増す）。比較基準にも同じ額を入金し、損益に入金を数えない。
+#[test]
+fn scheduled_deposits_work_with_any_strategy() {
+    use crypto_analyzer::engine::ScheduledDeposit;
+
+    let (db, catalog) = setup("", None);
+    let mut cfg = config();
+    cfg.initial_jpy = dec("100000");
+    cfg.benchmarks = vec!["cash".into()];
+    cfg.tax = None;
+    cfg.deposits = vec![
+        ScheduledDeposit {
+            at: day("2024-01-20"),
+            jpy: dec("50000"),
+        },
+        ScheduledDeposit {
+            at: day("2024-01-27T12:00:00+09:00"),
+            jpy: dec("30000"),
+        },
+    ];
+    let mut hold = HoldStrategy::new("BTC");
+    let r = run_backtest(&db, &catalog, &mut hold, &cfg).unwrap();
+    let c = db.conn();
+
+    // 入金は指定日以後の最初の判断時刻に、予定（scheduled）として 1 回ずつ記録する
+    let deposits: Vec<(i64, String, String, String)> = {
+        let mut stmt = c
+            .prepare(
+                "SELECT ts, amount_jpy, deposited_after, kind FROM deposits WHERE run_id = ?1 ORDER BY ts",
+            )
+            .unwrap();
+        stmt.query_map([r.run_id], |x| {
+            Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?))
+        })
+        .unwrap()
+        .map(|x| x.unwrap())
+        .collect()
+    };
+    assert_eq!(
+        deposits,
+        vec![
+            (
+                day("2024-01-20").ms(),
+                "50000".into(),
+                "150000".into(),
+                "scheduled".into()
+            ),
+            // 12 時の予定は、その後の最初の判断時刻（日足なので翌日 0 時）
+            (
+                day("2024-01-28").ms(),
+                "30000".into(),
+                "180000".into(),
+                "scheduled".into()
+            ),
+        ]
+    );
+    // 実行の記録に入金の予定を残す
+    let json: Option<String> = c
+        .query_row(
+            "SELECT deposits_json FROM runs WHERE run_id = ?1",
+            [r.run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert_eq!(json, ScheduledDeposit::to_json(&cfg.deposits));
+
+    // 入金したお金で買い増す（最初の買いのほかに、入金の日に BTC を買う）
+    let f = fills(&db, r.run_id);
+    let buy_days: Vec<i64> = f.iter().map(|x| x.0).collect();
+    assert!(buy_days.contains(&day("2024-01-20").ms()), "{f:?}");
+    assert!(buy_days.contains(&day("2024-01-28").ms()), "{f:?}");
+    let jpy: String = c
+        .query_row(
+            "SELECT jpy_balance FROM equity_snapshots WHERE run_id = ?1 ORDER BY ts DESC LIMIT 1",
+            [r.run_id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert!(parse_dec(&jpy).unwrap() < dec("1000"), "使い切る: {jpy}");
+
+    // 入金を損益に数えない。現金の比較基準は入金の累計のまま
+    let m = report::metrics(c, r.run_id).unwrap();
+    assert_eq!((m.deposits, m.deposits_jpy), (2, dec("80000")));
+    assert_eq!(m.final_deposited_jpy, Some(dec("180000")));
+    assert_eq!(m.benchmark("cash"), Some(dec("180000")));
+    let fin = m.final_total_jpy.unwrap();
+    // BTC は毎日 +0.5% なので、損益は正で、入金の累計の 2 割より小さい
+    assert!(
+        fin > dec("180000") && fin < dec("216000"),
+        "最終評価額 {fin}"
+    );
+    let tr = m.total_return.unwrap();
+    assert!(tr > Decimal::ZERO && tr < dec("0.2"), "{tr}");
+}
+
+/// 入金の予定の書き方と、使えない組み合わせ（#109）。
+#[test]
+fn scheduled_deposits_are_validated() {
+    let text = |deposits: &str, benchmarks: &str| {
+        format!(
+            r#"
+[run]
+exchange = "ex"
+interval = "1day"
+from = "2024-01-08"
+to = "2024-02-04"
+watchlist = "main"
+initial_jpy = "100000"
+benchmarks = [{benchmarks}]
+{deposits}
+
+[strategy]
+name = "hold"
+asset = "BTC"
+
+[fees]
+mode = "historical"
+
+[exec_model]
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"
+"#
+        )
+    };
+    let ok = text(
+        "[[run.deposits]]\nat = \"2024-01-20\"\njpy = \"50000\"\n[[run.deposits]]\nat = \"2024-01-27\"\njpy = \"1000\"",
+        "\"cash\"",
+    );
+    let cfg = RunFile::parse(&ok).unwrap().to_run_config(None).unwrap();
+    assert_eq!(cfg.deposits.len(), 2);
+    assert_eq!(cfg.deposits[0].jpy, dec("50000"));
+    for (deposits, why) in [
+        (
+            "[[run.deposits]]\nat = \"2024-01-08\"\njpy = \"1\"",
+            "期間の開始",
+        ),
+        (
+            "[[run.deposits]]\nat = \"2024-03-01\"\njpy = \"1\"",
+            "期間の終わりの後",
+        ),
+        (
+            "[[run.deposits]]\nat = \"2024-01-20\"\njpy = \"0\"",
+            "額が 0",
+        ),
+        (
+            "[[run.deposits]]\nat = \"2024-01-27\"\njpy = \"1\"\n[[run.deposits]]\nat = \"2024-01-20\"\njpy = \"1\"",
+            "日時の順でない",
+        ),
+        (
+            "[[run.deposits]]\nat = \"2024-01-20\"\njpy = \"1\"\nx = 1",
+            "知らない項目",
+        ),
+    ] {
+        let t = text(deposits, "\"cash\"");
+        let r = RunFile::parse(&t).and_then(|f| f.to_run_config(None));
+        assert!(r.is_err(), "{why}");
+    }
+    // 一括購入の比較基準とは組み合わせない
+    let lump = text(
+        "[[run.deposits]]\nat = \"2024-01-20\"\njpy = \"50000\"",
+        "\"lump:BTC\"",
+    );
+    let file = RunFile::parse(&lump).unwrap();
+    let cfg = file.to_run_config(None).unwrap();
+    let (db, catalog) = setup("", None);
+    let mut s = file.build_strategy().unwrap();
+    let e = run_backtest(&db, &catalog, s.as_mut(), &cfg).err().unwrap();
+    assert!(e.to_string().contains("lump:BTC"), "{e}");
 }

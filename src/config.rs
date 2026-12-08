@@ -12,7 +12,7 @@ use crate::catalog::YieldKind;
 use crate::domain::{Interval, TimeRange, Timestamp, parse_dec};
 use crate::engine::{
     AnomalyRule, EventRule, EventRuleMode, ExchangeHaircut, ExecModel, FeeMode, OnExit, RunConfig,
-    ScenarioConfig, SweepConfig, TaxConfig, YieldConfig,
+    ScenarioConfig, ScheduledDeposit, SweepConfig, TaxConfig, YieldConfig,
 };
 use crate::execution::PriceModel;
 use crate::strategy::Strategy;
@@ -174,6 +174,19 @@ pub struct RunSection {
     pub benchmarks: Vec<String>,
     pub split_role: Option<String>,
     pub note: Option<String>,
+    /// 日付と額を指定した入金の予定（`[[run.deposits]]`、#109）
+    #[serde(default)]
+    pub deposits: Vec<DepositSection>,
+}
+
+/// 入金の予定の 1 行（#109）。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepositSection {
+    /// 入金する日（JST の日付か RFC 3339）。この時刻以後の最初の判断時刻に入金する
+    pub at: String,
+    /// 入金の額（円）
+    pub jpy: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -583,6 +596,17 @@ impl RunFile {
                 Ok(rule)
             })
             .transpose()?;
+        let deposits = r
+            .deposits
+            .iter()
+            .map(|d| {
+                Ok(ScheduledDeposit {
+                    at: Timestamp::parse(&d.at)?,
+                    jpy: parse_dec(&d.jpy)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ScheduledDeposit::validate_all(&deposits, &range)?;
         Ok(RunConfig {
             exchange: r.exchange.clone(),
             interval: Interval::parse(&r.interval)?,
@@ -618,6 +642,7 @@ impl RunFile {
                 })
                 .transpose()?,
             scenario,
+            deposits,
         })
     }
 

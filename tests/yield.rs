@@ -174,6 +174,7 @@ fn config(initial: &str, to_day: i64) -> RunConfig {
         anomaly_rule: None,
         tax: None,
         scenario: None,
+        deposits: Vec::new(),
     }
 }
 

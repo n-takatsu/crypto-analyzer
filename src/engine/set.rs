@@ -177,6 +177,7 @@ fn insert_parent(db: &Db, catalog: &Catalog, candidates: &[Candidate], mode: &st
             market_events_digest: None,
             tax_json: None,
             scenario_json: None,
+            deposits_json: None,
             conditions_digest: None,
             initial_jpy: first.initial_jpy,
             code_version: first.code_version.as_deref(),

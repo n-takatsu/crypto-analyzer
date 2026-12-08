@@ -15,7 +15,7 @@ use crate::{Error, Result};
 /// 新規作成用のスキーマ（`schema.sql`。常に最新のスキーマ全体）。
 pub const SCHEMA_SQL: &str = include_str!("../../schema.sql");
 /// このコードが想定するスキーマのバージョン（`schema.sql` が記録するバージョン。移行の最後のバージョン）。
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// スキーマの SQL が作るテーブルと列（テーブル名 → 列名）。SQL を空のメモリ上のデータベースに当てて調べる。
 fn tables_of(sql: &str) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
