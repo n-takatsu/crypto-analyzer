@@ -5,6 +5,7 @@ pub mod candles;
 pub mod migrations;
 pub mod runs;
 
+use crate::files::ShowPath as _;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -14,7 +15,7 @@ use crate::{Error, Result};
 /// 新規作成用のスキーマ（`schema.sql`。常に最新のスキーマ全体）。
 pub const SCHEMA_SQL: &str = include_str!("../../schema.sql");
 /// このコードが想定するスキーマのバージョン（`schema.sql` が記録するバージョン。移行の最後のバージョン）。
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// スキーマの SQL が作るテーブルと列（テーブル名 → 列名）。SQL を空のメモリ上のデータベースに当てて調べる。
 fn tables_of(sql: &str) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
@@ -235,7 +236,7 @@ impl Db {
                     let backup = backup_before_migration(&self.conn, p, v)?;
                     tracing::info!(
                         "スキーマを v{v} から v{latest} に移行します（移行前の複製: {}）",
-                        backup.display()
+                        backup.shown()
                     );
                 }
                 migrations::migrate_after_snapshot(
@@ -411,7 +412,7 @@ fn backup_before_migration(
                     std::fs::rename(&partial, &backup)
                 }
             })
-            .map_err(|e| Error::Invalid(format!("{} を作れません: {e}", backup.display())))?;
+            .map_err(|e| Error::Invalid(format!("{} を作れません: {e}", backup.shown())))?;
         Ok(())
     })();
     let _ = std::fs::remove_file(&partial);
@@ -449,7 +450,7 @@ pub(crate) fn file_path(path: &Path) -> std::path::PathBuf {
 /// 元のファイルの権限は写さない（持ち主・グループが違うと、同じ権限でも読める人が変わるため）。
 pub(crate) fn create_private_file(path: &Path) -> Result<()> {
     try_create_private_file(path)
-        .map_err(|e| Error::Invalid(format!("{} を作れません: {e}", path.display())))
+        .map_err(|e| Error::Invalid(format!("{} を作れません: {e}", path.shown())))
 }
 
 /// 持ち主だけが読み書きできる空のファイルを新しく作る（同じ名前があれば `AlreadyExists` のまま返す）。

@@ -8,6 +8,7 @@
 //!   今のデータベースを別名で残してから、写しと置き換える。写しが古いスキーマなら、次に開いたときに
 //!   移行する（#28）。
 
+use crate::files::ShowPath as _;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
@@ -129,7 +130,7 @@ pub fn backup(
             None => Ok(None),
             Some((id, Some(rec))) if rec != db_id => Err(format!(
                 "状態ファイル {} は別のデータベース（識別子 {rec}）の実行 {id} を指しているため、記録を残しませんでした。このデータベースの識別子は {db_id} です（--db と --state-file の組み合わせを確かめてください）",
-                st.path().display()
+                st.path().shown()
             )),
             Some((id, _)) => Ok(Some(id)),
         })
@@ -220,7 +221,7 @@ pub fn backup(
             Ok(None) => true,
             Ok(Some(i)) => i == db_id,
             Err(e) => {
-                unreadable.get_or_insert_with(|| format!("{}（{e}）", p.display()));
+                unreadable.get_or_insert_with(|| format!("{}（{e}）", p.shown()));
                 true
             }
         });
@@ -263,7 +264,7 @@ pub fn backup(
         if let Some(newer) = ambiguous {
             prune_skipped = Some(format!(
                 "番号のない写し {} が番号付きの写しより後に作られているため、作った順を決められず、--keep で古い写しを消しませんでした。不要な写しを手で消すか、番号のない写しを別の場所へ移してください",
-                newer.display()
+                newer.shown()
             ));
             found.clear();
         }
@@ -298,7 +299,7 @@ pub fn check_restorable(check: &Check, path: &Path) -> Result<()> {
     if !check.ok {
         return Err(Error::Invalid(format!(
             "写し {} が壊れています（{}）",
-            path.display(),
+            path.shown(),
             check.detail
         )));
     }
@@ -306,11 +307,11 @@ pub fn check_restorable(check: &Check, path: &Path) -> Result<()> {
         Some(v) if (1..=SCHEMA_VERSION).contains(&v) => Ok(()),
         Some(v) => Err(Error::Invalid(format!(
             "写し {} のスキーマ（v{v}）はこのプログラム（v{SCHEMA_VERSION}）で開けません",
-            path.display()
+            path.shown()
         ))),
         None => Err(Error::Invalid(format!(
             "写し {} にスキーマのバージョンの記録がありません（このツールのデータベースではありません）",
-            path.display()
+            path.shown()
         ))),
     }
 }
@@ -409,7 +410,7 @@ fn publish_with(partial: &Path, dir: &Path, name: &str, hard_link: bool) -> Resu
     }
     Err(Error::Invalid(format!(
         "{} に写しの名前を決められませんでした（{name}.bak などがすでにあります）",
-        dir.display()
+        dir.shown()
     )))
 }
 
@@ -420,7 +421,7 @@ fn discard_partial(partial: &Path, e: Error) -> Error {
         Ok(()) => e,
         Err(r) => Error::Invalid(format!(
             "{e}（作りかけの写し {} を消せませんでした: {r}。手で消してください）",
-            partial.display()
+            partial.shown()
         )),
     }
 }
@@ -493,7 +494,7 @@ pub fn has_paper_run(path: &Path, run_id: i64) -> Result<bool> {
 
 pub fn verify(path: &Path) -> Result<Check> {
     if !path.is_file() {
-        return Err(Error::NotFound(format!("写し {}", path.display())));
+        return Err(Error::NotFound(format!("写し {}", path.shown())));
     }
     let conn = match Connection::open_with_flags(
         file_path(path),
@@ -669,7 +670,7 @@ pub fn check_no_pending_restore(db_path: &Path) -> Result<()> {
     match std::fs::read_to_string(&marker) {
         Ok(detail) => Err(Error::Invalid(format!(
             "前回の復元（db restore）が途中で止まっています（印: {}）。同じ写しでもう一度 db restore --yes を行うか、docs/operations.md の「復元が途中で止まったとき」の手順でデータベースと状態ファイルを確かめてから印を消してください。印の内容: {}",
-            marker.display(),
+            marker.shown(),
             detail.trim().replace('\n', "、")
         ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -702,13 +703,13 @@ fn sqlite_path(path: &Path) -> Result<&str> {
     let s = path.to_str().ok_or_else(|| {
         Error::Invalid(format!(
             "{} は名前が UTF-8 でないため、写しを作れません（UTF-8 の名前の場所を使ってください）",
-            path.display()
+            path.shown()
         ))
     })?;
     if !path.is_absolute() || s.starts_with("file:") {
         return Err(Error::Invalid(format!(
             "{} は絶対パスでないため、写しを作れません",
-            path.display()
+            path.shown()
         )));
     }
     Ok(s)
@@ -817,7 +818,7 @@ pub fn restore_checked(
             keep_file(&live(ext), &kept_of(ext)).map_err(|e| {
                 Error::Invalid(format!(
                     "今のデータベースを残せないため復元しません（{}: {e}）",
-                    live(ext).display()
+                    live(ext).shown()
                 ))
             })?;
             linked.push(kept_of(ext));
@@ -837,7 +838,7 @@ pub fn restore_checked(
         let mut errs = Vec::new();
         for ext in SIDECARS {
             if let Err(e) = remove_if_exists(&live(ext)) {
-                errs.push(format!("{}: {e}", live(ext).display()));
+                errs.push(format!("{}: {e}", live(ext).shown()));
             }
         }
         // 置き換えた分の -wal などを消せなければ、元の本体と組み合わさらないよう、ここで止める
@@ -853,19 +854,19 @@ pub fn restore_checked(
             if let Err(e) = r {
                 let _ = std::fs::remove_file(&back);
                 // 本体を戻せなければ、元の -wal などは戻さない（写しの本体と組み合わさらないように）
-                return Err(format!("{}: {e}", db_path.display()));
+                return Err(format!("{}: {e}", db_path.shown()));
             }
         } else if let Err(e) = remove_if_exists(&db_path) {
             // 置き換えた DB を消せなければ、元の -wal などは戻さない（組み合わさらないように）
-            return Err(format!("{}: {e}", db_path.display()));
+            return Err(format!("{}: {e}", db_path.shown()));
         }
         for ext in exts.iter().filter(|e| !e.is_empty()) {
             if let Err(e) = keep_file(&kept_of(ext), &live(ext)) {
-                errs.push(format!("{}: {e}", live(ext).display()));
+                errs.push(format!("{}: {e}", live(ext).shown()));
             }
         }
         if let Err(e) = sync_dir(&dir) {
-            errs.push(format!("{}: {e}", dir.display()));
+            errs.push(format!("{}: {e}", dir.shown()));
         }
         if !errs.is_empty() {
             return Err(errs.join("; "));
@@ -881,7 +882,7 @@ pub fn restore_checked(
         Ok(()) => Error::Invalid(format!("{what}。元に戻しました")),
         Err(u) => Error::Invalid(format!(
             "{what}。元に戻しきれませんでした（{u}）。置き換える前のデータベースは {}（と同じ名前に -wal・-shm・-journal を付けたもの）に残っています",
-            kept.display()
+            kept.shown()
         )),
     };
     // 印を作ってから置き換える（途中で止まったことを、次に使うプロセスが分かるように、#34）。
@@ -901,7 +902,7 @@ pub fn restore_checked(
             return Err(e.into());
         }
     };
-    let state_line = state.map(|p| format!("状態ファイル={}", p.display()));
+    let state_line = state.map(|p| format!("状態ファイル={}", p.shown()));
     if let Some(prev) = &previous {
         let required: Vec<&str> = prev
             .lines()
@@ -924,8 +925,8 @@ pub fn restore_checked(
         create_private_file(&pending_tmp)?;
         let mut entry = format!(
             "写し={}\n置き換える前のデータベース={}\n始めた時刻={stamp}\n",
-            from.display(),
-            kept.display()
+            from.shown(),
+            kept.shown()
         );
         if let Some(l) = &state_line {
             entry.push_str(l);
@@ -958,7 +959,7 @@ pub fn restore_checked(
         let _ = std::fs::remove_file(&tmp);
         return Err(Error::Invalid(format!(
             "復元の途中を示す印 {} を作れないため復元しません: {e}",
-            pending.display()
+            pending.shown()
         )));
     }
     // 元に戻せたら印を消す（戻しきれなければ残す）。やり直しのときは消さない（戻したのは今回
@@ -992,11 +993,11 @@ pub fn restore_checked(
         let mut errs = Vec::new();
         for ext in &removed {
             if let Err(r) = keep_file(&kept_of(ext), &live(ext)) {
-                errs.push(format!("{}: {r}", live(ext).display()));
+                errs.push(format!("{}: {r}", live(ext).shown()));
             }
         }
         if let Err(r) = sync_dir(&dir) {
-            errs.push(format!("{}: {r}", dir.display()));
+            errs.push(format!("{}: {r}", dir.shown()));
         }
         let u = if errs.is_empty() {
             for ext in &exts {
@@ -1553,8 +1554,8 @@ mod tests {
             pending_restore_path(&canon),
             format!(
                 "写し={}\n置き換える前のデータベース={}\n始めた時刻=x\n",
-                bak.display(),
-                earlier.display()
+                bak.shown(),
+                earlier.shown()
             ),
         )
         .unwrap();

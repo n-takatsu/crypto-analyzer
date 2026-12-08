@@ -634,6 +634,15 @@ sequenceDiagram
 - **税額の見込み**（`report::tax::estimate`）: 実行設定の `[tax] rate`（利用者が指定する税率。コードに決め打ちの税率は書かない）を `runs.tax_json` に記録し、`report` に移動平均法の実現損益・保有の含み益（評価額 − 取得価額）と、それぞれに税率を当てた税額の見込みを出す。他の所得との通算・控除・年ごとの区切りは考えない概算で、税務上の判断は利用者が行う。
 - 範囲外: 実際の取引所口座の残高の読み込み（API キーが必要。本番移行の検討で扱う）、税制の内容をコードに組み込むこと、本番（実売買）。積立から売買への切替予定は #23 で扱う（§6.4）。
 
+### 6.3.1 日付と額を指定した入金（#109）
+
+- 実行設定の `[[run.deposits]]`（`at`・`jpy`）を `RunConfig.deposits`（`ScheduledDeposit` の時刻の順）にする。日時は実行の期間の開始より後・終わりまで、額は正、日時は重ならない（`ScheduledDeposit::validate_all`。設定の読み込みと、engine の `validate_with_deposits` で確かめる）。
+- engine の `credit_scheduled` が、積立の入金（`credit_deposits`）の後に、`at` が判断時刻以前でまだ入金していない予定を入金する。入金の処理（JPY 残高・入金の累計・`pre_deposit_jpy`・`deposits` の記録・比較基準への入金）は積立と共通（`apply_deposit`）。`deposits.kind` は積立が `periodic`、予定が `scheduled`。同じ判断時刻に積立と予定の入金が重なれば、`pre_deposit_jpy` は最初の入金の前の評価額。
+- 入金したお金の使い方は戦略を変えずに決まる: 目標の銘柄を持っていれば、JPY の残高が保有の評価額の 1% 以上で買い増す（`can_buy_more`）。JPY で待機中なら待機を続ける。
+- 入金した予定の数は状態の写し（`Checkpoint.scheduled_done`）に残し、デモの再開で二重に入金しない。中断中の予定は再開後の最初の判断時刻に入金する（積立の期間の見送り #27 とは違い、資金を足した事実は変わらないため）。
+- 予定は `runs.deposits_json` に残し、同じ条件の実行の判定（画面・`compare` の候補）に含める。
+- 一括購入の比較基準（`lump:`）・利確分の移送・利回りサービス・評価分析とは組み合わせない（一括購入は最初に入金の合計を持つ、移送は元手を基準にする、利回りサービスは保有の乗り換えを前提にする、評価分析は窓ごとに期間が変わるため）。
+
 ### 6.4 段階の切替と延期（#23）
 
 例えば「初めは積立、予定日から売買」のように、戦略を段階ごとに切り替える。切替の時期・移り先の戦略・延期の条件は利用者が決める（本ツールは推奨の時期や条件を持たない）。
@@ -915,7 +924,7 @@ pub struct Position {
 | `transfers` | `recorder`（`sweep` の結果） | 移送時 |
 | `scenario_events` | `recorder`（`engine` のストレスシナリオ、§9.6） | シナリオ損失の発生時 |
 | `cost_basis_events` | `recorder`（`portfolio` の結果） | 取得・処分の事象ごと |
-| `deposits` | `recorder`（engine の `credit_deposits`） | 積立の期間に入った最初の判断時刻（#22） |
+| `deposits` | `recorder`（engine の `credit_deposits`・`credit_scheduled`） | 積立の期間に入った最初の判断時刻（#22）、入金の予定の日時以後の最初の判断時刻（#109） |
 | `phase_events` | `recorder`（engine の `update_phase`） | 段階の開始・切替・延期（#23） |
 | `run_checkpoints` | `recorder`（engine の tick の最後） | デモの判断時刻ごと（再開に使う状態の写し、#17） |
 | `run_gaps` | `recorder`（engine の tick の最後） | デモを再開して最初に処理した判断時刻（中断した区間と、中断中に期限を迎えたものの説明、#17） |
@@ -946,6 +955,7 @@ pub struct Position {
   |---|---|---|
   | v2 | `0002_deposit_pnl_views.sql` | 入金のある実行で、ビューの損益・損益率に入金額が入らないようにする（#36）。`v_daily_pnl`（日次損益から入金を差し引く。`deposited_jpy`・`deposit_jpy` の列を足す）と `v_run_summary`（損益率・最大ドローダウンを入金を除く時間加重の指数で求める。`final_deposited_jpy`・`pnl_jpy` の列を足す）を作り直す。入金のない実行の値は変わらない |
   | v3 | `0003_deleted_runs.sql` | 消した実行の記録 `deleted_runs` を足す（#32）。`runs delete` で消した実行を残し、新しい実行の ID を `runs` と `deleted_runs` の最大の ID の次にして、ID を使い回さない |
+  | v6 | `0006_scheduled_deposits.sql` | 日付と額を指定した入金（#109）。`runs.deposits_json` と `deposits.kind`（`periodic`・`scheduled`。既存の行は `periodic`）を足す |
   | v4 | `0004_db_identity.sql` | データベースの識別子 `db_identity` を足す（#42）。移行のときにランダムな値を決める（写しと復元したデータベースは元と同じ値）。状態ファイル・`<写し>.state` と一緒に記録して別のデータベースとの組み合わせを見つけ、`--keep` で消す写しもこの値で決める |
 - 移行 SQL には、テーブルの再構築・既存行の値の補完・影響するビューの作り直しを含める。
 - 新規作成（`schema.sql`）も移行 SQL も、**全体を 1 つのトランザクションで適用し、`schema_version` への記録は最後に行う**。移行 SQL は 1 つずつ別のトランザクションで当て、`BEGIN`・`COMMIT`・`schema_version` への記録は移行 SQL に書かない（適用する側が行う）。

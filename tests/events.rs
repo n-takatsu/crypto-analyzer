@@ -187,6 +187,7 @@ fn config(event_rule: Option<EventRule>, anomaly_rule: Option<AnomalyRule>) -> R
         anomaly_rule,
         tax: None,
         scenario: None,
+        deposits: Vec::new(),
     }
 }
 

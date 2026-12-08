@@ -14,6 +14,10 @@ initial_jpy = "50000"
 benchmarks = ["hold:ETH", "equal_weight:main", "cash"]   # hold:BTC は常に含まれる
 # split_role = "train"       # 探索用（train）／確認用（test）の区別
 # note = "メモ"
+# 途中の入金（#109。任意）。日時の早い順に書く。比較基準にも同じ額を入金し、損益には数えない
+# [[run.deposits]]
+# at = "2024-06-01"
+# jpy = "50000"
 
 [strategy]
 name = "hold"

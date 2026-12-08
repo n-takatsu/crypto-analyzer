@@ -11,6 +11,7 @@
 //!   総当たり（`grid`）の結果は見るだけ（実行はコマンドで行う）。評価分析（`evaluate`）は「パラメータを探す」
 //!   の画面からも動かせる（#83）。
 
+use crate::files::ShowPath as _;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -500,7 +501,8 @@ fn same_condition_runs(conn: &Connection, id: i64) -> Result<Vec<i64>> {
           AND o.fee_mode = r.fee_mode AND o.fee_exchange IS r.fee_exchange
           AND o.fee_override_json IS r.fee_override_json AND o.exec_model_json = r.exec_model_json
           AND o.sweep_json IS r.sweep_json AND o.yield_json IS r.yield_json
-          AND o.scenario_json IS r.scenario_json AND o.event_rule_json IS r.event_rule_json
+          AND o.scenario_json IS r.scenario_json AND o.deposits_json IS r.deposits_json
+          AND o.event_rule_json IS r.event_rule_json
           AND o.anomaly_rule_json IS r.anomaly_rule_json
           AND o.market_events_digest IS r.market_events_digest AND o.tax_json IS r.tax_json
           AND o.conditions_digest IS r.conditions_digest AND o.initial_jpy = r.initial_jpy
@@ -536,6 +538,48 @@ fn runs_count_html(conn: &Connection) -> Result<String> {
              比較などの中の実行（候補）は、親の実行のページか、「同じ条件の実行」の欄から開きます。</p>"
         )
     })
+}
+
+/// 画面の「途中の入金」（1 行に「日付 金額」）から、実行設定の `[[run.deposits]]` の行を作る（#109）。
+/// 空なら空の文字列。日付と金額の形だけをここで確かめ、期間の中か・順などは設定の読み込みで確かめる。
+fn deposits_toml(text: &str) -> Result<String> {
+    let mut out = String::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '、')
+            .filter(|p| !p.is_empty())
+            .collect();
+        let [at, jpy] = parts.as_slice() else {
+            return Err(Error::Invalid(format!(
+                "途中の入金の {} 行目は「日付 金額」の形で書いてください（例: 2025-06-01 100000）: {line}",
+                i + 1
+            )));
+        };
+        Timestamp::parse(at).map_err(|_| {
+            Error::Invalid(format!(
+                "途中の入金の {} 行目の日付を読めません（YYYY-MM-DD で書いてください）: {at}",
+                i + 1
+            ))
+        })?;
+        let jpy = jpy.replace('_', "");
+        crate::domain::parse_dec(&jpy).map_err(|_| {
+            Error::Invalid(format!(
+                "途中の入金の {} 行目の金額を読めません（円の数で書いてください）: {jpy}",
+                i + 1
+            ))
+        })?;
+        let _ = write!(
+            out,
+            "\n[[run.deposits]]\nat = {}\njpy = {}\n",
+            toml::Value::String((*at).to_string()),
+            toml::Value::String(jpy)
+        );
+    }
+    Ok(out)
 }
 
 /// 画面の入力から、`[strategy]` の表を作る（入れた項目だけを書く。値の確かめは設定の読み込みで行う）。
@@ -707,7 +751,7 @@ impl App {
         let _ = write!(
             b,
             "<p class=\"note\">操作画面を起動したフォルダー（{}）の実行設定ファイルから選びます。2 つ以上選ぶと、複数パターンの比較（取引所・足の間隔・期間・元手をそろえたもの）として順に動かします。</p>",
-            esc(&self.out_dir.display().to_string())
+            esc(&self.out_dir.shown().to_string())
         );
         if runnable.is_empty() {
             b.push_str("<p>実行できる実行設定ファイルがありません。下の「実行設定を作る」か、初回セットアップで作ってください。</p>");
@@ -827,6 +871,8 @@ impl App {
                  <label>期間の終わり <input name=\"to\" value=\"{to}\" size=\"12\"></label> \
                  <label>元手（円） <input name=\"initial_jpy\" value=\"{initial}\" size=\"10\"></label><br>\
                  <span class=\"note\">期間と元手は、初回セットアップと同じく 1 年前から今日まで・{default_initial} 円で始めます（比べる実行どうしは、取引所・足の間隔・期間・元手をそろえてください）。</span></p>\
+                 <p><label>途中の入金（任意。1 行に「日付 金額」） <textarea name=\"deposits\" rows=\"3\" cols=\"30\" placeholder=\"2025-06-01 100000\">{deposits}</textarea></label><br>\
+                 <span class=\"note\">期間の途中で資金を足した場合を試せます（#109）。その日以後の最初の判断時刻に入金し、戦略の目標に沿って使います（目標の銘柄を持っていれば買い増し、JPY で待機中なら待機を続けます）。比較基準にも同じ日に同じ額を入金し、損益・損益率には入金を数えません。</span></p>\
                  <p>比較基準（任意）: {bench}<br><label>そのほかの比較基準（任意。カンマ区切り） <input name=\"benchmarks\" value=\"{bench_other}\" size=\"30\"></label><br>\
                  <span class=\"note\">BTC のバイ・アンド・ホールドは常に含まれます。そのほかの比較基準の書き方: hold:&lt;銘柄&gt;（その銘柄を持ち続ける）、equal_weight:&lt;銘柄リスト&gt;（均等に持ち続ける）、cash（現金のまま）。銘柄にはローソク足が要ります（名前にマウスを重ねると、設定ファイルでの書き方が出ます）。</span></p>\
                  <p><label>戦略 <select name=\"strategy\">{st}</select></label></p>\
@@ -852,6 +898,7 @@ impl App {
                 from = esc(pick("from").unwrap_or(&default_from)),
                 to = esc(pick("to").unwrap_or(&default_to)),
                 initial = esc(pick("initial_jpy").unwrap_or(setup::DEFAULT_INITIAL_JPY)),
+                deposits = esc(pick("deposits").unwrap_or("")),
                 default_initial = setup::DEFAULT_INITIAL_JPY,
                 half_spread = esc(pick("half_spread_rate").unwrap_or("0.0005")),
                 slippage = esc(pick("slippage_rate").unwrap_or("0.0005")),
@@ -1176,8 +1223,22 @@ impl App {
                                 benchmarks.push(b.clone());
                             }
                         }
+                        let deposits = if r.deposits.is_empty() {
+                            String::new()
+                        } else {
+                            let total: rust_decimal::Decimal = r
+                                .deposits
+                                .iter()
+                                .filter_map(|d| crate::domain::parse_dec(&d.jpy).ok())
+                                .sum();
+                            format!(
+                                " / 途中の入金 {} 回（合計 {} 円）",
+                                r.deposits.len(),
+                                crate::domain::fmt_dec(total)
+                            )
+                        };
                         Ok(format!(
-                            "{strategy} / {} / {} / {}〜{} / 銘柄リスト {}{members} / 比較基準 {} / 元手 {} 円",
+                            "{strategy} / {} / {} / {}〜{} / 銘柄リスト {}{members} / 比較基準 {} / 元手 {} 円{deposits}",
                             r.exchange,
                             r.interval,
                             r.from,
@@ -1403,6 +1464,7 @@ impl App {
             "benchmarks".into(),
             toml::Value::Array(benchmarks.iter().map(|b| s(b)).collect()),
         );
+        let deposits = deposits_toml(form.get("deposits").unwrap_or(""))?;
         let strategy = strategy_table(form)?;
         let mut fees = toml::Table::new();
         fees.insert("mode".into(), s("historical"));
@@ -1427,9 +1489,10 @@ impl App {
              #   crypto-analyzer backtest --config <このファイル>\n\
              #\n\
              # パラメータの値は利用者が入れたもので、本ツールが推奨する値ではありません（本ツールは投資助言を行いません）。\n\
-             # 約定の見積もり（[exec_model]）の既定値は動作確認用の例です。\n\n{}\n{}\n{}\n{}",
+             # 約定の見積もり（[exec_model]）の既定値は動作確認用の例です。\n\n{}{}\n{}\n{}\n{}",
             now().to_jst_date(),
             section("run", &run)?,
+            deposits,
             section("strategy", &strategy)?,
             section("fees", &fees)?,
             section("exec_model", &em)?,
@@ -1443,7 +1506,7 @@ impl App {
         let mut b = format!(
             "<p>実行設定ファイル {} を作りました（{}）。<a href=\"{}\">バックテストのページ</a>で選んで実行できます。</p>",
             esc(&name),
-            esc(&self.out_dir.display().to_string()),
+            esc(&self.out_dir.shown().to_string()),
             self.link("backtest")
         );
         b.push_str(&warnings_html(&warnings));
@@ -1774,6 +1837,48 @@ mod tests {
         assert_eq!(nice_step(0.3), 0.5);
         assert_eq!(nice_step(0.0), 1.0);
         assert_eq!(yen(-1_234_567.4), "-1,234,567 円");
+    }
+
+    /// 途中の入金（#109）を画面で入れると、実行設定の `[[run.deposits]]` に書き、実行の一覧の要約にも出す。
+    /// 形の読めない行は、行の番号を示して断り、入れた値を残す。
+    #[test]
+    fn config_form_writes_scheduled_deposits() {
+        let mut e = env("bt-deposits");
+        let (from, to) = prepare(&mut e);
+        let d1 = Timestamp::parse(&from)
+            .unwrap()
+            .plus_ms(5 * DAY_MS)
+            .to_jst_date();
+        let d2 = Timestamp::parse(&from)
+            .unwrap()
+            .plus_ms(9 * DAY_MS)
+            .to_jst_date();
+        let lines = format!("{d1} 50000\n\n{d2},1_000\n");
+        let mut f = momentum_fields("run.dep.toml", &from, &to);
+        f.push(("deposits", &lines));
+        let (s, body) = post(&mut e.app, "backtest/config", &f);
+        assert_eq!(s, 200, "{body}");
+        let text = std::fs::read_to_string(e.dir.join("run.dep.toml")).unwrap();
+        let (cfg, _) = load_run_config(&text).unwrap();
+        assert_eq!(cfg.deposits.len(), 2);
+        assert_eq!(cfg.deposits[0].at, Timestamp::parse(&d1).unwrap());
+        assert_eq!(cfg.deposits[1].jpy, crate::domain::dec("1000"));
+        let page = String::from_utf8(get(&mut e.app, "backtest").body).unwrap();
+        assert!(page.contains("途中の入金 2 回（合計 51000 円）"), "{page}");
+
+        let mut f = momentum_fields("run.bad.toml", &from, &to);
+        f.push(("deposits", "2025-06-01"));
+        let (s, body) = post(&mut e.app, "backtest/config", &f);
+        assert_eq!(s, 400, "{body}");
+        assert!(body.contains("途中の入金の 1 行目"), "{body}");
+        assert!(body.contains(">2025-06-01</textarea>"), "{body}");
+        // 期間の外の入金は、設定の読み込みで断る
+        let mut f = momentum_fields("run.bad.toml", &from, &to);
+        f.push(("deposits", "2000-01-01 1000"));
+        let (s, body) = post(&mut e.app, "backtest/config", &f);
+        assert_eq!(s, 400, "{body}");
+        assert!(body.contains("実行の期間の開始より後"), "{body}");
+        assert!(!e.dir.join("run.bad.toml").exists());
     }
 
     #[test]

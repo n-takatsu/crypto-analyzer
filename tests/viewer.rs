@@ -3,6 +3,7 @@
 //! - すべてのクエリが、今のスキーマで通る（テーブル・列・ビューの名前が合っている）。
 //! - 板の画面（14_book.sql）が、`book-stats`（report::book::book_stats）と同じ値を出す。
 
+use crypto_analyzer::files::ShowPath as _;
 use std::path::PathBuf;
 
 use crypto_analyzer::report;
@@ -42,11 +43,11 @@ fn every_query_compiles_against_the_current_schema() {
         assert!(
             text.lines().any(|l| l.starts_with("-- title:")),
             "{} に -- title: がありません",
-            path.display()
+            path.shown()
         );
         db.conn()
             .prepare(&body(&text))
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            .unwrap_or_else(|e| panic!("{}: {e}", path.shown()));
     }
 }
 

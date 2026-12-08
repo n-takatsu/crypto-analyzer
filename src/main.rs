@@ -1,5 +1,6 @@
 //! crypto-analyzer の CLI。引数の解析と各機能の呼び出しだけを行う。
 
+use crypto_analyzer::files::ShowPath as _;
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, BufReader};
@@ -457,14 +458,14 @@ fn init_logging(path: Option<&PathBuf>) -> Result<()> {
                 && !dir.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(dir)
-                    .with_context(|| format!("{} を作れません", dir.display()))?;
+                    .with_context(|| format!("{} を作れません", dir.shown()))?;
             }
             Some(Arc::new(Mutex::new(
                 std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(p)
-                    .with_context(|| format!("ログファイル {} を開けません", p.display()))?,
+                    .with_context(|| format!("ログファイル {} を開けません", p.shown()))?,
             )))
         }
         None => None,
@@ -521,21 +522,24 @@ fn run(cli: Cli) -> Result<()> {
         storage::backup::check_no_pending_restore(&cli.db)?;
     }
     // データベースを使う間は共有のロックを持つ（復元は占有で取り、使っているプロセスがあれば拒否する。#31）
-    let db_lock = match &cli.command {
-        Command::Db {
-            action: DbAction::Restore { .. } | DbAction::CheckBackup { .. } | DbAction::Vacuum,
-        } => None,
-        // VACUUM するときは、ほかのプロセスがいないことを確かめるため占有で取る（下で取る）
-        Command::Runs {
-            action: RunsAction::Delete { vacuum: true, .. },
-        } => None,
-        _ => Some(
-            daemon::try_lock_db_shared(&daemon::db_lock_path(&daemon::canonical_path(&cli.db)?))?
+    let db_lock =
+        match &cli.command {
+            Command::Db {
+                action: DbAction::Restore { .. } | DbAction::CheckBackup { .. } | DbAction::Vacuum,
+            } => None,
+            // VACUUM するときは、ほかのプロセスがいないことを確かめるため占有で取る（下で取る）
+            Command::Runs {
+                action: RunsAction::Delete { vacuum: true, .. },
+            } => None,
+            _ => Some(
+                daemon::try_lock_db_shared(&daemon::db_lock_path(&daemon::canonical_path(
+                    &cli.db,
+                )?))?
                 .with_context(|| {
-                format!("データベース {} を復元中のため使えません", cli.db.display())
-            })?,
-        ),
-    };
+                    format!("データベース {} を復元中のため使えません", cli.db.shown())
+                })?,
+            ),
+        };
     // ロックを取った後にも確かめる（確かめてからロックを取るまでの間に、復元が始まって途中で止まった
     // 場合に備えて。ロックを持つ間は復元が印を作れないので、この後は変わらない、#34）
     if db_lock.is_some() {
@@ -557,7 +561,7 @@ fn run(cli: Cli) -> Result<()> {
                 .as_deref()
                 .map(|p| daemon::StateFile::new(p).for_db(db_id.clone()));
             let r = storage::backup::backup(&db, &cli.db, &to, keep, state.as_ref())?;
-            println!("写しを作りました: {}", r.path.display());
+            println!("写しを作りました: {}", r.path.shown());
             if let Some(id) = r.state_recorded {
                 println!("状態ファイルの実行 {id} を写しの隣に残しました");
             }
@@ -568,7 +572,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             print_check(&r.check);
             for p in &r.removed {
-                println!("古い写しを消しました: {}", p.display());
+                println!("古い写しを消しました: {}", p.shown());
             }
             if let Some(why) = &r.prune_skipped {
                 tracing::warn!("{why}");
@@ -585,7 +589,7 @@ fn run(cli: Cli) -> Result<()> {
                 || {
                     format!(
                         "データベース {} をほかのプロセス（デモ・バックアップなど）が使っているため、VACUUM できません。止めてから行ってください",
-                        cli.db.display()
+                        cli.db.shown()
                     )
                 },
             )?;
@@ -641,7 +645,7 @@ fn run(cli: Cli) -> Result<()> {
             let _shared = match (&exclusive, vacuum) {
                 (None, true) => {
                     Some(daemon::try_lock_db_shared(&lock_path)?.with_context(|| {
-                        format!("データベース {} を復元中のため使えません", cli.db.display())
+                        format!("データベース {} を復元中のため使えません", cli.db.shown())
                     })?)
                 }
                 _ => None,
@@ -703,7 +707,7 @@ fn run(cli: Cli) -> Result<()> {
             let c = storage::backup::verify(&file)?;
             print_check(&c);
             if !c.ok {
-                bail!("写し {} に問題があります", file.display());
+                bail!("写し {} に問題があります", file.shown());
             }
         }
         Command::Db {
@@ -717,7 +721,7 @@ fn run(cli: Cli) -> Result<()> {
             let c = storage::backup::verify(&file)?;
             print_check(&c);
             if !c.ok {
-                bail!("写し {} が壊れているため復元しません", file.display());
+                bail!("写し {} が壊れているため復元しません", file.shown());
             }
             // 確認だけのときも、実際の復元と同じ基準（このプログラムで開けるスキーマか）で確かめる
             storage::backup::check_restorable(&c, &file)?;
@@ -731,26 +735,24 @@ fn run(cli: Cli) -> Result<()> {
                 Some(_) if companion.exists() => {
                     let (id, recorded_db) =
                         daemon::parse_state(&std::fs::read_to_string(&companion)?)
-                            .with_context(|| format!("{} を読めません", companion.display()))?;
+                            .with_context(|| format!("{} を読めません", companion.shown()))?;
                     // 記録が、この写しのデータベース（識別子）のものか確かめる（#42）
                     if let Some(rec) = &recorded_db
                         && storage::identity_of_file(&file)
-                            .with_context(|| {
-                                format!("写し {} の識別子を読めません", file.display())
-                            })?
+                            .with_context(|| format!("写し {} の識別子を読めません", file.shown()))?
                             .as_deref()
                             != Some(rec.as_str())
                     {
                         bail!(
                             "{} は別のデータベース（識別子 {rec}）の記録です。写し {} と組み合わせて復元しません（--state-file を付けずに復元し、状態ファイルを手で合わせてください）",
-                            companion.display(),
-                            file.display()
+                            companion.shown(),
+                            file.shown()
                         );
                     }
                     if !storage::backup::has_paper_run(&file, id)? {
                         bail!(
                             "{} の実行 {id} が写しに状態ファイルで続けられるデモの実行（複数候補・総当たりの親や候補でないもの）として見つからないため、復元しません（--state-file を付けずに復元し、状態ファイルを手で合わせてください）",
-                            companion.display()
+                            companion.shown()
                         );
                     }
                     Some((id, recorded_db))
@@ -761,7 +763,7 @@ fn run(cli: Cli) -> Result<()> {
             if !yes {
                 println!(
                     "--yes を付けると、{} を写しで置き換えます（今のデータベースは同じ場所に .before-restore-<時刻>.bak として残します）。デモなどデータベースを使うプロセスを止めてから行ってください",
-                    cli.db.display()
+                    cli.db.shown()
                 );
                 if let Some(id) = state_id {
                     println!("状態ファイルは実行 {id} に合わせます");
@@ -792,18 +794,17 @@ fn run(cli: Cli) -> Result<()> {
             let restored =
                 storage::backup::restore_checked(&cli.db, &file, state_path.as_deref(), expected)?;
             match &restored.kept {
-                Some(kept) => println!(
-                    "復元しました。置き換える前のデータベース: {}",
-                    kept.display()
-                ),
+                Some(kept) => {
+                    println!("復元しました。置き換える前のデータベース: {}", kept.shown())
+                }
                 None => println!("復元しました（置き換える前のデータベースはありませんでした）"),
             }
             // 置き換える前の組を持ち主だけの権限にできなかったら知らせる（閲覧のグループが読めるまま、#43）
             for (p, why) in &restored.not_private {
                 eprintln!(
                     "※ 置き換える前の組 {} を持ち主だけが読める権限にできませんでした（{why}）。閲覧のグループが読めるままなので、`chmod 600 {}` で直すか、確かめ終えたら消してください",
-                    p.display(),
-                    p.display()
+                    p.shown(),
+                    p.shown()
                 );
             }
             if let (Some(p), Some(st)) = (&state_file, &state) {
@@ -814,15 +815,15 @@ fn run(cli: Cli) -> Result<()> {
                         st.clone().for_db(restored_id).write(id).with_context(|| {
                             format!(
                                 "データベースは復元しましたが、状態ファイル {} を実行 {id} に合わせられませんでした。デモを始める前に合わせてください",
-                                p.display()
+                                p.shown()
                             )
                         })?;
-                        println!("状態ファイル {} を実行 {id} に合わせました", p.display());
+                        println!("状態ファイル {} を実行 {id} に合わせました", p.shown());
                     }
                     None => println!(
                         "写しの隣に状態ファイルの記録（{}）がないため、状態ファイル {} は変えていません。写しにある実行を report などで確かめ、続ける実行の ID を書くか、新しく始めるなら状態ファイルを消してから起動してください",
-                        companion.display(),
-                        p.display()
+                        companion.shown(),
+                        p.shown()
                     ),
                 }
             }
@@ -835,7 +836,7 @@ fn run(cli: Cli) -> Result<()> {
             let db = Db::open(&cli.db)?;
             println!(
                 "データベースを用意しました: {}（スキーマ v{}）",
-                cli.db.display(),
+                cli.db.shown(),
                 db.schema_version()?.unwrap_or(0)
             );
         }
@@ -844,7 +845,7 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let db = Db::open(&cli.db)?;
             let text = std::fs::read_to_string(&file)
-                .with_context(|| format!("{} を読めません", file.display()))?;
+                .with_context(|| format!("{} を読めません", file.shown()))?;
             let s = import::import_str(db.conn(), &text)?;
             println!(
                 "取り込みました: 条件の履歴 追加 {} 件・更新 {} 件、取引所・銘柄などの登録 {} 件",
@@ -900,7 +901,7 @@ fn run(cli: Cli) -> Result<()> {
             match out {
                 Some(p) => {
                     publish_new_file(&p, text.as_bytes())?;
-                    println!("条件ファイル {} に書き出しました", p.display());
+                    println!("条件ファイル {} に書き出しました", p.shown());
                 }
                 None => print!("{text}"),
             }
@@ -999,8 +1000,7 @@ fn run(cli: Cli) -> Result<()> {
             let db = Db::open(&cli.db)?;
             let iv = Interval::parse(&interval)?;
             market_data::ensure_instrument(db.conn(), &exchange, &pair)?;
-            let f =
-                File::open(&file).with_context(|| format!("{} を開けません", file.display()))?;
+            let f = File::open(&file).with_context(|| format!("{} を開けません", file.shown()))?;
             let candles = crypto_analyzer::market_data::csv::read_candles(BufReader::new(f))?;
             let now = Timestamp(chrono::Utc::now().timestamp_millis());
             let n = upsert_candles(db.conn(), &exchange, &pair, iv, &candles, "csv", now)?;
@@ -1088,7 +1088,7 @@ fn run(cli: Cli) -> Result<()> {
                     daemon::StartPlan::New => {
                         tracing::info!(
                             "状態ファイル {} に続ける実行がないため、新しく始めます",
-                            s.path().display()
+                            s.path().shown()
                         );
                         (None, false)
                     }
@@ -1269,7 +1269,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Grid { config, out } => {
             let db = Db::open(&cli.db)?;
             let text = std::fs::read_to_string(&config)
-                .with_context(|| format!("{} を読めません", config.display()))?;
+                .with_context(|| format!("{} を読めません", config.shown()))?;
             let file = RunFile::parse(&text)?;
             let spec = file.grid_spec()?;
             let cfg =
@@ -1288,9 +1288,9 @@ fn run(cli: Cli) -> Result<()> {
             print!("{}", report::grid_table(db.conn(), r.parent_run_id)?);
             if let Some(path) = out {
                 let f = File::create(&path)
-                    .with_context(|| format!("{} を作成できません", path.display()))?;
+                    .with_context(|| format!("{} を作成できません", path.shown()))?;
                 let n = report::grid_csv(db.conn(), r.parent_run_id, f)?;
-                eprintln!("{n} 行を {} に出力しました", path.display());
+                eprintln!("{n} 行を {} に出力しました", path.shown());
             }
         }
         Command::Evaluate {
@@ -1300,7 +1300,7 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let db = Db::open(&cli.db)?;
             let text = std::fs::read_to_string(&config)
-                .with_context(|| format!("{} を読めません", config.display()))?;
+                .with_context(|| format!("{} を読めません", config.shown()))?;
             let file = RunFile::parse(&text)?;
             let cfg =
                 file.to_run_config(option_env!("CRYPTO_ANALYZER_GIT_HASH").map(str::to_string))?;
@@ -1313,7 +1313,7 @@ fn run(cli: Cli) -> Result<()> {
                 if path.exists() {
                     bail!(
                         "{} は既にあります。結果は新しいファイルに書き出します（上書きしません）",
-                        path.display()
+                        path.shown()
                     );
                 }
             }
@@ -1322,7 +1322,7 @@ fn run(cli: Cli) -> Result<()> {
             {
                 bail!(
                     "--out と --write-config に同じファイル（{}）は指定できません",
-                    a.display()
+                    a.shown()
                 );
             }
             let windows = spec.windows()?;
@@ -1340,9 +1340,9 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(path) = out {
                 // 実行中に同じ名前のファイルができていても上書きしない
                 let f = File::create_new(&path)
-                    .with_context(|| format!("{} を作成できません", path.display()))?;
+                    .with_context(|| format!("{} を作成できません", path.shown()))?;
                 let n = report::walk_forward::walk_forward_csv(db.conn(), parent, f)?;
-                eprintln!("{n} 行を {} に出力しました", path.display());
+                eprintln!("{n} 行を {} に出力しました", path.shown());
             }
             if let Some(path) = write_config {
                 let r = report::walk_forward::walk_forward_report(db.conn(), parent)?;
@@ -1355,7 +1355,7 @@ fn run(cli: Cli) -> Result<()> {
                 publish_new_file(&path, out_text.as_bytes())?;
                 eprintln!(
                     "提案した係数で {} を書き出しました（反映の記録は先頭の注釈）。動いているデモには反映しません",
-                    path.display()
+                    path.shown()
                 );
             }
         }
@@ -1467,9 +1467,9 @@ fn run(cli: Cli) -> Result<()> {
             print!("{}", report::compare_table(db.conn(), &runs, h)?);
             if let Some(path) = out {
                 let f = File::create(&path)
-                    .with_context(|| format!("{} を作成できません", path.display()))?;
+                    .with_context(|| format!("{} を作成できません", path.shown()))?;
                 let n = report::compare_csv(db.conn(), &runs, h, f)?;
-                eprintln!("{n} 行を {} に出力しました", path.display());
+                eprintln!("{n} 行を {} に出力しました", path.shown());
             }
         }
         Command::Risk {
@@ -1516,11 +1516,11 @@ fn run(cli: Cli) -> Result<()> {
                 let f = File::create_new(&path).with_context(|| {
                     format!(
                         "{} を作成できません（既にあるファイルには書き出しません）",
-                        path.display()
+                        path.shown()
                     )
                 })?;
                 let n = report::risk::risk_csv(db.conn(), &runs, &opts, f)?;
-                eprintln!("{n} 行を {} に出力しました", path.display());
+                eprintln!("{n} 行を {} に出力しました", path.shown());
             }
         }
         Command::Export { run, table, out } => {
@@ -1528,7 +1528,7 @@ fn run(cli: Cli) -> Result<()> {
             let n = match out {
                 Some(path) => {
                     let f = File::create(&path)
-                        .with_context(|| format!("{} を作成できません", path.display()))?;
+                        .with_context(|| format!("{} を作成できません", path.shown()))?;
                     report::export_csv(db.conn(), run, &table, f)?
                 }
                 None => report::export_csv(db.conn(), run, &table, io::stdout().lock())?,
@@ -1613,7 +1613,7 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
     if same_db {
         bail!(
             "実行設定ファイルの書き出し先 {} は、データベース（とそれに付くファイル）と同じです。--out で別の名前を指定してください",
-            a.out.display()
+            a.out.shown()
         );
     }
     // 実行設定ファイルを上書きするかは、公開 API に問い合わせる前に決める
@@ -1622,15 +1622,12 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
         if a.yes {
             bail!(
                 "{} はすでにあります（上書きするなら --force、別の名前なら --out）",
-                a.out.display()
+                a.out.shown()
             );
         }
         let answer = ask(
             false,
-            &format!(
-                "{} はすでにあります。上書きしますか（y/n）",
-                a.out.display()
-            ),
+            &format!("{} はすでにあります。上書きしますか（y/n）", a.out.shown()),
             "n",
         )?;
         if !answer.eq_ignore_ascii_case("y") {
@@ -1716,7 +1713,7 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
         plan.benchmarks.join(", "),
         plan.since.to_jst_date(),
         fmt_dec(plan.initial_jpy),
-        a.out.display()
+        a.out.shown()
     );
     if !ask(a.yes, "始めますか（y/n）", "y")?.eq_ignore_ascii_case("y") {
         bail!("止めました");
@@ -1728,7 +1725,7 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
     let r = setup::run(db.conn(), &api, candles.as_ref(), &plan, now)?;
     println!(
         "\nデータベース {} に、売買ペア {} 件を登録しました（手数料: 一致 {} 件、新しい行 {} 件）",
-        db_path.display(),
+        db_path.shown(),
         r.sync.instruments,
         r.sync.confirmed,
         r.sync.added.len()
@@ -1766,12 +1763,12 @@ fn run_setup(db_path: &std::path::Path, a: SetupArgs) -> Result<()> {
     }
     println!(
         "実行設定 {} を作りました（戦略は「{} を保有し続ける」。ほかの戦略は examples/run.*.example.toml を参照して書き換えます）",
-        a.out.display(),
+        a.out.shown(),
         plan.hold_asset()
     );
     // 空白を含むパスも 1 つの引数になるように表示する
     let arg = |p: &std::path::Path| {
-        let s = p.display().to_string();
+        let s = p.shown().to_string();
         if s.contains(char::is_whitespace) {
             format!("\"{s}\"")
         } else {
@@ -1845,8 +1842,8 @@ fn warn_fee_gaps(catalog: &Catalog, cfg: &RunConfig, strategy: &dyn Strategy) {
 
 /// 実行設定ファイルを読み、候補の名前（ファイル名）・実行設定・戦略を返す。
 fn load_candidate(path: &PathBuf, what: &str) -> Result<(String, RunConfig, Box<dyn Strategy>)> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("{} を読めません", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("{} を読めません", path.shown()))?;
     let file = RunFile::parse(&text)?;
     if file.grid.is_some() || file.split.is_some() {
         bail!(
@@ -1875,7 +1872,7 @@ fn load_candidate(path: &PathBuf, what: &str) -> Result<(String, RunConfig, Box<
                         p["strategy"].as_str().unwrap_or("?"),
                         from
                     ),
-                    path.display()
+                    path.shown()
                 );
             }
         }
@@ -1883,7 +1880,7 @@ fn load_candidate(path: &PathBuf, what: &str) -> Result<(String, RunConfig, Box<
     let label = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.display().to_string());
+        .unwrap_or_else(|| path.shown().to_string());
     Ok((label, cfg, strategy))
 }
 
@@ -1976,7 +1973,7 @@ fn run_ui(db_path: &std::path::Path, port: u16, viewer_port: u16) -> Result<()> 
         created,
     } = launch::open(db_path, port, viewer_port)?;
     if created {
-        println!("データベース {} を新しく作りました", db_path.display());
+        println!("データベース {} を新しく作りました", db_path.shown());
     }
     let stop = Arc::new(AtomicBool::new(false));
     let mut app = app.with_quit(stop.clone());
@@ -1990,7 +1987,7 @@ fn run_ui(db_path: &std::path::Path, port: u16, viewer_port: u16) -> Result<()> 
     println!("  {url}");
     println!(
         "この URL は {} にも書きました（持ち主だけが読めるファイル。終了すると消します）。URL を人に渡さないでください。",
-        url_file.path().display()
+        url_file.path().shown()
     );
     println!("Ctrl+C か、画面の上の帯の「終了」で止めます。");
     // 知らせを作れなくても、起動は続ける
@@ -2038,7 +2035,7 @@ fn proposal_header(
             "書き出した日時: {}",
             Timestamp(chrono::Utc::now().timestamp_millis()).to_jst_string()
         ),
-        format!("元の設定ファイル: {}", source.display()),
+        format!("元の設定ファイル: {}", source.shown()),
         format!("元の係数: {original}"),
         format!("反映した係数: {}", r.params[i]),
         format!(
