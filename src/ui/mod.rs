@@ -602,10 +602,13 @@ impl App {
 body {{ font-family: system-ui, sans-serif; margin: 0; color: #1d232a; background: #f7f8fa; }}
 header {{ background: #1d3557; color: #fff; padding: 0.6rem 1rem; display: flex; gap: 1.2rem; align-items: baseline; flex-wrap: wrap; }}
 header a {{ color: #fff; }}
-header .quit {{ margin-left: auto; }}
+header .bar {{ display: contents; }}
+header nav {{ order: 1; flex: 1 1 20rem; display: flex; gap: 0.4rem 1.2rem; flex-wrap: wrap; }}
+header .quit {{ order: 2; margin-left: auto; }}
 header .quit form {{ display: inline; border: 0; padding: 0; margin: 0; background: none; }}
 main {{ padding: 1rem; max-width: 100rem; }}
 table {{ border-collapse: collapse; background: #fff; }}
+main table {{ display: block; width: fit-content; max-width: 100%; overflow-x: auto; }}
 th, td {{ border: 1px solid #d0d5dc; padding: 0.3rem 0.6rem; text-align: left; vertical-align: top; }}
 th {{ background: #eef1f5; }}
 .note {{ color: #555; font-size: 0.9rem; }}
@@ -614,14 +617,16 @@ th {{ background: #eef1f5; }}
 .stopped {{ color: #b3261e; font-weight: bold; }}
 form {{ background: #fff; border: 1px solid #d0d5dc; padding: 0.5rem 0.8rem; margin: 0.5rem 0; }}
 td form {{ border: 0; padding: 0; margin: 0; background: none; }}
-input, select, button {{ font: inherit; }}
+input, select, button, textarea {{ font: inherit; }}
+input:not([type=checkbox]):not([type=radio]), select, textarea {{ max-width: 100%; box-sizing: border-box; }}
+main p, main li, main dd {{ overflow-wrap: break-word; }}
 .wide {{ overflow-x: auto; }}
 .wide th, .wide td {{ white-space: nowrap; }}
 svg {{ background: #fff; border: 1px solid #d0d5dc; max-width: 100%; height: auto; box-sizing: border-box; }}
 .legend {{ list-style: none; padding: 0; display: flex; gap: 0.4rem 1.4rem; flex-wrap: wrap; }}
 .picks {{ display: inline-flex; flex-wrap: wrap; gap: 0.2rem 0.9rem; vertical-align: top; }}
 .swatch {{ display: inline-block; width: 2rem; vertical-align: middle; margin-right: 0.4rem; }}
-fieldset {{ border: 1px solid #d0d5dc; margin: 0.4rem 0; padding: 0.3rem 0.6rem; }}
+fieldset {{ border: 1px solid #d0d5dc; margin: 0.4rem 0; padding: 0.3rem 0.6rem; min-width: 0; }}
 legend {{ font-weight: bold; }}
 .trial {{ display: grid; grid-template-columns: minmax(18rem, 28rem) minmax(0, 1fr); gap: 1rem; align-items: start; }}
 .trial-result {{ position: sticky; top: 0.5rem; min-width: 0; }}
@@ -631,10 +636,29 @@ legend {{ font-weight: bold; }}
 .param {{ margin: 0.2rem 0 0.4rem; }}
 .guide {{ display: block; margin-left: 1rem; }}
 .glossary dd {{ margin-left: 1rem; }}
+/* 幅の狭い画面（スマホなど、#113）。PC の表示は変えない */
+@media (max-width: 40rem) {{
+  header {{ display: block; padding: 0.4rem 0.6rem 0; }}
+  header .bar {{ display: flex; align-items: center; gap: 0.6rem; min-height: 2.5rem; }}
+  header nav {{ flex-wrap: nowrap; overflow-x: auto; white-space: nowrap; gap: 0; margin: 0 -0.6rem; padding: 0 0.3rem; }}
+  header nav a {{ display: inline-block; padding: 0.6rem 0.5rem; }}
+  main {{ padding: 0.6rem; }}
+  th {{ white-space: nowrap; }}
+  h1 {{ font-size: 1.5rem; margin: 0.4rem 0 0.8rem; }}
+  h2 {{ font-size: 1.2rem; }}
+  .wide th:first-child, .wide td:first-child {{ position: sticky; left: 0; }}
+  .wide td:first-child {{ background: #fff; }}
+  .wide > svg {{ max-width: none; width: 40rem; }}
+  .wide > svg text {{ font-size: 15px; }}
+  form {{ padding: 0.5rem 0.6rem; }}
+  button, select, input:not([type=checkbox]):not([type=radio]) {{ min-height: 2.5rem; }}
+  input[type=checkbox], input[type=radio] {{ width: 1.2rem; height: 1.2rem; vertical-align: middle; }}
+  td a, li a {{ display: inline-block; min-width: 1.5rem; padding: 0.2rem 0; }}
+}}
 </style>
 </head>
 <body>
-<header><strong>crypto-analyzer 操作画面</strong><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/try">試算</a><a href="/{token}/search">パラメータを探す</a><a href="/{token}/backtest">バックテスト</a><a href="/{token}/runs">実行結果</a><a href="/{token}/export">条件ファイルに書き出す</a>{quit}</header>
+<header><div class="bar"><strong>crypto-analyzer 操作画面</strong>{quit}</div><nav aria-label="画面"><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/try">試算</a><a href="/{token}/search">パラメータを探す</a><a href="/{token}/backtest">バックテスト</a><a href="/{token}/runs">実行結果</a><a href="/{token}/export">条件ファイルに書き出す</a></nav></header>
 <main>
 <h1>{title}</h1>
 {body}
@@ -968,6 +992,9 @@ mod tests {
         // 閲覧ツールへのリンクは、合言葉を含まない、同じ名前の別のポート
         let body = String::from_utf8(a.handle(&get(&url, "localhost:8765")).body).unwrap();
         assert!(body.contains("href=\"http://localhost:8001/\""), "{body}");
+        // 幅の狭い画面向けの表示（#113）：画面の一覧は nav にまとめ、狭い画面用の CSS を持つ
+        assert!(body.contains("<nav aria-label=\"画面\">"), "{body}");
+        assert!(body.contains("@media (max-width: 40rem)"), "{body}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
