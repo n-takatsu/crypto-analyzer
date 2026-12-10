@@ -751,7 +751,7 @@ impl App {
         let _ = write!(
             b,
             "<p class=\"note\">操作画面を起動したフォルダー（{}）の実行設定ファイルから選びます。2 つ以上選ぶと、複数パターンの比較（取引所・足の間隔・期間・元手をそろえたもの）として順に動かします。</p>",
-            esc(&self.out_dir.shown().to_string())
+            esc(&self.out_dir.shown_short())
         );
         if runnable.is_empty() {
             b.push_str("<p>実行できる実行設定ファイルがありません。下の「実行設定を作る」か、初回セットアップで作ってください。</p>");
@@ -1506,7 +1506,7 @@ impl App {
         let mut b = format!(
             "<p>実行設定ファイル {} を作りました（{}）。<a href=\"{}\">バックテストのページ</a>で選んで実行できます。</p>",
             esc(&name),
-            esc(&self.out_dir.shown().to_string()),
+            esc(&self.out_dir.shown_short()),
             self.link("backtest")
         );
         b.push_str(&warnings_html(&warnings));
