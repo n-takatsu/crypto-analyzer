@@ -52,7 +52,9 @@ pub fn open(db_path: &Path, port: u16, viewer_port: u16) -> Result<Launched> {
         db_path.shown().to_string(),
         port,
         viewer_port,
-    )?;
+    )?
+    // ホームのローソク足のために、足りない日足だけを公開 API から取得する（#119）
+    .with_home_fetch(true);
     let url = app.url();
     let url_file = UrlFile::write(&url_file_path(db_path, port), &url)
         .map_err(|e| Error::Invalid(format!("合言葉つきの URL のファイルを書けません: {e}")))?;
