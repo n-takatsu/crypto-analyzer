@@ -33,6 +33,7 @@ use crate::{Error, Result};
 mod backtest;
 mod conditions;
 pub mod launch;
+mod market;
 mod refill;
 mod search;
 mod trial;
@@ -304,6 +305,10 @@ pub struct App {
     quit: Option<Arc<AtomicBool>>,
     /// ホームに出す知らせ（アプリがデータの置き場所を変えたときなど）
     notice: Option<String>,
+    /// ホームを開いたとき、足りない日足を公開 API から取得するか（#119。起動したときだけ。テストでは取得しない）
+    home_fetch: bool,
+    /// この起動中に、ホームの日足の取得を試したペア（取引所・ペア。ペアごとに 1 回だけ）
+    fetched: std::collections::HashSet<(String, String)>,
 }
 
 impl App {
@@ -328,12 +333,20 @@ impl App {
             job: Default::default(),
             quit: None,
             notice: None,
+            home_fetch: false,
+            fetched: Default::default(),
         })
     }
 
     /// 画面の上の帯に「終了」を出し、押されたら `stop` を立てる（#96）。
     pub fn with_quit(mut self, stop: Arc<AtomicBool>) -> Self {
         self.quit = Some(stop);
+        self
+    }
+
+    /// ホームを開いたとき、足りない日足を公開 API から取得する（#119）。
+    pub fn with_home_fetch(mut self, on: bool) -> Self {
+        self.home_fetch = on;
         self
     }
 
@@ -407,7 +420,7 @@ impl App {
 
     fn get(&mut self, path: &str, query: &Form, host: &str) -> Response {
         let (title, body) = match path {
-            "" => ("ホーム", self.home(host)),
+            "" => ("ホーム", self.home(host, query)),
             "backtest" => ("バックテスト", self.backtest_page()),
             "runs" => ("実行結果", self.runs_page(query)),
             "try" => ("試算", self.trial_page(query)),
@@ -671,13 +684,15 @@ legend {{ font-weight: bold; }}
         )
     }
 
-    fn home(&self, host: &str) -> Result<String> {
-        let conn = self.db.conn();
+    fn home(&mut self, host: &str, query: &Form) -> Result<String> {
         let mut b = String::new();
-        let version = self.db.schema_version()?.unwrap_or(0);
         if let Some(n) = &self.notice {
             let _ = write!(b, "<p class=\"files-notice\">{}</p>", esc(n));
         }
+        // 開いた人が最初に目で掴めるように、値動きを先頭に出す（#119）
+        b.push_str(&self.market_html(query)?);
+        let conn = self.db.conn();
+        let version = self.db.schema_version()?.unwrap_or(0);
         let _ = write!(
             b,
             "<h2>データベース</h2><p>{}（スキーマ v{version}）</p>",

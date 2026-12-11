@@ -46,7 +46,9 @@ pub fn open(db_path: &Path, port: u16, viewer_port: u16) -> Result<Launched> {
         Ok(db) => db,
         Err(m) => return Err(Error::Invalid(mismatch_guidance(m, db_path))),
     };
-    let app = App::new(db, canonical, db_path.shown_short(), port, viewer_port)?;
+    let app = App::new(db, canonical, db_path.shown_short(), port, viewer_port)?
+        // ホームのローソク足のために、足りない日足だけを公開 API から取得する（#119）
+        .with_home_fetch(true);
     let url = app.url();
     let url_file = UrlFile::write(&url_file_path(db_path, port), &url)
         .map_err(|e| Error::Invalid(format!("合言葉つきの URL のファイルを書けません: {e}")))?;
