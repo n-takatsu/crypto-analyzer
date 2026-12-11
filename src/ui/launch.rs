@@ -46,13 +46,7 @@ pub fn open(db_path: &Path, port: u16, viewer_port: u16) -> Result<Launched> {
         Ok(db) => db,
         Err(m) => return Err(Error::Invalid(mismatch_guidance(m, db_path))),
     };
-    let app = App::new(
-        db,
-        canonical,
-        db_path.shown().to_string(),
-        port,
-        viewer_port,
-    )?;
+    let app = App::new(db, canonical, db_path.shown_short(), port, viewer_port)?;
     let url = app.url();
     let url_file = UrlFile::write(&url_file_path(db_path, port), &url)
         .map_err(|e| Error::Invalid(format!("合言葉つきの URL のファイルを書けません: {e}")))?;
@@ -122,7 +116,7 @@ fn choose_dir(
             path: l.join(APP_DIR_NAME),
             notice: Some(format!(
                 "ドキュメント（{}）は OneDrive で同期されているため、データベースはこちらに置きました。同期のフォルダーでは、データベース（SQLite）が壊れることがあります。",
-                d.shown()
+                d.shown_short()
             )),
         }),
         (None, Some(l)) => Ok(AppDir {

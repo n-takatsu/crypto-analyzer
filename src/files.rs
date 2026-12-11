@@ -68,11 +68,65 @@ pub fn publish_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
 /// ロックや同じファイルかの判定にはその形のまま使い、見せるときだけふだんの形（`C:\…`・`\\server\share\…`）に戻す。
 pub trait ShowPath {
     fn shown(&self) -> Shown<'_>;
+
+    /// 画面に出す場所（ユーザーのフォルダーを `%USERPROFILE%`・`~` と短く書き、ユーザー名を出さない、#117）。
+    ///
+    /// 操作画面のページにだけ使う。コマンドの出力・ログ・エラーメッセージは、貼ってそのまま使えるように
+    /// [`ShowPath::shown`] で場所をそのまま出す。
+    fn shown_short(&self) -> String;
 }
 
 impl ShowPath for Path {
     fn shown(&self) -> Shown<'_> {
         Shown(self)
+    }
+
+    fn shown_short(&self) -> String {
+        let s = self.shown().to_string();
+        let (var, home) = if cfg!(windows) {
+            ("USERPROFILE", "%USERPROFILE%")
+        } else {
+            ("HOME", "~")
+        };
+        match std::env::var_os(var) {
+            Some(h) => shorten_home(&s, &h.to_string_lossy(), home, cfg!(windows)),
+            None => s,
+        }
+    }
+}
+
+/// `path` がユーザーのフォルダー `home` の中なら、その部分を `label` に置き換える。
+///
+/// フォルダー名の途中では切らない（`C:\Users\a` のホームで `C:\Users\ab\…` は短くしない）。
+/// `windows` なら、大文字小文字と `\`・`/` の違いを同じとみなす。
+fn shorten_home(path: &str, home: &str, label: &str, windows: bool) -> String {
+    let sep = |c: char| c == '/' || (windows && c == '\\');
+    let home = home.trim_end_matches(sep);
+    // ホームが分からない・ルートそのもの（`/`・`C:`）なら短くしない
+    if home.is_empty() || (windows && home.len() <= 2) {
+        return path.to_string();
+    }
+    let same = |a: char, b: char| {
+        if windows {
+            (sep(a) && sep(b)) || a.to_lowercase().eq(b.to_lowercase())
+        } else {
+            a == b
+        }
+    };
+    let mut rest = path.char_indices();
+    for h in home.chars() {
+        match rest.next() {
+            Some((_, p)) if same(p, h) => {}
+            _ => return path.to_string(),
+        }
+    }
+    let tail = rest.next().map_or("", |(i, _)| &path[i..]);
+    if tail.is_empty() {
+        label.to_string()
+    } else if tail.starts_with(sep) {
+        format!("{label}{tail}")
+    } else {
+        path.to_string()
     }
 }
 
@@ -133,6 +187,51 @@ mod tests {
         #[allow(clippy::disallowed_methods)]
         let display = p.display().to_string();
         assert_eq!(p.shown().to_string(), display);
+    }
+
+    /// 画面に出す場所では、ユーザーのフォルダーを短く書く（#117）。
+    #[test]
+    fn shorten_home_hides_the_user_folder() {
+        let w = |p: &str| shorten_home(p, r"C:\Users\alice", "%USERPROFILE%", true);
+        assert_eq!(
+            w(r"C:\Users\alice\Documents\crypto-analyzer\crypto-analyzer.db"),
+            r"%USERPROFILE%\Documents\crypto-analyzer\crypto-analyzer.db"
+        );
+        // 大文字小文字・区切りの違い、ホームそのもの
+        assert_eq!(
+            w("c:/users/ALICE/AppData/m.db"),
+            "%USERPROFILE%/AppData/m.db"
+        );
+        assert_eq!(w(r"C:\Users\alice"), "%USERPROFILE%");
+        // 名前が似ているだけのフォルダー・ホームの外はそのまま
+        for p in [
+            r"C:\Users\alicex\m.db",
+            r"D:\data\m.db",
+            "ui.db",
+            r"C:\Users\ali",
+        ] {
+            assert_eq!(w(p), p);
+        }
+        // ホームの末尾の区切りは無視する。ルートそのものは短くしない
+        assert_eq!(
+            shorten_home(
+                r"C:\Users\alice\m.db",
+                r"C:\Users\alice\",
+                "%USERPROFILE%",
+                true
+            ),
+            r"%USERPROFILE%\m.db"
+        );
+        assert_eq!(
+            shorten_home(r"C:\m.db", r"C:\", "%USERPROFILE%", true),
+            r"C:\m.db"
+        );
+        // Unix は大文字小文字を区別し、`\` を区切りとみなさない
+        let u = |p: &str| shorten_home(p, "/home/alice", "~", false);
+        assert_eq!(u("/home/alice/crypto-analyzer.db"), "~/crypto-analyzer.db");
+        assert_eq!(u("/home/Alice/m.db"), "/home/Alice/m.db");
+        assert_eq!(u("/home/alice2/m.db"), "/home/alice2/m.db");
+        assert_eq!(shorten_home("/m.db", "/", "~", false), "/m.db");
     }
 
     #[test]
