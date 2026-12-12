@@ -307,8 +307,8 @@ pub struct App {
     notice: Option<String>,
     /// ホームを開いたとき、足りない日足を公開 API から取得するか（#119。起動したときだけ。テストでは取得しない）
     home_fetch: bool,
-    /// この起動中に、ホームの日足の取得を試したペア（取引所・ペア。ペアごとに 1 回だけ）
-    fetched: std::collections::HashSet<(String, String)>,
+    /// この起動中に、ホームの日足の取得を試したペア（取引所・ペア）と、その時刻（ペアごとに 1 日 1 回まで）
+    fetched: std::collections::HashMap<(String, String), Timestamp>,
 }
 
 impl App {
