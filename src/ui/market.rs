@@ -1,7 +1,7 @@
 //! ホームの値動き：直近 1 年の日足のローソク足（#119）。
 //!
 //! - 出すペアの日足が直近 1 年で足りなければ、公開 API から取得して保存する（`fetch` と同じ取得元）。
-//!   足りていればネットワークに出ない。取得は起動中にペアごとに 1 回だけ。
+//!   足りていればネットワークに出ない。取得を試すのはペアごとに 1 日 1 回まで。
 //! - 保存するのは確定した足だけ（形成中の今日の足は保存しない、`setup` と同じ）。
 //! - 値動きを見せるだけにし、売買の判断を促す表示は付けない。
 
@@ -77,6 +77,12 @@ fn needs_fetch(conn: &Connection, (exchange, pair): (&str, &str), now: Timestamp
     // 1 年前の分（数日のずれは許す）がなければ、前の期間が足りない
     let missing_old = first > from + 3 * DAY_MS;
     Ok(missing_recent || missing_old)
+}
+
+/// 前に取得を試した時刻から、日足の区切り（UTC の 0 時。bitbank の日足は日本時間の 9 時に確定する）を
+/// 越えたか。起動したままでも、新しい日足が確定すれば取り直し、取得は 1 日 1 回までにする。
+fn may_try(last: Option<Timestamp>, now: Timestamp) -> bool {
+    last.is_none_or(|t| now.0.div_euclid(DAY_MS) > t.0.div_euclid(DAY_MS))
 }
 
 /// 足りなければ取得して保存する。取得したときは、何をしたかを返す。
@@ -334,14 +340,14 @@ impl App {
                 self.link("")
             );
         }
-        // 足りなければ取得する（起動中にペアごとに 1 回だけ。バックテストの間は書き込まない）
+        // 足りなければ取得する（ペアごとに 1 日 1 回まで。バックテストの間は書き込まない）
         let mut notes = Vec::new();
         let key = (exchange.clone(), pair.clone());
-        if self.home_fetch && !self.fetched.contains(&key) {
+        if self.home_fetch && may_try(self.fetched.get(&key).copied(), now) {
             if self.backtest_running() {
                 notes.push("バックテストを動かしている間は、日足を取得しません。終わってから、もう一度開いてください。".to_string());
             } else {
-                self.fetched.insert(key);
+                self.fetched.insert(key, now);
                 match ensure(
                     self.db.conn(),
                     self.public.as_ref(),
@@ -351,7 +357,7 @@ impl App {
                     Ok(Some(m)) => notes.push(m),
                     Ok(None) => {}
                     Err(e) => notes.push(format!(
-                        "日足を取得できませんでした（あるぶんだけで描きます。起動し直すと、もう一度取得します）: {e}"
+                        "日足を取得できませんでした（あるぶんだけで描きます。次の日足が確定した後に開くと、もう一度取得します）: {e}"
                     )),
                 }
             }
@@ -435,6 +441,23 @@ mod tests {
         let page = get_home(&mut e.app, "");
         assert!(page.contains("の日足がまだありません"), "{page}");
         assert!(!page.contains("<svg"), "{page}");
+    }
+
+    /// 起動したままでも、日足の区切りを越えれば取り直す（1 日 1 回まで）。
+    #[test]
+    fn may_try_once_per_daily_close() {
+        let day = 20_000 * DAY_MS;
+        assert!(may_try(None, Timestamp(day)));
+        // 同じ日のうちは試さない
+        assert!(!may_try(
+            Some(Timestamp(day + 1)),
+            Timestamp(day + DAY_MS - 1)
+        ));
+        // 区切り（UTC の 0 時）を越えたら試す
+        assert!(may_try(
+            Some(Timestamp(day + DAY_MS - 1)),
+            Timestamp(day + DAY_MS)
+        ));
     }
 
     #[test]
