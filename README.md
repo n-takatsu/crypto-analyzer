@@ -9,7 +9,9 @@
 
 操作画面のホーム。直近 1 年の日足と、期間の始値・終値・高値・安値を出します（画面は 2026-12-12 時点の例です）。
 
-<img width="1785" height="841" alt="crypto-analyzer-result" src="https://github.com/user-attachments/assets/6de9cf5d-f8b9-41bc-9e5d-3c5c09e2176d" />
+<img width="1785" height="841" alt="実行のページの評価額と比較基準の推移：3 つの戦略の実行と、BTC などを持ち続けた場合・現金のままの場合を並べた折れ線グラフ" src="https://github.com/user-attachments/assets/6de9cf5d-f8b9-41bc-9e5d-3c5c09e2176d" />
+
+実行のページの「評価額と比較基準の推移」。同じ元手で、戦略の実行（実線）を、その銘柄や BTC を持ち続けた場合・現金のままの場合（破線）と並べます（画面は 2025-12-05〜2026-12-04 の例で、特定の戦略を勧めるものではありません）。
 
 ## クイックスタート
 
