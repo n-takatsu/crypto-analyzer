@@ -18,10 +18,15 @@ use crate::execution::PriceModel;
 use crate::strategy::Strategy;
 use crate::strategy::StrategyParams;
 use crate::strategy::accumulate::{Accumulate, AccumulateParams, Period};
+use crate::strategy::bollinger::BollingerParams;
+use crate::strategy::breakout::BreakoutParams;
 use crate::strategy::hold::HoldStrategy;
+use crate::strategy::ma_cross::MaCrossParams;
 use crate::strategy::mean_reversion::{HoldBasis, MeanReversion, MeanReversionParams};
 use crate::strategy::momentum::{MomentumParams, MomentumRotation};
 use crate::strategy::phased::{DepositsAfter, Phase, Phased, Postpone, PostponeMode};
+use crate::strategy::rsi::RsiParams;
+use crate::strategy::ts_momentum::TsMomentumParams;
 use crate::{Error, Result};
 
 #[derive(Debug, Deserialize)]
@@ -217,7 +222,27 @@ pub struct StrategySection {
     pub delay_rise: Option<String>,
     /// 最新の終値が直近 lookback 本の平均を下回れば前倒しで買う（既定 false）
     pub buy_below_mean: Option<bool>,
+    /// `ma_cross` のパラメータ（#130）: 短期・長期の移動平均の本数
+    pub short_window: Option<usize>,
+    pub long_window: Option<usize>,
+    /// `breakout` のパラメータ（#130）: 買いで直前の高値を見る本数・売りで直前の安値を見る本数
+    pub entry_window: Option<usize>,
+    pub exit_window: Option<usize>,
+    /// `rsi_reversion` のパラメータ（#130。`lookback` も使う）: 買いの水準・売りの水準（0〜100）
+    pub entry_level: Option<String>,
+    pub exit_level: Option<String>,
+    /// `bollinger_reversion` のパラメータ（#130。`lookback` も使う）: バンドの幅（標準偏差の何倍か）
+    pub band_width: Option<String>,
 }
+
+/// 銘柄ごとの買い・売りの合図で動く戦略（#130。`ts_momentum` は `lookback`・`min_return` を使う）。
+pub const SIGNAL_STRATEGIES: [&str; 5] = [
+    "ma_cross",
+    "breakout",
+    "ts_momentum",
+    "rsi_reversion",
+    "bollinger_reversion",
+];
 
 /// パラメータ総当たり（`grid` コマンド）の候補値。省略した項目は `[strategy]` の値を使う。
 #[derive(Debug, Deserialize)]
@@ -235,6 +260,20 @@ pub struct GridSection {
     pub entry_drop: Vec<String>,
     #[serde(default)]
     pub max_hold_bars: Vec<usize>,
+    #[serde(default)]
+    pub short_window: Vec<usize>,
+    #[serde(default)]
+    pub long_window: Vec<usize>,
+    #[serde(default)]
+    pub entry_window: Vec<usize>,
+    #[serde(default)]
+    pub exit_window: Vec<usize>,
+    #[serde(default)]
+    pub entry_level: Vec<String>,
+    #[serde(default)]
+    pub exit_level: Vec<String>,
+    #[serde(default)]
+    pub band_width: Vec<String>,
 }
 
 /// 探索用（train）と確認用（test）の期間。
@@ -316,8 +355,50 @@ impl StrategySection {
                 interval,
                 from,
             )?)),
+            name if SIGNAL_STRATEGIES.contains(&name) => self.signal_params()?.build(),
             other => Err(Error::Unsupported(format!("戦略 {other}"))),
         }
+    }
+
+    /// 銘柄ごとの合図で動く戦略（[`SIGNAL_STRATEGIES`]）のパラメータ（#130）。
+    pub fn signal_params(&self) -> Result<StrategyParams> {
+        let name = self.name.as_str();
+        let need =
+            |key: &str| Error::Invalid(format!("strategy.name = \"{name}\" には {key} が必要です"));
+        let dec = |v: &Option<String>, key: &str| -> Result<Decimal> {
+            parse_dec(v.as_deref().ok_or_else(|| need(key))?)
+        };
+        let lookback = || self.lookback.ok_or_else(|| need("lookback"));
+        let p = match name {
+            "ma_cross" => StrategyParams::MaCross(MaCrossParams {
+                short_window: self.short_window.ok_or_else(|| need("short_window"))?,
+                long_window: self.long_window.ok_or_else(|| need("long_window"))?,
+            }),
+            "breakout" => StrategyParams::Breakout(BreakoutParams {
+                entry_window: self.entry_window.ok_or_else(|| need("entry_window"))?,
+                exit_window: self.exit_window.ok_or_else(|| need("exit_window"))?,
+            }),
+            "ts_momentum" => StrategyParams::TsMomentum(TsMomentumParams {
+                lookback: lookback()?,
+                min_return: parse_dec(self.min_return.as_deref().unwrap_or("0"))?,
+            }),
+            "rsi_reversion" => StrategyParams::Rsi(RsiParams {
+                lookback: lookback()?,
+                entry_level: dec(&self.entry_level, "entry_level")?,
+                exit_level: dec(&self.exit_level, "exit_level")?,
+            }),
+            "bollinger_reversion" => StrategyParams::Bollinger(BollingerParams {
+                lookback: lookback()?,
+                band_width: dec(&self.band_width, "band_width")?,
+            }),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "合図で動く戦略ではありません: {other}"
+                )));
+            }
+        };
+        p.build()?;
+        Ok(p)
     }
 
     /// `[strategy]` のモメンタム・ローテーションのパラメータ（省略時の既定: min_return = 0、cost_aware = true）。
@@ -706,6 +787,7 @@ impl RunFile {
         match self.strategy.name.as_str() {
             "momentum_rotation" => Ok(StrategyParams::Momentum(self.momentum_params()?)),
             "mean_reversion" => Ok(StrategyParams::MeanReversion(self.mean_reversion_params()?)),
+            name if SIGNAL_STRATEGIES.contains(&name) => self.strategy.signal_params(),
             other => Err(Error::Unsupported(format!(
                 "パラメータで決まる戦略ではありません: {other}"
             ))),
@@ -721,9 +803,11 @@ impl RunFile {
         let combos = match self.strategy.name.as_str() {
             "momentum_rotation" => self.momentum_grid()?,
             "mean_reversion" => self.mean_reversion_grid()?,
+            name if SIGNAL_STRATEGIES.contains(&name) => self.signal_grid()?,
             other => {
                 return Err(Error::Unsupported(format!(
-                    "パラメータ総当たりは momentum_rotation と mean_reversion に対応しています（{other}）"
+                    "パラメータ総当たりは momentum_rotation・mean_reversion・{} に対応しています（{other}）",
+                    SIGNAL_STRATEGIES.join("・")
                 )));
             }
         };
@@ -776,9 +860,11 @@ impl RunFile {
         let combos = match self.strategy.name.as_str() {
             "momentum_rotation" => self.momentum_grid()?,
             "mean_reversion" => self.mean_reversion_grid()?,
+            name if SIGNAL_STRATEGIES.contains(&name) => self.signal_grid()?,
             other => {
                 return Err(Error::Unsupported(format!(
-                    "評価分析は momentum_rotation と mean_reversion に対応しています（{other}）"
+                    "評価分析は momentum_rotation・mean_reversion・{} に対応しています（{other}）",
+                    SIGNAL_STRATEGIES.join("・")
                 )));
             }
         };
@@ -835,6 +921,115 @@ impl RunFile {
         } else {
             Ok(g.lookback.clone())
         }
+    }
+
+    /// 合図で動く戦略（#130）の候補値の全組み合わせ。短期・長期の本数や買い・売りの水準のように
+    /// 大小の決まった 2 つの値は、順の合わない組み合わせを飛ばす（ほかの誤りはエラー）。
+    fn signal_grid(&self) -> Result<Vec<StrategyParams>> {
+        let g = self.grid_section()?;
+        let s = &self.strategy;
+        let ints = |v: &[usize], base: Option<usize>, key: &str| -> Result<Vec<usize>> {
+            if v.is_empty() {
+                Ok(vec![base.ok_or_else(|| {
+                    Error::Invalid(format!("grid.{key} か strategy.{key} のどちらかが必要です"))
+                })?])
+            } else {
+                Ok(v.to_vec())
+            }
+        };
+        let decs = |v: &[String], base: Option<&str>, key: &str| -> Result<Vec<Decimal>> {
+            if v.is_empty() {
+                Ok(vec![parse_dec(base.ok_or_else(|| {
+                    Error::Invalid(format!("grid.{key} か strategy.{key} のどちらかが必要です"))
+                })?)?])
+            } else {
+                v.iter().map(|x| parse_dec(x)).collect()
+            }
+        };
+        let mut combos = Vec::new();
+        let mut push = |p: StrategyParams| -> Result<()> {
+            p.build()?;
+            combos.push(p);
+            Ok(())
+        };
+        match s.name.as_str() {
+            "ma_cross" => {
+                for short_window in ints(&g.short_window, s.short_window, "short_window")? {
+                    for long_window in ints(&g.long_window, s.long_window, "long_window")? {
+                        if short_window < long_window {
+                            push(StrategyParams::MaCross(MaCrossParams {
+                                short_window,
+                                long_window,
+                            }))?;
+                        }
+                    }
+                }
+            }
+            "breakout" => {
+                for entry_window in ints(&g.entry_window, s.entry_window, "entry_window")? {
+                    for exit_window in ints(&g.exit_window, s.exit_window, "exit_window")? {
+                        push(StrategyParams::Breakout(BreakoutParams {
+                            entry_window,
+                            exit_window,
+                        }))?;
+                    }
+                }
+            }
+            "ts_momentum" => {
+                let mins = decs(
+                    &g.min_return,
+                    Some(s.min_return.as_deref().unwrap_or("0")),
+                    "min_return",
+                )?;
+                for lookback in self.grid_lookbacks(g)? {
+                    for &min_return in &mins {
+                        push(StrategyParams::TsMomentum(TsMomentumParams {
+                            lookback,
+                            min_return,
+                        }))?;
+                    }
+                }
+            }
+            "rsi_reversion" => {
+                let entries = decs(&g.entry_level, s.entry_level.as_deref(), "entry_level")?;
+                let exits = decs(&g.exit_level, s.exit_level.as_deref(), "exit_level")?;
+                for lookback in self.grid_lookbacks(g)? {
+                    for &entry_level in &entries {
+                        for &exit_level in &exits {
+                            if entry_level < exit_level {
+                                push(StrategyParams::Rsi(RsiParams {
+                                    lookback,
+                                    entry_level,
+                                    exit_level,
+                                }))?;
+                            }
+                        }
+                    }
+                }
+            }
+            "bollinger_reversion" => {
+                let widths = decs(&g.band_width, s.band_width.as_deref(), "band_width")?;
+                for lookback in self.grid_lookbacks(g)? {
+                    for &band_width in &widths {
+                        push(StrategyParams::Bollinger(BollingerParams {
+                            lookback,
+                            band_width,
+                        }))?;
+                    }
+                }
+            }
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "合図で動く戦略ではありません: {other}"
+                )));
+            }
+        }
+        if combos.is_empty() {
+            return Err(Error::Invalid(
+                "候補値の組み合わせがありません（短期の本数は長期より小さく、買いの水準は売りの水準より小さくしてください）".into(),
+            ));
+        }
+        Ok(combos)
     }
 
     fn mean_reversion_grid(&self) -> Result<Vec<StrategyParams>> {
@@ -1218,5 +1413,165 @@ delist_slippage_rate = "0.02"
                 "{bad}"
             );
         }
+    }
+
+    /// `[strategy]` を差し替えた設定。
+    fn with_strategy(body: &str) -> String {
+        BASE.replace("name = \"hold\"\nasset = \"BTC\"", body)
+    }
+
+    #[test]
+    fn signal_strategies_are_built_from_the_strategy_section() {
+        let cases = [
+            (
+                "name = \"ma_cross\"\nshort_window = 7\nlong_window = 30",
+                serde_json::json!({"short_window": 7, "long_window": 30}),
+            ),
+            (
+                "name = \"breakout\"\nentry_window = 20\nexit_window = 10",
+                serde_json::json!({"entry_window": 20, "exit_window": 10}),
+            ),
+            (
+                "name = \"ts_momentum\"\nlookback = 28",
+                serde_json::json!({"lookback": 28, "min_return": "0"}),
+            ),
+            (
+                "name = \"rsi_reversion\"\nlookback = 14\nentry_level = \"30\"\nexit_level = \"60\"",
+                serde_json::json!({"lookback": 14, "entry_level": "30", "exit_level": "60"}),
+            ),
+            (
+                "name = \"bollinger_reversion\"\nlookback = 20\nband_width = \"2.0\"",
+                serde_json::json!({"lookback": 20, "band_width": "2"}),
+            ),
+        ];
+        for (body, params) in cases {
+            let f = RunFile::parse(&with_strategy(body)).unwrap();
+            let st = f.build_strategy().unwrap();
+            assert_eq!(st.params(), params, "{body}");
+            assert_eq!(f.strategy_params().unwrap().to_json().unwrap(), params);
+            // 評価分析の提案から書き出す設定も、同じ係数の戦略になる
+            let text = proposed_config(&with_strategy(body), &params, "提案").unwrap();
+            assert!(RunFile::parse(&text).is_ok(), "{text}");
+        }
+        // 足りない・順の合わないパラメータは断る
+        for (body, want) in [
+            (
+                "name = \"ma_cross\"\nshort_window = 7",
+                "long_window が必要",
+            ),
+            (
+                "name = \"ma_cross\"\nshort_window = 30\nlong_window = 7",
+                "long_window より小さく",
+            ),
+            (
+                "name = \"rsi_reversion\"\nlookback = 14\nentry_level = \"60\"\nexit_level = \"30\"",
+                "entry_level < exit_level",
+            ),
+            (
+                "name = \"bollinger_reversion\"\nlookback = 20",
+                "band_width が必要",
+            ),
+        ] {
+            let e = RunFile::parse(&with_strategy(body))
+                .unwrap()
+                .build_strategy()
+                .err()
+                .unwrap();
+            assert!(e.to_string().contains(want), "{body}: {e}");
+        }
+    }
+
+    #[test]
+    fn signal_example_and_its_alternatives_are_valid() {
+        let text = include_str!("../examples/run.signals.example.toml");
+        let f = RunFile::parse(text).unwrap();
+        assert!(f.to_run_config(None).is_ok());
+        assert_eq!(f.build_strategy().unwrap().name(), "ma_cross");
+        // コメントにあるほかの型の [strategy] も、入れ替えればそのまま使える
+        let (_, rest) = text
+            .split_once("# ---- ほかの型の [strategy] ----")
+            .unwrap();
+        let blocks: Vec<String> = rest
+            .split("# [strategy]\n")
+            .skip(1)
+            .map(|b| {
+                b.lines()
+                    .take_while(|l| l.starts_with("# ") && l.contains('='))
+                    .map(|l| &l[2..])
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        assert_eq!(blocks.len(), 4);
+        for b in blocks {
+            let name = b.lines().next().unwrap().to_string();
+            let start =
+                text.find("[strategy]\nname = \"ma_cross\"").unwrap() + "[strategy]\n".len();
+            let end = start + text[start..].find("\n\n").unwrap();
+            let swapped = format!("{}{b}{}", &text[..start], &text[end..]);
+            let f = RunFile::parse(&swapped).unwrap();
+            assert!(f.build_strategy().is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn signal_grid_skips_unordered_pairs() {
+        let split = "\n[split]\ntrain_from = \"2024-01-01\"\ntrain_to = \"2024-02-01\"\n";
+        let spec = |body: &str, grid: &str| {
+            RunFile::parse(&format!("{}\n[grid]\n{grid}\n{split}", with_strategy(body)))
+                .unwrap()
+                .grid_spec()
+        };
+        // 短期 5・10・30 × 長期 10・30 → 短期 < 長期 の 3 通り
+        let s = spec(
+            "name = \"ma_cross\"",
+            "short_window = [5, 10, 30]\nlong_window = [10, 30]",
+        )
+        .unwrap();
+        let names: Vec<String> = s
+            .combos
+            .iter()
+            .map(|c| c.to_json().unwrap().to_string())
+            .collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+        // 書かなかった値は [strategy] の値を使う
+        let s = spec(
+            "name = \"rsi_reversion\"\nlookback = 14\nexit_level = \"60\"",
+            "entry_level = [\"20\", \"30\", \"70\"]",
+        )
+        .unwrap();
+        assert_eq!(s.combos.len(), 2);
+        assert!(s.combos.iter().all(|c| c.name() == "rsi_reversion"));
+        let s = spec(
+            "name = \"bollinger_reversion\"\nband_width = \"2\"",
+            "lookback = [10, 20]",
+        )
+        .unwrap();
+        assert_eq!(s.combos.len(), 2);
+        let s = spec(
+            "name = \"breakout\"\nexit_window = 10",
+            "entry_window = [10, 20]",
+        )
+        .unwrap();
+        assert_eq!(s.combos.len(), 2);
+        let s = spec(
+            "name = \"ts_momentum\"",
+            "lookback = [14, 28]\nmin_return = [\"0\", \"0.05\"]",
+        )
+        .unwrap();
+        assert_eq!(s.combos.len(), 4);
+        // 1 つも残らなければ断る。範囲の外の値は飛ばさずに断る
+        let e = spec(
+            "name = \"ma_cross\"",
+            "short_window = [30]\nlong_window = [10]",
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("組み合わせがありません"), "{e}");
+        let e = spec(
+            "name = \"bollinger_reversion\"\nband_width = \"2\"",
+            "lookback = [1, 20]",
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("2 以上"), "{e}");
     }
 }

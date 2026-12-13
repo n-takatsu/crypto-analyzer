@@ -3,10 +3,16 @@
 //! 戦略は「何を持ちたいか」とその根拠だけを返す。数量・注文・手数料の計算は執行側が行う。
 
 pub mod accumulate;
+pub mod bollinger;
+pub mod breakout;
 pub mod hold;
+pub mod ma_cross;
 pub mod mean_reversion;
 pub mod momentum;
 pub mod phased;
+pub mod rsi;
+pub mod signal;
+pub mod ts_momentum;
 
 use std::collections::HashMap;
 
@@ -153,6 +159,11 @@ pub trait Strategy {
 pub enum StrategyParams {
     Momentum(momentum::MomentumParams),
     MeanReversion(mean_reversion::MeanReversionParams),
+    MaCross(ma_cross::MaCrossParams),
+    Breakout(breakout::BreakoutParams),
+    TsMomentum(ts_momentum::TsMomentumParams),
+    Rsi(rsi::RsiParams),
+    Bollinger(bollinger::BollingerParams),
 }
 
 impl StrategyParams {
@@ -160,6 +171,11 @@ impl StrategyParams {
         match self {
             StrategyParams::Momentum(_) => "momentum_rotation",
             StrategyParams::MeanReversion(_) => "mean_reversion",
+            StrategyParams::MaCross(_) => "ma_cross",
+            StrategyParams::Breakout(_) => "breakout",
+            StrategyParams::TsMomentum(_) => "ts_momentum",
+            StrategyParams::Rsi(_) => "rsi_reversion",
+            StrategyParams::Bollinger(_) => "bollinger_reversion",
         }
     }
 
@@ -168,6 +184,13 @@ impl StrategyParams {
             StrategyParams::Momentum(p) => Box::new(momentum::MomentumRotation::new(p.clone())?),
             StrategyParams::MeanReversion(p) => {
                 Box::new(mean_reversion::MeanReversion::new(p.clone())?)
+            }
+            StrategyParams::MaCross(p) => Box::new(ma_cross::MaCross::new(p.clone())?),
+            StrategyParams::Breakout(p) => Box::new(breakout::Breakout::new(p.clone())?),
+            StrategyParams::TsMomentum(p) => Box::new(ts_momentum::TsMomentum::new(p.clone())?),
+            StrategyParams::Rsi(p) => Box::new(rsi::RsiReversion::new(p.clone())?),
+            StrategyParams::Bollinger(p) => {
+                Box::new(bollinger::BollingerReversion::new(p.clone())?)
             }
         })
     }

@@ -37,7 +37,16 @@ use crate::strategy::Strategy;
 use crate::{Error, Result, files};
 
 /// 画面で選べる戦略（ほかの戦略・積立・段階の切替などは、実行設定ファイルを直接書く）。
-pub(super) const STRATEGIES: [&str; 3] = ["hold", "momentum_rotation", "mean_reversion"];
+pub(super) const STRATEGIES: [&str; 8] = [
+    "hold",
+    "momentum_rotation",
+    "mean_reversion",
+    "ma_cross",
+    "breakout",
+    "ts_momentum",
+    "rsi_reversion",
+    "bollinger_reversion",
+];
 /// 並べる実行設定ファイルの数の上限。
 const MAX_CONFIGS: usize = 200;
 /// 読む実行設定ファイルの大きさの上限。
@@ -602,6 +611,24 @@ fn missing_config_fields(form: &Form) -> Vec<&'static str> {
             ("lookback", "判定期間（足の本数）"),
             ("entry_drop", "買いの基準（下落率）"),
         ]),
+        Some("ma_cross") => need.extend([
+            ("short_window", "短期の移動平均（足の本数）"),
+            ("long_window", "長期の移動平均（足の本数）"),
+        ]),
+        Some("breakout") => need.extend([
+            ("entry_window", "買い: 高値を見る本数"),
+            ("exit_window", "売り: 安値を見る本数"),
+        ]),
+        Some("ts_momentum") => need.push(("lookback", "判定期間（足の本数）")),
+        Some("rsi_reversion") => need.extend([
+            ("lookback", "判定期間（足の本数）"),
+            ("entry_level", "買いの水準（RSI）"),
+            ("exit_level", "売りの水準（RSI）"),
+        ]),
+        Some("bollinger_reversion") => need.extend([
+            ("lookback", "判定期間（足の本数）"),
+            ("band_width", "バンドの幅（標準偏差の倍数）"),
+        ]),
         _ => need.push(("strategy", "戦略")),
     }
     need.into_iter()
@@ -626,14 +653,43 @@ pub(super) fn strategy_params_html(
     };
     format!(
         "<fieldset><legend>{hold}</legend><label>{asset_label} <select name=\"asset\">{asset_opts}</select></label></fieldset>\
-         <fieldset><legend>{momentum}・{mean}</legend>{lookback}</fieldset>\
-         <fieldset><legend>{momentum}</legend>{switch}{min_return}\
+         <fieldset><legend>{momentum}・{mean}・{ts}・{rsi}・{bollinger}</legend>{lookback}</fieldset>\
+         <fieldset><legend>{momentum}・{ts}</legend>{min_return}</fieldset>\
+         <fieldset><legend>{momentum}</legend>{switch}\
          <label><input type=\"checkbox\" name=\"cost_aware\"{checked}> {cost_label}</label></fieldset>\
          <fieldset><legend>{mean}</legend>{entry}{max_hold}</fieldset>\
+         <fieldset><legend>{ma}</legend>{short_window}{long_window}</fieldset>\
+         <fieldset><legend>{breakout}</legend>{entry_window}{exit_window}</fieldset>\
+         <fieldset><legend>{rsi}</legend>{entry_level}{exit_level}</fieldset>\
+         <fieldset><legend>{bollinger}</legend>{band_width}</fieldset>\
          <p class=\"note\">目安は日足で使う前提の範囲で、推奨値ではありません（根拠は「用語の説明」の「入力の目安」）。</p>",
         hold = strategy_name("hold"),
         momentum = strategy_name("momentum_rotation"),
         mean = strategy_name("mean_reversion"),
+        ma = strategy_name("ma_cross"),
+        breakout = strategy_name("breakout"),
+        ts = strategy_name("ts_momentum"),
+        rsi = strategy_name("rsi_reversion"),
+        bollinger = strategy_name("bollinger_reversion"),
+        short_window = input("short_window", 5, ""),
+        long_window = input("long_window", 5, ""),
+        entry_window = input("entry_window", 5, ""),
+        exit_window = input("exit_window", 5, ""),
+        entry_level = input(
+            "entry_level",
+            5,
+            "<span class=\"note\">（0〜100。30 = RSI 30 以下で買う）</span>"
+        ),
+        exit_level = input(
+            "exit_level",
+            5,
+            "<span class=\"note\">（買いの水準より大きく）</span>"
+        ),
+        band_width = input(
+            "band_width",
+            5,
+            "<span class=\"note\">（2 = 平均から標準偏差の 2 倍下）</span>"
+        ),
         asset_label = param_label("asset"),
         lookback = input(
             "lookback",
@@ -705,10 +761,31 @@ pub(super) fn strategy_table(form: &Form) -> Result<toml::Table> {
                 Some(toml::Value::Boolean(form.get("cost_aware").is_some())),
             );
         }
-        _ => {
+        "mean_reversion" => {
             put("lookback", int("lookback", "判定期間")?);
             put("entry_drop", text("entry_drop"));
             put("max_hold_bars", int("max_hold_bars", "最長の保有期間")?);
+        }
+        "ma_cross" => {
+            put("short_window", int("short_window", "短期の移動平均")?);
+            put("long_window", int("long_window", "長期の移動平均")?);
+        }
+        "breakout" => {
+            put("entry_window", int("entry_window", "買いで高値を見る本数")?);
+            put("exit_window", int("exit_window", "売りで安値を見る本数")?);
+        }
+        "ts_momentum" => {
+            put("lookback", int("lookback", "判定期間")?);
+            put("min_return", text("min_return"));
+        }
+        "rsi_reversion" => {
+            put("lookback", int("lookback", "判定期間")?);
+            put("entry_level", text("entry_level"));
+            put("exit_level", text("exit_level"));
+        }
+        _ => {
+            put("lookback", int("lookback", "判定期間")?);
+            put("band_width", text("band_width"));
         }
     }
     Ok(t)
@@ -782,7 +859,11 @@ impl App {
         }
 
         b.push_str("<h2>実行設定を作る</h2>");
-        b.push_str("<p class=\"note\">ここで作れるのは、バイ・アンド・ホールド・モメンタム・ローテーション・平均回帰（逆張り）の戦略だけです。積立・段階の切替・予定イベントのルールなどは、実行設定ファイルを直接書いてください（examples/run.*.example.toml）。パラメータに既定の値はありません。入れた値は利用者が決めたもので、本ツールが推奨する値ではありません。</p>");
+        let _ = write!(
+            b,
+            "<p class=\"note\">ここで作れるのは、{}の戦略だけです。積立・段階の切替・予定イベントのルールなどは、実行設定ファイルを直接書いてください（examples/run.*.example.toml）。パラメータに既定の値はありません。入れた値は利用者が決めたもので、本ツールが推奨する値ではありません。</p>",
+            STRATEGIES.map(strategy_name).join("・")
+        );
         b.push_str(&self.config_form(None)?);
         b.push_str(&super::words::glossary_html());
 
