@@ -30,7 +30,15 @@ use crate::setup;
 use crate::{Error, Result};
 
 /// 探せる戦略（パラメータのある戦略）。
-const SEARCH_STRATEGIES: [&str; 2] = ["momentum_rotation", "mean_reversion"];
+const SEARCH_STRATEGIES: [&str; 7] = [
+    "momentum_rotation",
+    "mean_reversion",
+    "ma_cross",
+    "breakout",
+    "ts_momentum",
+    "rsi_reversion",
+    "bollinger_reversion",
+];
 /// 探索用・確認用の期間の初めの長さ（日）。
 const DEFAULT_TRAIN_DAYS: i64 = 180;
 const DEFAULT_TEST_DAYS: i64 = 60;
@@ -52,7 +60,15 @@ fn candidate_field(strategy: &str, key: &str) -> String {
 
 /// 整数で書くキー。
 fn is_integer_key(key: &str) -> bool {
-    matches!(key, "lookback" | "max_hold_bars")
+    matches!(
+        key,
+        "lookback"
+            | "max_hold_bars"
+            | "short_window"
+            | "long_window"
+            | "entry_window"
+            | "exit_window"
+    )
 }
 
 /// 試す値の欄の中身（カンマ・読点・空白区切り）を、値の並びにする（重なりは 1 つにする）。
@@ -418,13 +434,20 @@ impl App {
         };
         b.push_str("<ul>");
         // 入力の欄と同じ順に並べる
-        const ORDER: [&str; 6] = [
+        const ORDER: [&str; 13] = [
             "lookback",
             "switch_threshold",
             "min_return",
             "cost_aware",
             "entry_drop",
             "max_hold_bars",
+            "short_window",
+            "long_window",
+            "entry_window",
+            "exit_window",
+            "entry_level",
+            "exit_level",
+            "band_width",
         ];
         for (k, v) in ORDER
             .iter()
@@ -687,5 +710,126 @@ mod tests {
         let trial = String::from_utf8(get(&mut e.app, &link).body).unwrap();
         assert!(trial.contains("試算の結果"), "{trial}");
         assert!(!trial.contains("計算できませんでした"), "{trial}");
+    }
+
+    #[test]
+    fn classic_strategies_run_in_trials_and_searches() {
+        let mut e = env("classic");
+        let since = now().plus_ms(-30 * DAY_MS).to_jst_date();
+        let (s, body) = post(
+            &mut e.app,
+            "setup",
+            &[
+                ("exchange", "bitbank"),
+                ("assets", "ETH"),
+                ("watchlist", "main"),
+                ("since", since.as_str()),
+                ("initial_jpy", "30000"),
+                ("out", "run.c.toml"),
+            ],
+        );
+        assert_eq!(s, 200, "{body}");
+        wait(&e.app);
+        let to = now().to_jst_date();
+        // 試算の画面で 5 つの型を選べ、欄と目安が出る
+        let page = String::from_utf8(get(&mut e.app, "try").body).unwrap();
+        for (value, label) in [
+            ("ma_cross", "移動平均のクロス"),
+            ("breakout", "高値の更新（ブレイクアウト）"),
+            ("ts_momentum", "時系列モメンタム"),
+            ("rsi_reversion", "RSI の逆張り"),
+            ("bollinger_reversion", "ボリンジャーバンドの逆張り"),
+        ] {
+            assert!(
+                page.contains(&format!("<option value=\"{value}\">{label}</option>")),
+                "{value}"
+            );
+        }
+        assert!(page.contains("name=\"short_window\" value=\"7\""), "{page}");
+        assert!(page.contains("name=\"band_width\" value=\"2.0\""), "{page}");
+        assert!(page.contains("<dt>RSI の逆張り</dt>"), "{page}");
+        // 5 つの型で試算できる（記録しない）
+        let before = count_runs(&e.app);
+        for (strategy, params, label) in [
+            (
+                "ma_cross",
+                "short_window=2&long_window=5",
+                "移動平均のクロス",
+            ),
+            ("breakout", "entry_window=3&exit_window=2", "高値の更新"),
+            ("ts_momentum", "lookback=3&min_return=0", "時系列モメンタム"),
+            (
+                "rsi_reversion",
+                "lookback=3&entry_level=30&exit_level=60",
+                "RSI の逆張り",
+            ),
+            (
+                "bollinger_reversion",
+                "lookback=5&band_width=1",
+                "ボリンジャーバンドの逆張り",
+            ),
+        ] {
+            let q = format!(
+                "try?exchange=bitbank&assets=BTC&assets=ETH&from={since}&to={to}&initial_jpy=30000&strategy={strategy}&{params}"
+            );
+            let page = String::from_utf8(get(&mut e.app, &q).body).unwrap();
+            assert!(page.contains("試算の結果"), "{strategy}: {page}");
+            assert!(
+                page.contains(&format!("試算：{label}")),
+                "{strategy}: {page}"
+            );
+        }
+        assert_eq!(count_runs(&e.app), before);
+        // 順の合わない値は、理由を示して断る
+        let q = format!(
+            "try?exchange=bitbank&assets=ETH&from={since}&to={to}&initial_jpy=30000&strategy=ma_cross&short_window=5&long_window=2"
+        );
+        let page = String::from_utf8(get(&mut e.app, &q).body).unwrap();
+        assert!(page.contains("long_window より小さく"), "{page}");
+
+        // パラメータを探す: 試す値の初めは目安で、評価分析を動かせる
+        let page = String::from_utf8(
+            get(
+                &mut e.app,
+                &format!("search?exchange=bitbank&assets=ETH&from={since}&to={to}&initial_jpy=30000&strategy=rsi_reversion"),
+            )
+            .body,
+        )
+        .unwrap();
+        assert!(
+            page.contains("name=\"c_rsi_reversion_entry_level\" value=\"20, 30, 40\""),
+            "{page}"
+        );
+        let (s, body) = post(
+            &mut e.app,
+            "search/start",
+            &[
+                ("exchange", "bitbank"),
+                ("assets", "ETH"),
+                ("from", since.as_str()),
+                ("to", to.as_str()),
+                ("initial_jpy", "30000"),
+                ("strategy", "ma_cross"),
+                ("c_ma_cross_short_window", "2, 3, 5"),
+                ("c_ma_cross_long_window", "5"),
+                ("train_days", "10"),
+                ("test_days", "5"),
+                ("criterion", "return"),
+            ],
+        );
+        assert_eq!(s, 200, "{body}");
+        wait(&e.app);
+        let conn = e.app.db.conn();
+        let (parent, status): (i64, String) = conn
+            .query_row(
+                "SELECT run_id, status FROM runs WHERE strategy = 'wf:ma_cross'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "finished");
+        let page = String::from_utf8(get(&mut e.app, &format!("run?id={parent}")).body).unwrap();
+        assert!(page.contains("推定した値"), "{page}");
+        assert!(page.contains("長期の移動平均（足の本数）: 5"), "{page}");
     }
 }

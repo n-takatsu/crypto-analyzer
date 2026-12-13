@@ -316,8 +316,8 @@ pub fn run(
 
 /// 戦略のパラメータの入力の目安（#79）。日足で使う前提の範囲で、`mid` は範囲の中央値。
 ///
-/// 根拠: 本ツールの例（`examples/run.*.example.toml`・`examples/grid.momentum.example.toml`）が使う値の前後で、
-/// 日足で数日〜数週間の値動きを見る範囲。市場の常識として決まった値ではなく、適した値は銘柄・期間・足の間隔で
+/// 根拠: 本ツールの例（`examples/run.*.example.toml`・`examples/grid.momentum.example.toml`）が使う値の前後
+/// （#130 の戦略は、解説でよく例に挙げられる値の前後）で、日足で数日〜数週間の値動きを見る範囲。市場の常識として決まった値ではなく、適した値は銘柄・期間・足の間隔で
 /// 変わる。推奨値ではない（本ツールは投資助言を行わない）。利用者のデータでの良し悪しは、総当たり（`grid`）と
 /// 評価分析（`evaluate`）で確かめる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,7 +335,7 @@ pub struct ParamGuide {
 }
 
 /// パラメータの入力の目安の一覧（[`ParamGuide`]）。
-pub const PARAM_GUIDES: [ParamGuide; 6] = [
+pub const PARAM_GUIDES: [ParamGuide; 17] = [
     ParamGuide {
         strategy: "momentum_rotation",
         key: "lookback",
@@ -383,6 +383,96 @@ pub const PARAM_GUIDES: [ParamGuide; 6] = [
         high: "21",
         mid: "14",
         meaning: "日足なら 1〜3 週間で売る",
+    },
+    // 以下は #130 の戦略。よく例に挙げられる値（移動平均の 5・25 日、RSI の 14 本・30・70、
+    // ボリンジャーバンドの 20 本・2 倍など）の前後
+    ParamGuide {
+        strategy: "ma_cross",
+        key: "short_window",
+        low: "3",
+        high: "11",
+        mid: "7",
+        meaning: "日足なら 3〜11 日の平均を短期とする",
+    },
+    ParamGuide {
+        strategy: "ma_cross",
+        key: "long_window",
+        low: "20",
+        high: "40",
+        mid: "30",
+        meaning: "日足なら 3〜6 週間の平均を長期とする",
+    },
+    ParamGuide {
+        strategy: "breakout",
+        key: "entry_window",
+        low: "10",
+        high: "30",
+        mid: "20",
+        meaning: "日足なら 2〜4 週間の最高値を超えたら買う",
+    },
+    ParamGuide {
+        strategy: "breakout",
+        key: "exit_window",
+        low: "5",
+        high: "15",
+        mid: "10",
+        meaning: "日足なら 1〜2 週間の最安値を割ったら売る",
+    },
+    ParamGuide {
+        strategy: "ts_momentum",
+        key: "lookback",
+        low: "14",
+        high: "42",
+        mid: "28",
+        meaning: "日足なら 2〜6 週間前の終値と比べる",
+    },
+    ParamGuide {
+        strategy: "ts_momentum",
+        key: "min_return",
+        low: "-0.05",
+        high: "0.05",
+        mid: "0",
+        meaning: "0 なら、値下がりしている銘柄は持たない",
+    },
+    ParamGuide {
+        strategy: "rsi_reversion",
+        key: "lookback",
+        low: "7",
+        high: "21",
+        mid: "14",
+        meaning: "日足なら 1〜3 週間の値動きで RSI を求める",
+    },
+    ParamGuide {
+        strategy: "rsi_reversion",
+        key: "entry_level",
+        low: "20",
+        high: "40",
+        mid: "30",
+        meaning: "RSI がこの値以下で買う",
+    },
+    ParamGuide {
+        strategy: "rsi_reversion",
+        key: "exit_level",
+        low: "50",
+        high: "70",
+        mid: "60",
+        meaning: "RSI がこの値以上で売る",
+    },
+    ParamGuide {
+        strategy: "bollinger_reversion",
+        key: "lookback",
+        low: "10",
+        high: "30",
+        mid: "20",
+        meaning: "日足なら 2〜4 週間の平均と標準偏差",
+    },
+    ParamGuide {
+        strategy: "bollinger_reversion",
+        key: "band_width",
+        low: "1.5",
+        high: "2.5",
+        mid: "2.0",
+        meaning: "平均から標準偏差の 1.5〜2.5 倍下で買う",
     },
 ];
 
