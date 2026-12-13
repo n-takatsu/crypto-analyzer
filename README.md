@@ -4,6 +4,7 @@
 手数料・スプレッド・滑りを含めた損益を、常に「BTC を持ち続けた場合」と並べて記録します。
 
 > **注意**: 本ツールは投資助言を目的としたものではありません。利用は自己責任でお願いします。
+<img width="1522" height="943" alt="crypto-analyzer-top" src="https://github.com/user-attachments/assets/182e0956-5846-4f69-a213-f869a1f422b7" />
 
 ## クイックスタート
 
