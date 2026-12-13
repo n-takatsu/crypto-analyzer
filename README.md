@@ -9,6 +9,8 @@
 
 操作画面のホーム。直近 1 年の日足と、期間の始値・終値・高値・安値を出します（画面は 2026-12-12 時点の例です）。
 
+<img width="1785" height="841" alt="crypto-analyzer-result" src="https://github.com/user-attachments/assets/6de9cf5d-f8b9-41bc-9e5d-3c5c09e2176d" />
+
 ## クイックスタート
 
 ブラウザの操作画面で、最初の比較を見るまでの手順です（Windows）。API キーは要りません。
