@@ -1,0 +1,59 @@
+# 銘柄ごとの買い・売りの合図で動く 5 つの型（#130）の実行設定の例。
+# 移動平均のクロスを有効にしてある。ほかの型を試すときは、下の [strategy] を、
+# ファイルの終わりのコメントにある型の [strategy] と入れ替える。
+#
+#   crypto-analyzer backtest --config examples/run.signals.example.toml
+#
+# 保有中は、その銘柄が売る条件に当たるまで持ち続ける（ほかの銘柄に乗り換えない）。円で待っているときは、
+# 買う条件に当たる銘柄のうち、順張りは指標が最も強い銘柄、逆張りは最も売られた銘柄を買う。
+# パラメータの値は、解説でよく例に挙げられる値の前後の動作確認用の例であり、推奨値ではない
+# （本ツールは投資助言を行わない）。
+
+[run]
+exchange = "bitbank"
+interval = "1day"
+from = "2024-01-01"
+to = "2025-01-01"
+watchlist = "main"
+initial_jpy = "50000"
+benchmarks = ["hold:ETH", "equal_weight:main", "cash"]   # hold:BTC は常に含まれる
+
+[strategy]
+name = "ma_cross"          # 移動平均のクロス（順張り）
+short_window = 7           # 短期の移動平均の本数（日足なら 7 日）
+long_window = 30           # 長期の移動平均の本数。短期が長期より上なら持ち、以下になったら売る
+
+[fees]
+mode = "historical"
+
+[exec_model]
+half_spread_rate = "0.0005"
+slippage_rate = "0.0005"
+delist_slippage_rate = "0.02"
+
+# ---- ほかの型の [strategy] ----
+#
+# 高値の更新（ブレイクアウト、順張り）
+# [strategy]
+# name = "breakout"
+# entry_window = 20        # 終値が、その前の 20 本の最高値を超えたら買う
+# exit_window = 10         # 終値が、その前の 10 本の最安値を割ったら売る
+#
+# 時系列モメンタム（順張り）
+# [strategy]
+# name = "ts_momentum"
+# lookback = 28            # 28 本前の終値と比べる
+# min_return = "0"         # 騰落率がこの値より上なら持ち、以下になったら売る（省略すると 0）
+#
+# RSI の逆張り（RSI は値上がり幅・値下がり幅の単純平均から求める Cutler 型）
+# [strategy]
+# name = "rsi_reversion"
+# lookback = 14            # 直近 14 本の終値の変化で RSI を求める
+# entry_level = "30"       # RSI がこの値以下なら買う
+# exit_level = "60"        # RSI がこの値以上なら売る（entry_level より大きく）
+#
+# ボリンジャーバンドの逆張り
+# [strategy]
+# name = "bollinger_reversion"
+# lookback = 20            # 直近 20 本の終値の平均と標準偏差（母標準偏差）
+# band_width = "2.0"       # 終値が「平均 − 2.0 × 標準偏差」以下なら買い、平均以上に戻ったら売る
