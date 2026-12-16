@@ -12,6 +12,7 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY schema.sql ./
 COPY migrations ./migrations
+COPY assets ./assets
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
