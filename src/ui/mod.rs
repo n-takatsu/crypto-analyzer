@@ -70,6 +70,9 @@ const MAX_BODY: u64 = 1 << 20;
 /// 画面に並べるデモの実行の数。
 const DEMO_RUNS: i64 = 10;
 
+/// ブラウザのタブに出すアイコン（#134）。
+const ICON_SVG: &[u8] = include_bytes!("../../assets/icon.svg");
+
 /// すべての応答に付けるヘッダー。
 pub const SECURITY_HEADERS: &[(&str, &str)] = &[
     // 合言葉を含む URL を、ほかのオリジン（閲覧ツールを含む）へ送らない。`no-referrer` にすると、
@@ -430,6 +433,14 @@ impl App {
             "fees" => ("手数料", self.fees_page()),
             "candles" => ("ローソク足", self.candles_page()),
             "setup" => ("初回セットアップ", self.setup_page()),
+            "icon.svg" => {
+                return Response {
+                    status: 200,
+                    content_type: Some("image/svg+xml"),
+                    body: ICON_SVG.to_vec(),
+                    disposition: None,
+                };
+            }
             "export" => {
                 return self.export_response().unwrap_or_else(|e| {
                     Response::html(
@@ -603,6 +614,7 @@ impl App {
         } else {
             String::new()
         };
+        let icon = self.link("icon.svg");
         format!(
             r#"<!doctype html>
 <html lang="ja">
@@ -610,6 +622,7 @@ impl App {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="same-origin">
+<link rel="icon" type="image/svg+xml" href="{icon}">
 {refresh}<title>{title} — crypto-analyzer</title>
 <style>
 body {{ font-family: system-ui, sans-serif; margin: 0; color: #1d232a; background: #f7f8fa; }}
@@ -1070,6 +1083,22 @@ mod tests {
         });
         assert_eq!(r.status, 404);
         assert!(r.body.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// タブのアイコンは合言葉のパスの下だけで返し、画面からそこを指す（#134）。
+    #[test]
+    fn icon_is_served_under_the_token() {
+        let (mut a, dir) = app("icon");
+        let url = format!("/{}/icon.svg", a.token);
+        let home = a.handle(&get(&format!("/{}/", a.token), "localhost:8765"));
+        let home = String::from_utf8(home.body).unwrap();
+        assert!(home.contains(&format!("href=\"{url}\"")), "{home}");
+        let r = a.handle(&get(&url, "localhost:8765"));
+        assert_eq!((r.status, r.content_type), (200, Some("image/svg+xml")));
+        assert!(r.body.starts_with(b"<svg "));
+        let r = a.handle(&get("/icon.svg", "localhost:8765"));
+        assert_eq!(r.status, 404);
         let _ = std::fs::remove_dir_all(dir);
     }
 

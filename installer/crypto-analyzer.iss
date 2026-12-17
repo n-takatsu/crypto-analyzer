@@ -36,6 +36,7 @@ OutputBaseFilename=crypto-analyzer-setup-v{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\crypto-analyzer-app.exe
 UninstallDisplayName=crypto-analyzer
 ; 動いている操作画面は、入れ替える前に閉じるよう案内する

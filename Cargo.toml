@@ -1,6 +1,6 @@
 [package]
 name = "crypto-analyzer"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 description = "暗号資産の売買戦略をバックテスト・デモ運用で検証するツール（bitbank 対応）"
 license = "MIT OR Apache-2.0"
@@ -29,3 +29,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # Windows の、ドキュメントの場所・ブラウザで開く・メッセージの窓（アプリの入り口、#96）
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# 実行ファイルにアイコンを埋め込む（Windows でビルドするときだけ、#134）
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false }
