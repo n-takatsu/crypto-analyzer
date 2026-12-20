@@ -123,13 +123,13 @@ const LAYOUT: &str = r#"* { box-sizing: border-box; }
 body { font-family: "Yu Gothic UI", "Segoe UI", system-ui, sans-serif; margin: 0; color: var(--text); background: var(--bg); display: flex; min-height: 100vh; font-size: 15px; line-height: 1.6; }
 a { color: var(--accent); }
 aside.side { width: 14rem; flex: none; background: var(--side); border-right: 1px solid var(--line); padding: 1rem 0.7rem; display: flex; flex-direction: column; gap: 0.1rem; position: sticky; top: 0; height: 100vh; overflow-y: auto; }
-.brand { display: flex; align-items: center; gap: 0.6rem; font-weight: 700; padding: 0 0.5rem 1rem; color: var(--text); text-decoration: none; }
+.brand { display: flex; align-items: center; gap: 0.6rem; font-weight: 700; padding: 0 0.5rem 0.8rem; color: var(--text); text-decoration: none; }
 .brand img { width: 1.8rem; height: 1.8rem; }
 aside nav { display: flex; flex-direction: column; gap: 0.1rem; }
-aside nav a { display: block; padding: 0.35rem 0.65rem; border-radius: 0.45rem; color: var(--muted); text-decoration: none; }
+aside nav a { display: block; padding: 0.28rem 0.65rem; line-height: 1.5; border-radius: 0.45rem; color: var(--muted); text-decoration: none; }
 aside nav a:hover { color: var(--text); background: var(--nav-on); }
 aside nav a[aria-current=page] { color: var(--text); background: var(--nav-on); font-weight: 600; box-shadow: inset 3px 0 var(--accent); }
-aside .grp { font-size: 0.72rem; letter-spacing: 0.08em; color: var(--muted); opacity: 0.8; padding: 0.9rem 0.65rem 0.2rem; }
+aside .grp { font-size: 0.72rem; letter-spacing: 0.08em; color: var(--muted); opacity: 0.8; padding: 0.7rem 0.65rem 0.15rem; }
 aside .foot { margin-top: auto; padding: 0.8rem 0.5rem 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 0.5rem; }
 aside .foot form { display: inline; border: 0; padding: 0; margin: 0; background: none; }
 main { flex: 1; min-width: 0; padding: 1.5rem 2rem; max-width: 100rem; }
@@ -180,6 +180,12 @@ legend { font-weight: bold; }
 .guide { display: block; margin-left: 1rem; }
 .glossary dd { margin-left: 1rem; }
 .themes label { display: block; margin: 0.3rem 0; }
+/* 窓が低いとき（画面の拡大率が大きいときも）。左の列を固定せず本文と一緒に動かし、
+   列の中にスクロールバーを出さない。「終了」は一覧のすぐ下に出す（#142） */
+@media (max-height: 44rem) {
+  aside.side { position: static; height: auto; overflow: visible; }
+  aside .foot { margin-top: 0.8rem; }
+}
 /* 幅の狭い画面（スマホなど、#113）。ページの一覧は上の横にずらせる 1 行にする */
 @media (max-width: 40rem) {
   body { display: block; font-size: 15px; }
