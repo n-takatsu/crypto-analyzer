@@ -36,6 +36,7 @@ pub mod launch;
 mod market;
 mod refill;
 mod search;
+mod theme;
 mod trial;
 mod words;
 
@@ -312,6 +313,8 @@ pub struct App {
     home_fetch: bool,
     /// この起動中に、ホームの日足の取得を試したペア（取引所・ペア）と、その時刻（ペアごとに 1 日 1 回まで）
     fetched: std::collections::HashMap<(String, String), Timestamp>,
+    /// 画面のテーマ（#138。データベースの隣のファイルに残す）
+    theme: theme::Theme,
 }
 
 impl App {
@@ -323,7 +326,9 @@ impl App {
         port: u16,
         viewer_port: u16,
     ) -> Result<Self> {
+        let theme = theme::load(&theme::settings_path(&db_path));
         Ok(App {
+            theme,
             db_label,
             port,
             viewer_port,
@@ -341,7 +346,7 @@ impl App {
         })
     }
 
-    /// 画面の上の帯に「終了」を出し、押されたら `stop` を立てる（#96）。
+    /// 画面の左の列に「終了」を出し、押されたら `stop` を立てる（#96）。
     pub fn with_quit(mut self, stop: Arc<AtomicBool>) -> Self {
         self.quit = Some(stop);
         self
@@ -433,6 +438,7 @@ impl App {
             "fees" => ("手数料", self.fees_page()),
             "candles" => ("ローソク足", self.candles_page()),
             "setup" => ("初回セットアップ", self.setup_page()),
+            "settings" => ("設定", self.settings_page()),
             "icon.svg" => {
                 return Response {
                     status: 200,
@@ -510,6 +516,7 @@ impl App {
             "backtest/run" => ("backtest", self.post_backtest_run(form)),
             "try/save" => ("try", self.post_trial_save(form)),
             "search/start" => ("search", self.post_search_start(form)),
+            "settings" => ("settings", self.post_settings(form)),
             _ => return self.not_found(),
         };
         if let Err(e) = &result
@@ -589,7 +596,7 @@ impl App {
             );
         }
         stop.store(true, Ordering::SeqCst);
-        // 止めた後はリンクが使えないので、帯のない短いページを返す
+        // 止めた後はリンクが使えないので、ページの一覧のない短いページを返す
         Response::html(
             200,
             "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"same-origin\"><title>終了しました — crypto-analyzer</title></head><body style=\"font-family: system-ui, sans-serif; margin: 2rem;\"><h1>操作画面を終了しました</h1><p>このタブは閉じてかまいません。もう一度使うときは、スタートメニューの crypto-analyzer から（コマンドなら <code>ui</code> で）起動します。</p></body></html>".to_string(),
@@ -615,9 +622,12 @@ impl App {
             String::new()
         };
         let icon = self.link("icon.svg");
+        let side = self.side_html(title, &quit);
+        let css = theme::css();
+        let theme = self.theme.key();
         format!(
             r#"<!doctype html>
-<html lang="ja">
+<html lang="ja" data-theme="{theme}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -625,66 +635,10 @@ impl App {
 <link rel="icon" type="image/svg+xml" href="{icon}">
 {refresh}<title>{title} — crypto-analyzer</title>
 <style>
-body {{ font-family: system-ui, sans-serif; margin: 0; color: #1d232a; background: #f7f8fa; }}
-header {{ background: #1d3557; color: #fff; padding: 0.6rem 1rem; display: flex; gap: 1.2rem; align-items: baseline; flex-wrap: wrap; }}
-header a {{ color: #fff; }}
-header .bar {{ display: contents; }}
-header nav {{ order: 1; flex: 1 1 20rem; display: flex; gap: 0.4rem 1.2rem; flex-wrap: wrap; }}
-header .quit {{ order: 2; margin-left: auto; }}
-header .quit form {{ display: inline; border: 0; padding: 0; margin: 0; background: none; }}
-main {{ padding: 1rem; max-width: 100rem; }}
-table {{ border-collapse: collapse; background: #fff; }}
-main table {{ display: block; width: fit-content; max-width: 100%; overflow-x: auto; }}
-th, td {{ border: 1px solid #d0d5dc; padding: 0.3rem 0.6rem; text-align: left; vertical-align: top; }}
-th {{ background: #eef1f5; }}
-.note {{ color: #555; font-size: 0.9rem; }}
-.files-notice {{ border-left: 4px solid #f4a261; background: #fff8f0; padding: 0.5rem 0.8rem; }}
-.running {{ color: #1b7f3b; font-weight: bold; }}
-.stopped {{ color: #b3261e; font-weight: bold; }}
-form {{ background: #fff; border: 1px solid #d0d5dc; padding: 0.5rem 0.8rem; margin: 0.5rem 0; }}
-td form {{ border: 0; padding: 0; margin: 0; background: none; }}
-input, select, button, textarea {{ font: inherit; }}
-input:not([type=checkbox]):not([type=radio]), select, textarea {{ max-width: 100%; box-sizing: border-box; }}
-main p, main li, main dd {{ overflow-wrap: break-word; }}
-.wide {{ overflow-x: auto; }}
-.wide th, .wide td {{ white-space: nowrap; }}
-svg {{ background: #fff; border: 1px solid #d0d5dc; max-width: 100%; height: auto; box-sizing: border-box; }}
-.legend {{ list-style: none; padding: 0; display: flex; gap: 0.4rem 1.4rem; flex-wrap: wrap; }}
-.picks {{ display: inline-flex; flex-wrap: wrap; gap: 0.2rem 0.9rem; vertical-align: top; }}
-.swatch {{ display: inline-block; width: 2rem; vertical-align: middle; margin-right: 0.4rem; }}
-fieldset {{ border: 1px solid #d0d5dc; margin: 0.4rem 0; padding: 0.3rem 0.6rem; min-width: 0; }}
-legend {{ font-weight: bold; }}
-.trial {{ display: grid; grid-template-columns: minmax(18rem, 28rem) minmax(0, 1fr); gap: 1rem; align-items: start; }}
-.trial-result {{ position: sticky; top: 0.5rem; min-width: 0; }}
-.trial-result h2 {{ margin-top: 0.4rem; }}
-@media (max-width: 60rem) {{ .trial {{ grid-template-columns: 1fr; }} .trial-result {{ position: static; }} }}
-.glossary dt {{ font-weight: bold; margin-top: 0.5rem; }}
-.param {{ margin: 0.2rem 0 0.4rem; }}
-.guide {{ display: block; margin-left: 1rem; }}
-.glossary dd {{ margin-left: 1rem; }}
-/* 幅の狭い画面（スマホなど、#113）。PC の表示は変えない */
-@media (max-width: 40rem) {{
-  header {{ display: block; padding: 0.4rem 0.6rem 0; }}
-  header .bar {{ display: flex; align-items: center; gap: 0.6rem; min-height: 2.5rem; }}
-  header nav {{ flex-wrap: nowrap; overflow-x: auto; white-space: nowrap; gap: 0; margin: 0 -0.6rem; padding: 0 0.3rem; }}
-  header nav a {{ display: inline-block; padding: 0.6rem 0.5rem; }}
-  main {{ padding: 0.6rem; }}
-  th {{ white-space: nowrap; }}
-  h1 {{ font-size: 1.5rem; margin: 0.4rem 0 0.8rem; }}
-  h2 {{ font-size: 1.2rem; }}
-  .wide th:first-child, .wide td:first-child {{ position: sticky; left: 0; }}
-  .wide td:first-child {{ background: #fff; }}
-  .wide > svg {{ max-width: none; width: 40rem; }}
-  .wide > svg text {{ font-size: 15px; }}
-  form {{ padding: 0.5rem 0.6rem; }}
-  button, select, input:not([type=checkbox]):not([type=radio]) {{ min-height: 2.5rem; }}
-  input[type=checkbox], input[type=radio] {{ width: 1.2rem; height: 1.2rem; vertical-align: middle; }}
-  td a, li a {{ display: inline-block; min-width: 1.5rem; padding: 0.2rem 0; }}
-}}
-</style>
+{css}</style>
 </head>
 <body>
-<header><div class="bar"><strong>crypto-analyzer 操作画面</strong>{quit}</div><nav aria-label="画面"><a href="/{token}/">ホーム</a><a href="/{token}/setup">初回セットアップ</a><a href="/{token}/conditions">取引所・銘柄</a><a href="/{token}/fees">手数料</a><a href="/{token}/candles">ローソク足</a><a href="/{token}/try">試算</a><a href="/{token}/search">パラメータを探す</a><a href="/{token}/backtest">バックテスト</a><a href="/{token}/runs">実行結果</a><a href="/{token}/export">条件ファイルに書き出す</a></nav></header>
+{side}
 <main>
 <h1>{title}</h1>
 {body}
@@ -693,7 +647,6 @@ legend {{ font-weight: bold; }}
 </html>
 "#,
             title = esc(title),
-            token = self.token,
         )
     }
 
@@ -1102,6 +1055,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// 設定のページでテーマを選ぶと、全ページの見た目が変わり、次の起動でも使う（#138）。
+    #[test]
+    fn theme_is_chosen_on_the_settings_page_and_kept() {
+        let (mut a, dir) = app("theme");
+        let page = |a: &mut App, path: &str| {
+            String::from_utf8(
+                a.handle(&get(&format!("/{}/{path}", a.token), "localhost:8765"))
+                    .body,
+            )
+            .unwrap()
+        };
+        // 既定は暗い表示。今のページを一覧で示す
+        let home = page(&mut a, "");
+        assert!(home.contains("data-theme=\"dark\""), "{home}");
+        assert!(home.contains("aria-current=\"page\">ホーム</a>"), "{home}");
+        let settings = page(&mut a, "settings");
+        assert!(settings.contains("value=\"dark\" checked"), "{settings}");
+        assert!(
+            settings.contains("aria-current=\"page\">設定</a>"),
+            "{settings}"
+        );
+        // 明るい表示を選ぶ
+        let body = format!("theme=light&csrf={}", a.csrf);
+        let r = a.handle(&Request {
+            method: "POST",
+            url: &format!("/{}/settings", a.token),
+            host: Some("localhost:8765"),
+            origin: Some("http://localhost:8765"),
+            body: body.as_bytes(),
+        });
+        assert_eq!(r.status, 200);
+        assert!(page(&mut a, "runs").contains("data-theme=\"light\""));
+        // 知らない値は断り、テーマは変えない
+        let body = format!("theme=pink&csrf={}", a.csrf);
+        let r = a.handle(&Request {
+            method: "POST",
+            url: &format!("/{}/settings", a.token),
+            host: Some("localhost:8765"),
+            origin: Some("http://localhost:8765"),
+            body: body.as_bytes(),
+        });
+        assert_eq!(r.status, 400);
+        // 次の起動（同じデータベース）でも明るい表示
+        let path = a.db_path.clone();
+        drop(a);
+        let db = Db::open_without_migration(&path).unwrap().unwrap();
+        let mut b = App::new(db, path, "ui.db".into(), 8765, DEFAULT_VIEWER_PORT).unwrap();
+        assert!(page(&mut b, "").contains("data-theme=\"light\""));
+        drop(b);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// 「終了」は、旗を渡したときだけ出し、押すと旗を立てる（#96）。
     #[test]
     fn quit_button_stops_only_when_enabled() {
@@ -1309,7 +1314,7 @@ mod tests {
                 .contains("referrer-policy: same-origin"),
             "{ok}"
         );
-        assert!(ok.contains("crypto-analyzer 操作画面"));
+        assert!(ok.contains("<nav aria-label=\"画面\">"), "{ok}");
         let bad = send(&format!("evil.example:{port}"), &format!("/{token}/"));
         assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
         assert!(!bad.contains("操作画面"));

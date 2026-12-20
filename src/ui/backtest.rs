@@ -312,10 +312,8 @@ pub(super) fn chart_svg_with(
     // 上下に少し余白をとる（線が枠に張り付かないように）
     let pad = (y1 - y0) * 0.04;
     let (y0, y1) = (y0 - pad, y1 + pad);
-    const COLORS: [&str; 10] = [
-        "#1d3557", "#e63946", "#2a9d8f", "#f4a261", "#6a4c93", "#8d99ae", "#bc6c25", "#264653",
-        "#b5179e", "#577590",
-    ];
+    // 線の色はテーマの CSS で当てる（s0〜s9、#138）
+    const COLORS: usize = 10;
     const TICKS: usize = 4;
     let (w, h, left, right, top, bottom) = (900.0, 360.0, 96.0, 16.0, 12.0, 28.0);
     let px = |x: i64| left + (x - x0) as f64 / (x1 - x0) as f64 * (w - left - right);
@@ -332,7 +330,7 @@ pub(super) fn chart_svg_with(
         let y = py(v);
         let _ = write!(
             svg,
-            "<line x1=\"{left}\" y1=\"{y:.1}\" x2=\"{xr}\" y2=\"{y:.1}\" stroke=\"#e3e6ea\"/>\
+            "<line x1=\"{left}\" y1=\"{y:.1}\" x2=\"{xr}\" y2=\"{y:.1}\" class=\"g\"/>\
              <text x=\"{tl}\" y=\"{ty:.1}\" text-anchor=\"end\" font-size=\"12\">{label}</text>",
             tl = left - 6.0,
             ty = y + 4.0,
@@ -351,7 +349,7 @@ pub(super) fn chart_svg_with(
         };
         let _ = write!(
             svg,
-            "<line x1=\"{x:.1}\" y1=\"{top}\" x2=\"{x:.1}\" y2=\"{yb}\" stroke=\"#eef0f3\"/>\
+            "<line x1=\"{x:.1}\" y1=\"{top}\" x2=\"{x:.1}\" y2=\"{yb}\" class=\"g\"/>\
              <text x=\"{x:.1}\" y=\"{tx}\" text-anchor=\"{anchor}\" font-size=\"12\">{date}</text>",
             tx = h - 8.0,
             date = esc(&Timestamp(t).to_jst_date()),
@@ -359,8 +357,8 @@ pub(super) fn chart_svg_with(
     }
     let _ = write!(
         svg,
-        "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{yb}\" stroke=\"#999\"/>\
-         <line x1=\"{left}\" y1=\"{yb}\" x2=\"{xr}\" y2=\"{yb}\" stroke=\"#999\"/>"
+        "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{yb}\" class=\"ax\"/>\
+         <line x1=\"{left}\" y1=\"{yb}\" x2=\"{xr}\" y2=\"{yb}\" class=\"ax\"/>"
     );
     // 比較基準が実行とほぼ同じ線か（グラフの高さの 0.5% 以内）。同じなら、凡例でそう示す
     let near = (y1 - y0) * 0.005;
@@ -380,7 +378,7 @@ pub(super) fn chart_svg_with(
     let mut lines = Vec::new();
     let mut legend = String::from("<ul class=\"legend\">");
     for (i, s) in series.iter().enumerate() {
-        let color = COLORS[i % COLORS.len()];
+        let color = format!("s{}", i % COLORS);
         let step = s.points.len().div_ceil(CHART_POINTS).max(1);
         let mut pts: Vec<(i64, f64)> = s.points.iter().step_by(step).copied().collect();
         if let Some(last) = s.points.last()
@@ -401,7 +399,7 @@ pub(super) fn chart_svg_with(
         lines.push((
             !s.benchmark,
             format!(
-                "<polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"{width}\"{dash} points=\"{}\"/>",
+                "<polyline fill=\"none\" class=\"{color}\" stroke-width=\"{width}\"{dash} points=\"{}\"/>",
                 points.join(" ")
             ),
         ));
@@ -417,7 +415,7 @@ pub(super) fn chart_svg_with(
         let final_value = s.points.last().map(|(_, y)| yen(*y)).unwrap_or_default();
         let _ = write!(
             legend,
-            "<li><span class=\"swatch\" style=\"border-top:3px {} {color}\"></span>{} <b>{}</b>{}</li>",
+            "<li><span class=\"swatch {color}\" style=\"border-top-width:3px;border-top-style:{}\"></span>{} <b>{}</b>{}</li>",
             if s.benchmark { "dashed" } else { "solid" },
             esc(&s.label),
             esc(&final_value),
@@ -432,6 +430,66 @@ pub(super) fn chart_svg_with(
     legend.push_str("</ul>");
     let note = "<p class=\"note\">実線は実行の評価額、破線は比較基準の評価額です（同じ元手で、その銘柄を持ち続けた場合・銘柄リストの銘柄を均等に持ち続けた場合・現金のままだった場合）。金額は最後の時点の評価額です。</p>";
     Ok(format!("<div class=\"wide\">{svg}</div>{legend}{note}"))
+}
+
+/// 1 つの実行の主な数字を、カードで並べる（#138）。表と同じ値を、見るべき順に上に出す。
+fn run_kpis_html(conn: &Connection, id: i64) -> Result<String> {
+    use super::theme::{Kpi, kpis_html, pct, sign_class, yen};
+    let Some(r) = report::compare_rows(conn, &[id], None)?.into_iter().next() else {
+        return Ok(String::new());
+    };
+    let m = &r.metrics;
+    let dash = || "-".to_string();
+    let ret = m.total_return.map(|v| pct(v, true)).unwrap_or_else(dash);
+    let diff = m
+        .diff_vs("hold:BTC")
+        .map(|v| yen(v, true))
+        .unwrap_or_else(dash);
+    Ok(kpis_html(&[
+        Kpi {
+            label: "最後の評価額",
+            value: m
+                .final_total_jpy
+                .map(|v| yen(v, false))
+                .unwrap_or_else(dash),
+            sub: "入金を含む最後の時点の評価額".into(),
+            class: "",
+        },
+        Kpi {
+            label: "損益率",
+            class: sign_class(&ret),
+            value: ret,
+            sub: "入金を除いた時間加重".into(),
+        },
+        Kpi {
+            label: "BTC を持ち続けた場合との差",
+            class: sign_class(&diff),
+            value: diff,
+            sub: "同じ取引所の価格・手数料で比べた差".into(),
+        },
+        Kpi {
+            label: "最大下落率",
+            value: pct(m.max_drawdown, false),
+            sub: "途中でいちばん大きく減った割合".into(),
+            class: "",
+        },
+        Kpi {
+            label: "費用",
+            value: yen(m.fee_jpy + m.slippage_jpy, false),
+            sub: format!(
+                "手数料 {}・滑り {}",
+                yen(m.fee_jpy, false),
+                yen(m.slippage_jpy, false)
+            ),
+            class: "",
+        },
+        Kpi {
+            label: "約定の回数",
+            value: format!("{} 回", m.fills),
+            sub: "少ない回数の成績は、たまたまの可能性があります".into(),
+            class: "",
+        },
+    ]))
 }
 
 /// 目盛りの切りのよい刻み（1・2・2.5・5 × 10 のべき乗のうち、`raw` 以上で最小のもの）。
@@ -1424,6 +1482,9 @@ impl App {
             b.push_str("<p>比べられる実行がありません。</p>");
             return Ok((format!("実行 {id}"), b, false));
         }
+        if ids == [id] {
+            b.push_str(&run_kpis_html(conn, id)?);
+        }
         b.push_str(&self.same_runs_html(conn, &ids)?);
         b.push_str("<h2>比較（compare と同じ表）</h2>");
         b.push_str(&report_html(&report::compare_table(conn, &ids, None)?));
@@ -2087,9 +2148,11 @@ name = \"x\"
         assert!(page.contains(&report_html(&compare)), "{page}");
         assert!(page.contains(&report_html(&risk)), "{page}");
         assert!(page.contains("<svg"), "{page}");
+        // 複数パターンの比較には、1 つの実行の数字のカードを出さない（#138）
+        assert!(!page.contains("class=\"kpis\""), "{page}");
         // 初めての条件なので、同じ条件の実行の知らせは出さない
         assert!(!page.contains("同じ条件で動かした実行"), "{page}");
-        // 実行結果の一覧（上の帯・ホーム・バックテストのページから行ける）
+        // 実行結果の一覧（左の列・ホーム・バックテストのページから行ける）
         let runs = String::from_utf8(get(&mut e.app, "runs").body).unwrap();
         assert!(runs.contains(&format!("run?id={parent}")), "{runs}");
         assert!(!runs.contains("古い実行"), "{runs}");
@@ -2176,6 +2239,14 @@ name = \"x\"
         let page = String::from_utf8(get(&mut e.app, &format!("run?id={single}")).body).unwrap();
         let compare = report::compare_table(e.app.db.conn(), &[single], None).unwrap();
         assert!(page.contains(&report_html(&compare)), "{page}");
+        // 主な数字を、表と同じ値でカードに出す（#138）
+        let m = report::compare_rows(e.app.db.conn(), &[single], None).unwrap()[0]
+            .metrics
+            .clone();
+        let card = super::super::theme::yen(m.final_total_jpy.unwrap(), false);
+        assert!(page.contains("class=\"kpis\""), "{page}");
+        assert!(page.contains(&format!(">{}<", esc(&card))), "{page}");
+        assert!(page.contains("約定の回数"), "{page}");
         // 同じ条件で動かした実行（画面とコマンドで動かした候補）を知らせる
         let mom = |ids: &[i64]| -> i64 {
             *ids.iter()
