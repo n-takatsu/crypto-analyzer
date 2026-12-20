@@ -183,8 +183,9 @@ fn f(d: Decimal) -> f64 {
     d.to_f64().unwrap_or(0.0)
 }
 
-/// 期間の要約（始値・終値・変化率・高値・安値）。
+/// 期間の要約（終値・変化率・始値・高値・安値）を、数字のカードで並べる（#138）。
 fn summary_html(cs: &[Candle]) -> String {
+    use super::theme::{Kpi, kpis_html, sign_class};
     let (Some(first), Some(last)) = (cs.first(), cs.last()) else {
         return String::new();
     };
@@ -193,29 +194,42 @@ fn summary_html(cs: &[Candle]) -> String {
     let change = if first.open.is_zero() {
         "-".to_string()
     } else {
-        let r = ((last.close - first.open) / first.open * Decimal::from(100)).round_dp(1);
-        format!(
-            "{}{r}%",
-            if r.is_sign_positive() && !r.is_zero() {
-                "+"
-            } else {
-                ""
-            }
-        )
+        super::theme::pct((last.close - first.open) / first.open, true)
     };
     let d = decimals_for(nice_step(f(low.low).abs() / 1000.0));
-    format!(
-        "<div class=\"wide\"><table><tr><th>期間</th><th>始値</th><th>終値</th><th>変化率</th><th>高値</th><th>安値</th></tr>\
-         <tr><td>{}〜{}</td><td>{}</td><td>{}</td><td>{change}</td><td>{}（{}）</td><td>{}（{}）</td></tr></table></div>",
-        esc(&first.open_time.to_jst_date()),
-        esc(&last.open_time.to_jst_date()),
-        esc(&price(f(first.open), d)),
-        esc(&price(f(last.close), d)),
-        esc(&price(f(high.high), d)),
-        esc(&high.open_time.to_jst_date()),
-        esc(&price(f(low.low), d)),
-        esc(&low.open_time.to_jst_date()),
-    )
+    let day = |c: &Candle| c.open_time.to_jst_date();
+    kpis_html(&[
+        Kpi {
+            label: "終値",
+            value: price(f(last.close), d),
+            sub: day(last),
+            class: "",
+        },
+        Kpi {
+            label: "期間の変化率",
+            class: sign_class(&change),
+            value: change,
+            sub: format!("{}の始値から", day(first)),
+        },
+        Kpi {
+            label: "始値",
+            value: price(f(first.open), d),
+            sub: day(first),
+            class: "",
+        },
+        Kpi {
+            label: "高値",
+            value: price(f(high.high), d),
+            sub: day(high),
+            class: "",
+        },
+        Kpi {
+            label: "安値",
+            value: price(f(low.low), d),
+            sub: day(low),
+            class: "",
+        },
+    ])
 }
 
 /// ローソク足の SVG（日足を古い順に）。
@@ -253,7 +267,7 @@ fn candles_svg(cs: &[Candle], label: &str) -> String {
         let y = py(v);
         let _ = write!(
             svg,
-            "<line x1=\"{left}\" y1=\"{y:.1}\" x2=\"{xr}\" y2=\"{y:.1}\" stroke=\"#e3e6ea\"/>\
+            "<line x1=\"{left}\" y1=\"{y:.1}\" x2=\"{xr}\" y2=\"{y:.1}\" class=\"g\"/>\
              <text x=\"{tl}\" y=\"{ty:.1}\" text-anchor=\"end\" font-size=\"12\">{label}</text>",
             tl = left - 6.0,
             ty = y + 4.0,
@@ -273,7 +287,7 @@ fn candles_svg(cs: &[Candle], label: &str) -> String {
         };
         let _ = write!(
             svg,
-            "<line x1=\"{x:.1}\" y1=\"{top}\" x2=\"{x:.1}\" y2=\"{yb}\" stroke=\"#eef0f3\"/>\
+            "<line x1=\"{x:.1}\" y1=\"{top}\" x2=\"{x:.1}\" y2=\"{yb}\" class=\"g\"/>\
              <text x=\"{x:.1}\" y=\"{tx}\" text-anchor=\"{anchor}\" font-size=\"12\">{date}</text>",
             tx = h - 8.0,
             date = esc(&cs[idx].open_time.to_jst_date()),
@@ -281,21 +295,21 @@ fn candles_svg(cs: &[Candle], label: &str) -> String {
     }
     let _ = write!(
         svg,
-        "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{yb}\" stroke=\"#999\"/>\
-         <line x1=\"{left}\" y1=\"{yb}\" x2=\"{xr}\" y2=\"{yb}\" stroke=\"#999\"/>"
+        "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{yb}\" class=\"ax\"/>\
+         <line x1=\"{left}\" y1=\"{yb}\" x2=\"{xr}\" y2=\"{yb}\" class=\"ax\"/>"
     );
     // ローソク（終値が始値以上なら UP、下なら DOWN の色）
     for (i, c) in cs.iter().enumerate() {
         let x = left + slot * (i as f64 + 0.5);
         let up = c.close >= c.open;
-        let color = if up { UP_COLOR } else { DOWN_COLOR };
+        let class = if up { "up" } else { "dn" };
         let (o, cl) = (py(f(c.open)), py(f(c.close)));
         let top_y = o.min(cl);
         let height = (o - cl).abs().max(1.0);
         let _ = write!(
             svg,
-            "<line x1=\"{x:.1}\" y1=\"{:.1}\" x2=\"{x:.1}\" y2=\"{:.1}\" stroke=\"{color}\"/>\
-             <rect x=\"{:.1}\" y=\"{top_y:.1}\" width=\"{body:.1}\" height=\"{height:.1}\" fill=\"{color}\"/>",
+            "<line x1=\"{x:.1}\" y1=\"{:.1}\" x2=\"{x:.1}\" y2=\"{:.1}\" class=\"{class}\"/>\
+             <rect x=\"{:.1}\" y=\"{top_y:.1}\" width=\"{body:.1}\" height=\"{height:.1}\" class=\"{class}\"/>",
             py(f(c.high)),
             py(f(c.low)),
             x - body / 2.0,
@@ -304,9 +318,6 @@ fn candles_svg(cs: &[Candle], label: &str) -> String {
     svg.push_str("</svg>");
     svg
 }
-
-const UP_COLOR: &str = "#2a9d8f";
-const DOWN_COLOR: &str = "#e76f51";
 
 impl App {
     /// ホームの値動きの節（足りなければ取得してから描く）。
@@ -377,7 +388,7 @@ impl App {
             let _ = write!(b, "<div class=\"wide\">{}</div>", candles_svg(&cs, &label));
             let _ = write!(
                 b,
-                "<p class=\"note\">{} の日足です（緑は終値が始値以上の日、橙は下がった日）。値動きを示すだけで、売買を勧めるものではありません。</p>",
+                "<p class=\"note\">{} の日足です（青は終値が始値以上の日、橙は下がった日）。値動きを示すだけで、売買を勧めるものではありません。</p>",
                 esc(&label)
             );
         }
@@ -528,7 +539,7 @@ mod tests {
             .collect();
         let svg = candles_svg(&cs, "bitbank BTC/JPY");
         assert_eq!(svg.matches("<rect").count(), 3);
-        assert!(svg.contains(UP_COLOR) && svg.contains(DOWN_COLOR));
+        assert!(svg.contains("class=\"up\"") && svg.contains("class=\"dn\""));
         let s = summary_html(&cs);
         assert!(s.contains("-15.0%"), "{s}");
     }
