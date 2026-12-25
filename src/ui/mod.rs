@@ -428,7 +428,7 @@ impl App {
 
     fn get(&mut self, path: &str, query: &Form, host: &str) -> Response {
         let (title, body) = match path {
-            "" => ("ホーム", self.home(host, query)),
+            "" => ("ホーム", self.home(query)),
             "backtest" => ("バックテスト", self.backtest_page()),
             "runs" => ("実行結果", self.runs_page(query)),
             "try" => ("試算", self.trial_page(query)),
@@ -438,7 +438,7 @@ impl App {
             "fees" => ("手数料", self.fees_page()),
             "candles" => ("ローソク足", self.candles_page()),
             "setup" => ("初回セットアップ", self.setup_page()),
-            "settings" => ("設定", self.settings_page()),
+            "settings" => ("設定", self.settings_page(host)),
             "icon.svg" => {
                 return Response {
                     status: 200,
@@ -650,7 +650,7 @@ impl App {
         )
     }
 
-    fn home(&mut self, host: &str, query: &Form) -> Result<String> {
+    fn home(&mut self, query: &Form) -> Result<String> {
         let mut b = String::new();
         if let Some(n) = &self.notice {
             let _ = write!(b, "<p class=\"files-notice\">{}</p>", esc(n));
@@ -658,48 +658,15 @@ impl App {
         // 開いた人が最初に目で掴めるように、値動きを先頭に出す（#119）
         b.push_str(&self.market_html(query)?);
         let conn = self.db.conn();
-        let version = self.db.schema_version()?.unwrap_or(0);
-        let _ = write!(
-            b,
-            "<h2>データベース</h2><p>{}（スキーマ v{version}）</p>",
-            esc(&self.db_label)
-        );
         b.push_str(&self.interrupted_html()?);
         // ふだん見る実行結果へ、ホームからすぐ行けるように
         b.push_str("<h2>最近の実行結果</h2>");
         let (table, _) = self.runs_table_html(backtest::HOME_RUNS, 0)?;
         b.push_str(&table);
         b.push_str(&self.all_runs_link());
+        // ページの一覧と説明は左の列に、データベース・閲覧ツールは「設定」に置く（#148）
         b.push_str("<h2>デモの状態</h2>");
         b.push_str(&self.demo_status(conn)?);
-        // 閲覧ツールへのリンク（合言葉を含まない URL。同じ名前の別のポート）
-        let name = host.rsplit_once(':').map_or(host, |(n, _)| n);
-        let viewer = format!("http://{}:{}/", name, self.viewer_port);
-        let _ = write!(
-            b,
-            "<h2>記録を見る</h2><p><a href=\"{v}\" rel=\"noreferrer\">閲覧ツール（{v}）</a></p>\
-             <p class=\"note\">閲覧ツール（Datasette）は別に起動します（docs/viewer.md）。起動していなければ開けません。</p>",
-            v = esc(&viewer)
-        );
-        let _ = write!(
-            b,
-            "<h2>条件</h2><ul><li><a href=\"{}\">初回セットアップ</a>（取引所・銘柄・比較基準・開始日を選び、条件の登録・日足の取得・実行設定ファイルの作成まで。「まとめて試す」で 3 つの戦略を続けて実行して比べる）</li>\
-             <li><a href=\"{}\">取引所・銘柄</a>（公開 API からの登録、銘柄リスト）</li>\
-             <li><a href=\"{}\">手数料</a>（履歴、足りない期間・確かめられていない期間）</li>\
-             <li><a href=\"{}\">ローソク足</a>（取得）</li>\
-             <li><a href=\"{}\">条件ファイルに書き出す</a></li></ul>\
-             <h2>バックテスト</h2><ul><li><a href=\"{}\">試算</a>（期間・銘柄・戦略・パラメータを変えてグラフを更新する。記録しない。残したいものだけ保存する）</li>\
-             <li><a href=\"{}\">パラメータを探す</a>（過去のデータで成績の良かった値を、期間をずらしながら探して確かめる。評価分析として記録する）</li>\
-             <li><a href=\"{}\">バックテスト</a>（実行設定ファイルの作成、実行、比較・リスクの表とグラフ、最近の実行）</li></ul>",
-            self.link("setup"),
-            self.link("conditions"),
-            self.link("fees"),
-            self.link("candles"),
-            self.link("export"),
-            self.link("try"),
-            self.link("search"),
-            self.link("backtest"),
-        );
         Ok(b)
     }
 
@@ -722,7 +689,10 @@ impl App {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if runs.is_empty() {
-            return Ok("<p>デモの実行はまだありません（デモの開始・停止はコマンドで行います。docs/operations.md）。</p>".into());
+            return Ok(
+                "<p class=\"note\">デモの実行はまだありません（開始・停止はコマンドで行います。docs/operations.md）。</p>"
+                    .into(),
+            );
         }
         let mut b = String::from(
             "<table><tr><th>実行</th><th>取引所</th><th>戦略</th><th>状態</th><th>開始</th><th>終了</th><th>最後の判断</th></tr>",
@@ -970,9 +940,24 @@ mod tests {
                     .contains(&("Referrer-Policy", "same-origin".to_string()))
             );
         }
-        // 閲覧ツールへのリンクは、合言葉を含まない、同じ名前の別のポート
+        // ホームには、左の列と同じリンクの一覧・データベース・閲覧ツールを出さない（#148）
         let body = String::from_utf8(a.handle(&get(&url, "localhost:8765")).body).unwrap();
+        assert!(!body.contains("<h2>条件</h2>"), "{body}");
+        assert!(!body.contains("<h2>データベース</h2>"), "{body}");
+        assert!(!body.contains("8001/"), "{body}");
+        // ページの説明は、左の列のリンクの title に出す
+        assert!(
+            body.contains("title=\"期間・銘柄・戦略・パラメータを変えてグラフを更新する。記録しない。残したいものだけ保存する\">試算</a>"),
+            "{body}"
+        );
+        // 閲覧ツールへのリンクは「設定」に出す。合言葉を含まない、同じ名前の別のポート
+        let settings = format!("/{}/settings", a.token);
+        let body = String::from_utf8(a.handle(&get(&settings, "localhost:8765")).body).unwrap();
         assert!(body.contains("href=\"http://localhost:8001/\""), "{body}");
+        assert!(
+            body.contains("<h2>データベース</h2><p>ui.db（スキーマ v"),
+            "{body}"
+        );
         // 幅の狭い画面向けの表示（#113）：画面の一覧は nav にまとめ、狭い画面用の CSS を持つ
         assert!(body.contains("<nav aria-label=\"画面\">"), "{body}");
         assert!(body.contains("@media (max-width: 40rem)"), "{body}");

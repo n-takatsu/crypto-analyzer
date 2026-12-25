@@ -2200,7 +2200,10 @@ name = \"x\"
         let home = String::from_utf8(get(&mut e.app, "").body).unwrap();
         assert!(home.contains("最近の実行結果"), "{home}");
         assert!(home.contains(&format!("run?id={parent}")), "{home}");
-        assert!(home.contains("/runs\">実行結果</a>"), "{home}");
+        assert!(
+            home.contains("/runs\" title=\"記録したバックテストの実行の一覧\">実行結果</a>"),
+            "{home}"
+        );
         assert!(home.contains("すべての実行結果"), "{home}");
         assert!(page.contains("vs_benchmark?run_id="), "{page}");
         assert!(
