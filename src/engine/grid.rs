@@ -11,6 +11,9 @@ use crate::storage::Db;
 use crate::strategy::StrategyParams;
 use crate::{Error, Result};
 
+/// パラメータ総当たりの親に残すメモ（画面の一覧には出さない）。
+pub const PARENT_NOTE: &str = "パラメータ総当たりの親。各組み合わせは parent_run_id で紐づく";
+
 /// 1 つの組み合わせの実行結果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridRow {
@@ -105,7 +108,7 @@ pub fn run_grid(
             interval: base.interval.as_str(),
             split_role: None,
             parent_run_id: None,
-            note: Some("パラメータ総当たりの親。各組み合わせは parent_run_id で紐づく"),
+            note: Some(PARENT_NOTE),
         },
     )?;
     // 親も、子を動かし終えるまで実行のロックを持つ（中断した実行と見分ける、#57）

@@ -21,6 +21,9 @@ use crate::storage::Db;
 use crate::strategy::StrategyParams;
 use crate::{Error, Result};
 
+/// 評価分析の親に残すメモ（画面の一覧には出さない）。
+pub const PARENT_NOTE: &str = "評価分析（ウォークフォワード）の親。各実行は parent_run_id で紐づく";
+
 /// 係数を選ぶ評価の基準（利用者が決める）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Criterion {
@@ -324,7 +327,7 @@ pub fn run_walk_forward_with_progress(
             interval: base.interval.as_str(),
             split_role: None,
             parent_run_id: None,
-            note: Some("評価分析（ウォークフォワード）の親。各実行は parent_run_id で紐づく"),
+            note: Some(PARENT_NOTE),
         },
     )?;
     // 親も、子を動かし終えるまで実行のロックを持つ（中断した実行と見分ける、#57）
