@@ -212,35 +212,73 @@ legend { font-weight: bold; }
 }
 "#;
 
-/// ページの一覧の 1 つの群（見出しと、そこに入るページの パス・名前）。`None` の見出しは出さない。
+/// ページの一覧の 1 つの群（見出しと、そこに入るページの パス・名前・説明）。`None` の見出しは出さない。
+/// 説明は、リンクにマウスを重ねたときに出す（title）。
 type NavGroup = (
     Option<&'static str>,
-    &'static [(&'static str, &'static str)],
+    &'static [(&'static str, &'static str, &'static str)],
 );
 
 /// ページの一覧。
 const NAV: &[NavGroup] = &[
-    (None, &[("", "ホーム")]),
-    (Some("始める"), &[("setup", "初回セットアップ")]),
+    (
+        None,
+        &[("", "ホーム", "値動き・最近の実行結果・デモの状態")],
+    ),
+    (
+        Some("始める"),
+        &[(
+            "setup",
+            "初回セットアップ",
+            "取引所・銘柄・比較基準・開始日を選び、条件の登録・日足の取得・実行設定ファイルの作成まで。「まとめて試す」で 3 つの戦略を続けて実行して比べる",
+        )],
+    ),
     (
         Some("確かめる"),
         &[
-            ("try", "試算"),
-            ("search", "パラメータを探す"),
-            ("backtest", "バックテスト"),
-            ("runs", "実行結果"),
+            (
+                "try",
+                "試算",
+                "期間・銘柄・戦略・パラメータを変えてグラフを更新する。記録しない。残したいものだけ保存する",
+            ),
+            (
+                "search",
+                "パラメータを探す",
+                "過去のデータで成績の良かった値を、期間をずらしながら探して確かめる。評価分析として記録する",
+            ),
+            (
+                "backtest",
+                "バックテスト",
+                "実行設定ファイルの作成、実行、比較・リスクの表とグラフ",
+            ),
+            ("runs", "実行結果", "記録したバックテストの実行の一覧"),
         ],
     ),
     (
         Some("条件"),
         &[
-            ("conditions", "取引所・銘柄"),
-            ("fees", "手数料"),
-            ("candles", "ローソク足"),
-            ("export", "条件ファイルに書き出す"),
+            (
+                "conditions",
+                "取引所・銘柄",
+                "公開 API からの登録、銘柄リスト",
+            ),
+            (
+                "fees",
+                "手数料",
+                "履歴、足りない期間・確かめられていない期間",
+            ),
+            ("candles", "ローソク足", "取得と、保存済みの足の一覧"),
+            (
+                "export",
+                "条件ファイルに書き出す",
+                "登録済みの条件を、取り込める TOML として書き出す",
+            ),
         ],
     ),
-    (Some("その他"), &[("settings", "設定")]),
+    (
+        Some("その他"),
+        &[("settings", "設定", "画面の見た目・データベース・閲覧ツール")],
+    ),
 ];
 
 /// 数字のカード（見出し・値・補足・値の色のクラス）。
@@ -324,13 +362,18 @@ impl App {
             if let Some(g) = group {
                 let _ = write!(s, "<div class=\"grp\">{g}</div>");
             }
-            for (path, label) in *items {
+            for (path, label, desc) in *items {
                 let current = if *label == title {
                     " aria-current=\"page\""
                 } else {
                     ""
                 };
-                let _ = write!(s, "<a href=\"{}\"{current}>{label}</a>", self.link(path));
+                let _ = write!(
+                    s,
+                    "<a href=\"{}\" title=\"{}\"{current}>{label}</a>",
+                    self.link(path),
+                    esc(desc)
+                );
             }
         }
         s.push_str("</nav>");
@@ -341,8 +384,8 @@ impl App {
         s
     }
 
-    /// 「設定」のページ。
-    pub(super) fn settings_page(&self) -> Result<String> {
+    /// 「設定」のページ（画面の見た目・データベース・閲覧ツール）。`host` は閲覧ツールへのリンクに使う。
+    pub(super) fn settings_page(&self, host: &str) -> Result<String> {
         let mut radios = String::from("<fieldset class=\"themes\"><legend>テーマ</legend>");
         for t in Theme::ALL {
             let checked = if t == self.theme { " checked" } else { "" };
@@ -354,10 +397,19 @@ impl App {
             );
         }
         radios.push_str("</fieldset>");
+        let version = self.db.schema_version()?.unwrap_or(0);
+        // 閲覧ツールへのリンク（合言葉を含まない URL。同じ名前の別のポート）
+        let name = host.rsplit_once(':').map_or(host, |(n, _)| n);
+        let viewer = format!("http://{}:{}/", name, self.viewer_port);
         Ok(format!(
-            "<h2>画面の見た目</h2>{}<p class=\"note\">選んだテーマは、データベースの隣のファイル（{}）に残し、次に起動したときも使います。「Windows の設定に合わせる」は、Windows の「アプリ モード」の暗い・明るいに合わせます。</p>",
+            "<h2>画面の見た目</h2>{}<p class=\"note\">選んだテーマは、データベースの隣のファイル（{}）に残し、次に起動したときも使います。「Windows の設定に合わせる」は、Windows の「アプリ モード」の暗い・明るいに合わせます。</p>\
+             <h2>データベース</h2><p>{}（スキーマ v{version}）</p>\
+             <h2>記録を見る</h2><p><a href=\"{v}\" rel=\"noreferrer\">閲覧ツール（{v}）</a></p>\
+             <p class=\"note\">閲覧ツール（Datasette）は別に起動します（docs/viewer.md）。起動していなければ開けません。</p>",
             self.form("settings", &radios, "保存する"),
-            esc(&settings_path(&self.db_path).shown_short())
+            esc(&settings_path(&self.db_path).shown_short()),
+            esc(&self.db_label),
+            v = esc(&viewer)
         ))
     }
 
