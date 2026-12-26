@@ -119,6 +119,27 @@ pub(super) fn asset_picker(
     ))
 }
 
+/// 畳んだ銘柄のチェックボックス。直接入力の欄（同じ名前 `name`）は、開かなくても使えるように外に出す（#158）。
+fn folded_asset_picker(conn: &rusqlite::Connection, name: &str) -> Result<String> {
+    let items: Vec<(String, String, String)> = known_assets(conn)?
+        .into_iter()
+        .map(|(a, ex)| (a.clone(), a, format!("取引所: {ex}")))
+        .collect();
+    let mut s = format!(
+        "<p><label>銘柄（カンマ区切り） <input name=\"{}\" size=\"20\"></label></p>",
+        esc(name)
+    );
+    if !items.is_empty() {
+        let _ = write!(
+            s,
+            "<details><summary>{} 銘柄から選ぶ</summary>{}</details>",
+            items.len(),
+            checkboxes(name, &items, &[])
+        );
+    }
+    Ok(s)
+}
+
 fn supported(exchange: &str) -> Result<&str> {
     EXCHANGES
         .iter()
@@ -254,6 +275,50 @@ fn rate_change(u: &UnverifiedFeePeriod) -> String {
     }
 }
 
+/// 登録済みの売買ペア。取引所ごとに 1 行にまとめ、開くと表が出る（#158）。
+fn instruments_html(conn: &rusqlite::Connection) -> Result<String> {
+    let exchanges: Vec<(String, String)> = conn
+        .prepare("SELECT exchange, name FROM exchanges ORDER BY exchange")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut b = String::from("<h2>登録済みの売買ペア</h2>");
+    if exchanges.is_empty() {
+        b.push_str("<p>まだ登録されていません。</p>");
+    }
+    let mut stmt = conn.prepare(
+        "SELECT pair, base, min_order_qty, qty_step, price_step FROM instruments
+         WHERE exchange = ?1 ORDER BY pair",
+    )?;
+    for (id, name) in &exchanges {
+        let rows: Vec<Vec<String>> = stmt
+            .query_map([id], |r| {
+                (0..5)
+                    .map(|i| Ok(esc(&r.get::<_, Option<String>>(i)?.unwrap_or_default())))
+                    .collect()
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let label = if id == name {
+            esc(id)
+        } else {
+            format!("{}（{}）", esc(name), esc(id))
+        };
+        if rows.is_empty() {
+            let _ = write!(b, "<p>{label}：売買ペアはまだ登録されていません。</p>");
+        } else {
+            let _ = write!(
+                b,
+                "<details><summary>{label}：{} ペア</summary>{}</details>",
+                rows.len(),
+                table(
+                    &["ペア", "銘柄", "最小注文数量", "数量の刻み", "価格の刻み"],
+                    &rows
+                )
+            );
+        }
+    }
+    Ok(b)
+}
+
 /// まとめた行の「ペア」の欄。3 つまではそのまま並べ、多ければ数だけを出して開いて見る。
 fn pairs_cell(pairs: &[String]) -> String {
     let names = esc(&pairs.join("・"));
@@ -366,71 +431,48 @@ impl App {
 
     // ---- 表示 ----
 
-    /// 取引所・売買ペア・銘柄リスト。
+    /// 銘柄リスト・銘柄の追加・登録済みの売買ペア・公開 API からの登録（よく使う順。#158）。
     pub(super) fn conditions_page(&self) -> Result<String> {
         let conn = self.db.conn();
-        let mut b = String::from(
-            "<p class=\"note\">ここで登録した条件はデータベースに直接書きます（<code>catalog sync</code>・<code>catalog import</code> と同じ処理）。条件ファイルで管理するときは、<a href=\"export\">条件ファイルに書き出し</a>てください。画面で直した後に古い条件ファイルを取り込み直すと、古い値に戻ります。</p>",
-        ).replace("href=\"export\"", &format!("href=\"{}\"", self.link("export")));
-        b.push_str("<h2>取引所の公開 API から登録する</h2><p class=\"note\">売買ペア・最小注文数量・刻み・現在の手数料を取得して登録します（API キーは要りません）。手数料の行がまだないペアは、開始日（省略すると今）から有効な行として登録し、その間は「確かめていない期間」として記録します。</p>");
-        b.push_str(&self.form(
-            "sync",
-            &format!(
-                "<p><label>取引所 <select name=\"exchange\">{}</select></label> \
-                 <label>開始日（任意。YYYY-MM-DD） <input name=\"since\" size=\"12\"></label></p>\
-                 <p>銘柄リストに加える（任意）: <label>銘柄リストの名前 <input name=\"watchlist\" value=\"main\" size=\"10\"></label><br>\
-                 加える銘柄: {}<br>\
-                 <span class=\"note\">銘柄を選ばなければ、銘柄リストは変えません（売買ペアと手数料の登録だけ行います）。</span></p>",
-                options(&EXCHANGES, None),
-                asset_picker(conn, "assets", &[], "")?
-            ),
-            "取得して登録する",
-        ));
-
-        let ex: Vec<Vec<String>> = conn
-            .prepare("SELECT exchange, name FROM exchanges ORDER BY exchange")?
-            .query_map([], |r| {
-                Ok(vec![
-                    esc(&r.get::<_, String>(0)?),
-                    esc(&r.get::<_, String>(1)?),
-                ])
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        b.push_str("<h2>取引所</h2>");
-        if ex.is_empty() {
-            b.push_str("<p>まだ登録されていません。</p>");
-        } else {
-            b.push_str(&table(&["取引所", "名前"], &ex));
+        let mut b = format!(
+            "<p class=\"note\">ここで登録した条件はデータベースに直接書きます（<code>catalog sync</code>・<code>catalog import</code> と同じ処理）。条件ファイルで管理するときは、<a href=\"{}\">条件ファイルに書き出し</a>てください。画面で直した後に古い条件ファイルを取り込み直すと、古い値に戻ります。</p>",
+            self.link("export")
+        );
+        let has_pairs: bool =
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM instruments)", [], |r| {
+                r.get(0)
+            })?;
+        // まだ何も登録していなければ、最初にすることを先頭に出す
+        if !has_pairs {
+            b.push_str(&self.sync_form_html());
         }
-        let ins: Vec<Vec<String>> = conn
-            .prepare(
-                "SELECT exchange, pair, base, min_order_qty, qty_step, price_step FROM instruments
-                 ORDER BY exchange, pair",
-            )?
-            .query_map([], |r| {
-                (0..6)
-                    .map(|i| Ok(esc(&r.get::<_, Option<String>>(i)?.unwrap_or_default())))
-                    .collect()
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        b.push_str("<h2>売買ペア</h2>");
-        if ins.is_empty() {
-            b.push_str("<p>まだ登録されていません。</p>");
-        } else {
-            b.push_str(&table(
-                &[
-                    "取引所",
-                    "ペア",
-                    "銘柄",
-                    "最小注文数量",
-                    "数量の刻み",
-                    "価格の刻み",
-                ],
-                &ins,
-            ));
+        b.push_str(&self.watchlists_html(conn)?);
+        b.push_str(&instruments_html(conn)?);
+        if has_pairs {
+            b.push_str(&self.sync_form_html());
         }
+        Ok(b)
+    }
 
-        b.push_str("<h2>銘柄リスト</h2>");
+    /// 取引所の公開 API から登録するフォーム。
+    fn sync_form_html(&self) -> String {
+        format!(
+            "<h2>取引所の公開 API から登録する</h2><p class=\"note\">売買ペア・最小注文数量・刻み・現在の手数料を取得して登録します（API キーは要りません）。手数料の行がまだないペアは、開始日（省略すると今）から有効な行として登録し、その間は「確かめていない期間」として記録します。銘柄リストは変えません。</p>{}",
+            self.form(
+                "sync",
+                &format!(
+                    "<p><label>取引所 <select name=\"exchange\">{}</select></label> \
+                     <label>開始日（任意。YYYY-MM-DD） <input name=\"since\" size=\"12\"></label></p>",
+                    options(&EXCHANGES, None)
+                ),
+                "取得して登録する",
+            )
+        )
+    }
+
+    /// 銘柄リストの中身と、銘柄を加えるフォーム。
+    fn watchlists_html(&self, conn: &rusqlite::Connection) -> Result<String> {
+        let mut b = String::from("<h2>銘柄リスト</h2>");
         let lists: Vec<(i64, String)> = conn
             .prepare("SELECT watchlist_id, name FROM watchlists ORDER BY name")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -481,13 +523,18 @@ impl App {
                 .collect();
             b.push_str(&table(&["銘柄", "追加", "除外", "理由", ""], &rows));
         }
-        b.push_str("<h3>銘柄を加える</h3><p class=\"note\">銘柄リストがなければ作ります。初めて加える銘柄は、いつの時点でもリストにあるものとします（<code>catalog sync --watchlist</code> と同じ）。除外した銘柄を加え直すと、今から加えたものとして記録します。</p>");
+        b.push_str("<h2>銘柄を加える</h2><p class=\"note\">銘柄リストがなければ作ります。初めて加える銘柄は、いつの時点でもリストにあるものとします（<code>catalog sync --watchlist</code> と同じ）。除外した銘柄を加え直すと、今から加えたものとして記録します。</p>");
         b.push_str(&self.form(
             "watchlist/add",
             &format!(
-                "<p><label>銘柄リスト <input name=\"watchlist\" size=\"10\" required></label></p>\
-                 <p>銘柄: {}</p>",
-                asset_picker(conn, "assets", &[], "")?
+                "<p><label>銘柄リスト <input name=\"watchlist\" value=\"{}\" size=\"10\" required></label></p>{}",
+                // リストが 1 つなら、その名前を初めから入れておく（複数あれば選び間違えないよう空にする）
+                match lists.as_slice() {
+                    [] => "main".to_string(),
+                    [(_, only)] => esc(only),
+                    _ => String::new(),
+                },
+                folded_asset_picker(conn, "assets")?
             ),
             "加える",
         ));
@@ -756,25 +803,10 @@ impl App {
 
     // ---- 書き込み ----
 
-    /// 公開 API から条件を取得して登録する（`catalog sync` と同じ）。
+    /// 公開 API から条件を取得して登録する（`catalog sync` と同じ）。銘柄リストは変えない。
     pub(super) fn post_sync(&mut self, f: &Form) -> Result<String> {
         let exchange = supported(f.required("exchange", "取引所")?)?;
         let since = f.get("since").map(Timestamp::parse).transpose()?;
-        let assets = f
-            .joined("assets")
-            .map(|a| split_assets(&a))
-            .unwrap_or_default();
-        // 銘柄を選ばなければ、銘柄リストの名前が入っていても銘柄リストは変えない
-        let watchlist = if assets.is_empty() {
-            None
-        } else {
-            Some(f.get("watchlist").ok_or_else(|| {
-                Error::Invalid(
-                    "銘柄を加える銘柄リストの名前を入れてください（銘柄リストに加えないなら、銘柄の選択を外してください）"
-                        .into(),
-                )
-            })?)
-        };
         let api = self.public.conditions(exchange)?;
         let opts = sync::SyncOptions {
             register: true,
@@ -791,15 +823,6 @@ impl App {
             r.added.len()
         )];
         lines.extend(sync::report_lines(exchange, &r));
-        if let Some(name) = watchlist {
-            // 条件の登録は確定しているので、銘柄リストに加えられなくても、登録の結果は示す
-            match sync::add_to_watchlist(conn, name, &assets) {
-                Ok(n) => lines.push(format!("銘柄リスト {name} に {n} 件を加えました")),
-                Err(e) => lines.push(format!(
-                    "銘柄リスト {name} には加えられませんでした（条件の登録は済んでいます）: {e}"
-                )),
-            }
-        }
         if r.periods.iter().any(|u| u.changed) {
             lines.push("改定日が分からない期間は、その期間にかかるバックテストを止めます。改定日を公式のお知らせで確かめ、手数料の画面でその日からの行を足してください".into());
         }
@@ -1392,18 +1415,18 @@ pub(super) mod tests {
             "{page}"
         );
         assert!(page.contains("name=\"assets\" value=\"BTC\""), "{page}");
-        // 銘柄を選ばなければ、銘柄リストの名前（既定の main）があっても登録だけ行う
-        let (s, body) = post(
-            app,
-            "sync",
-            &[("exchange", "bitbank"), ("watchlist", "main")],
+        // 取引所・銘柄のページは、登録する前は公開 API からの登録を先頭に出す
+        let at =
+            |page: &str, text: &str| page.find(text).unwrap_or_else(|| panic!("{text}\n{page}"));
+        let page = String::from_utf8(get(app, "conditions").body).unwrap();
+        assert!(
+            at(&page, "<h2>取引所の公開 API から登録する</h2>") < at(&page, "<h2>銘柄リスト</h2>"),
+            "{page}"
         );
+        assert!(!page.contains("銘柄から選ぶ"), "{page}");
+        assert!(page.contains("name=\"watchlist\" value=\"main\""), "{page}");
+        let (s, body) = post(app, "sync", &[("exchange", "bitbank")]);
         assert_eq!(s, 200, "{body}");
-        assert!(!body.contains("銘柄リスト main に"), "{body}");
-        // 銘柄を選んで、銘柄リストの名前がなければ断る
-        let (s, body) = post(app, "sync", &[("exchange", "bitbank"), ("assets", "ETH")]);
-        assert_eq!(s, 400, "{body}");
-        assert!(body.contains("銘柄リストの名前を入れてください"), "{body}");
         let page = String::from_utf8(get(app, "setup").body).unwrap();
         assert!(
             page.contains("name=\"assets\" value=\"BTC\" checked>"),
@@ -1412,7 +1435,22 @@ pub(super) mod tests {
         assert!(page.contains("name=\"assets\" value=\"ETH\">"), "{page}");
         assert!(page.contains("そのほかの銘柄"), "{page}");
         let page = String::from_utf8(get(app, "conditions").body).unwrap();
-        assert!(page.contains("name=\"assets\" value=\"ETH\">"), "{page}");
+        // 登録した後は、よく使う順に並べ、チェックボックスは 1 か所だけ・畳んで出す（#158）
+        assert_eq!(
+            page.matches("name=\"assets\" value=\"ETH\">").count(),
+            1,
+            "{page}"
+        );
+        let order = [
+            "<h2>銘柄リスト</h2>",
+            "<h2>銘柄を加える</h2>",
+            "銘柄から選ぶ</summary><span class=\"picks\">",
+            "<h2>登録済みの売買ペア</h2>",
+            "ペア</summary><table>",
+            "<h2>取引所の公開 API から登録する</h2>",
+        ]
+        .map(|t| at(&page, t));
+        assert!(order.is_sorted(), "{order:?}\n{page}");
 
         // チェックした ETH と、欄に打った「eth, btc」を合わせて、ETH・BTC を 1 回ずつ加える
         let (s, body) = post(
@@ -1463,15 +1501,16 @@ pub(super) mod tests {
         let (s, body) = post(
             app,
             "sync",
-            &[
-                ("exchange", "bitbank"),
-                ("since", "2024-01-01"),
-                ("watchlist", "main"),
-                ("assets", "btc, ETH"),
-            ],
+            &[("exchange", "bitbank"), ("since", "2024-01-01")],
         );
         assert_eq!(s, 200, "{body}");
         assert!(body.contains("売買ペア"), "{body}");
+        let (s, body) = post(
+            app,
+            "watchlist/add",
+            &[("watchlist", "main"), ("assets", "btc, ETH")],
+        );
+        assert_eq!(s, 200, "{body}");
         let fee = [
             ("exchange", "bitbank"),
             ("pair", "btc_jpy"),
@@ -1748,14 +1787,11 @@ source_url = "https://example.com/fee"
     #[test]
     fn exports_catalog_as_download() {
         let mut e = env("export");
+        post(&mut e.app, "sync", &[("exchange", "bitbank")]);
         post(
             &mut e.app,
-            "sync",
-            &[
-                ("exchange", "bitbank"),
-                ("watchlist", "main"),
-                ("assets", "BTC"),
-            ],
+            "watchlist/add",
+            &[("watchlist", "main"), ("assets", "BTC")],
         );
         let r = get(&mut e.app, "export");
         assert_eq!(r.status, 200);
