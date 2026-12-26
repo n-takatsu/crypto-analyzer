@@ -135,7 +135,7 @@ fn ensure(
 }
 
 /// ペアの表記（`btc_jpy` → `BTC/JPY`）。
-fn pair_label(pair: &str) -> String {
+pub(super) fn pair_label(pair: &str) -> String {
     pair.to_uppercase().replace('_', "/")
 }
 

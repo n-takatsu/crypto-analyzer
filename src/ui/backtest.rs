@@ -22,7 +22,7 @@ use rusqlite::{Connection, OptionalExtension};
 use super::conditions::{
     EXCHANGES, checkboxes, config_file_name, known_assets, now, options, split_list,
 };
-use super::words::{benchmark_name, param_label, strategy_name, strategy_options};
+use super::words::{benchmark_name, interval_name, param_label, strategy_name, strategy_options};
 use super::{App, Form, Response, esc};
 use crate::catalog::Catalog;
 use crate::config::RunFile;
@@ -181,6 +181,64 @@ pub(super) fn report_html(text: &str) -> String {
     }
     flush(&mut rows, &mut out);
     out
+}
+
+/// 実行設定ファイルの要約（バックテストのページの表の 1 行。欄ごとに分けて出す。#152）。
+struct ConfigSummary {
+    /// 戦略の日本語の名前と、保有・積立の銘柄
+    strategy: String,
+    period: String,
+    /// 足の間隔と取引所
+    market: String,
+    watchlist: String,
+    /// 銘柄リストの銘柄
+    members: String,
+    benchmarks: Vec<String>,
+    initial: String,
+    /// 途中の入金の回数と合計（あれば）
+    deposits: Option<String>,
+}
+
+impl ConfigSummary {
+    fn row_html(&self, file: &str) -> String {
+        let deposits = self
+            .deposits
+            .as_deref()
+            .map(|d| format!("<br><span class=\"note\">{}</span>", esc(d)))
+            .unwrap_or_default();
+        let items: String = self
+            .benchmarks
+            .iter()
+            .map(|b| format!("{}<br>", esc(b)))
+            .collect();
+        format!(
+            "<tr><td><input type=\"checkbox\" name=\"file\" value=\"{n}\" id=\"f-{n}\"></td>\
+             <td><label for=\"f-{n}\">{}</label></td>\
+             <td>{}<br><span class=\"note\">{}</span></td>\
+             <td>{}<br><span class=\"note\">{}</span></td>\
+             <td><details><summary title=\"{}\">{} 件</summary><span class=\"note\">{items}</span></details></td>\
+             <td>{}{deposits}</td>\
+             <td><label for=\"f-{n}\">{n}</label></td></tr>",
+            esc(&self.strategy),
+            esc(&self.period),
+            esc(&self.market),
+            esc(&self.watchlist),
+            esc(&self.members),
+            esc(&self.benchmarks.join("、")),
+            self.benchmarks.len(),
+            esc(&self.initial),
+            n = esc(file)
+        )
+    }
+}
+
+/// 設定ファイルの日付（`2026-12-05`）を `2026/12/05` にする。時刻付きなどはそのまま。
+fn slash_date(s: &str) -> String {
+    if s.len() == 10 {
+        s.replace('-', "/")
+    } else {
+        s.to_string()
+    }
 }
 
 /// 表の欄のうち、戦略・比較基準の名前だけを日本語にする（#79）。
@@ -891,8 +949,10 @@ impl App {
 
         b.push_str("<h2>バックテストを実行する</h2>");
         let configs = self.config_files();
-        let runnable: Vec<&(String, std::result::Result<String, String>)> =
-            configs.iter().filter(|(_, s)| s.is_ok()).collect();
+        let runnable: Vec<(&String, &ConfigSummary)> = configs
+            .iter()
+            .filter_map(|(n, s)| s.as_ref().ok().map(|s| (n, s)))
+            .collect();
         let _ = write!(
             b,
             "<p class=\"note\">操作画面を起動したフォルダー（{}）の実行設定ファイルから選びます。2 つ以上選ぶと、複数パターンの比較（取引所・足の間隔・期間・元手をそろえたもの）として順に動かします。</p>",
@@ -901,17 +961,13 @@ impl App {
         if runnable.is_empty() {
             b.push_str("<p>実行できる実行設定ファイルがありません。下の「実行設定を作る」か、初回セットアップで作ってください。</p>");
         } else {
-            let mut fields =
-                String::from("<table><tr><th>選ぶ</th><th>ファイル</th><th>内容</th></tr>");
+            let mut fields = String::from(
+                "<div class=\"wide\"><table><tr><th>選ぶ</th><th>戦略</th><th>期間</th><th>銘柄リスト</th><th>比較基準</th><th>元手</th><th>ファイル</th></tr>",
+            );
             for (name, summary) in &runnable {
-                let _ = write!(
-                    fields,
-                    "<tr><td><input type=\"checkbox\" name=\"file\" value=\"{n}\" id=\"f-{n}\"></td><td><label for=\"f-{n}\">{n}</label></td><td>{}</td></tr>",
-                    esc(summary.as_deref().unwrap_or_default()),
-                    n = esc(name)
-                );
+                fields.push_str(&summary.row_html(name));
             }
-            fields.push_str("</table>");
+            fields.push_str("</table></div>");
             b.push_str(&self.form("backtest/run", &fields, "バックテストを始める"));
         }
         let unusable: Vec<String> = configs
@@ -1331,8 +1387,8 @@ impl App {
         (!assets.is_empty()).then_some(assets)
     }
 
-    /// 操作画面を起動したフォルダーの `*.toml`（名前と、使えるなら内容の要約、使えなければその理由）。
-    fn config_files(&self) -> Vec<(String, std::result::Result<String, String>)> {
+    /// 操作画面を起動したフォルダーの `*.toml`（名前と、使えるなら設定の要約、使えなければその理由）。
+    fn config_files(&self) -> Vec<(String, std::result::Result<ConfigSummary, String>)> {
         let Ok(dir) = std::fs::read_dir(&self.out_dir) else {
             return Vec::new();
         };
@@ -1351,7 +1407,8 @@ impl App {
                 // [run] のない TOML（Cargo.toml・条件ファイルなど）は、実行設定ではないので並べない。
                 // TOML として読めないものは、壊れた実行設定かもしれないので「使えない」に出す
                 if let Ok(t) = &text
-                    && t.parse::<toml::Table>().is_ok_and(|v| !v.contains_key("run"))
+                    && t.parse::<toml::Table>()
+                        .is_ok_and(|v| !v.contains_key("run"))
                 {
                     return None;
                 }
@@ -1366,51 +1423,51 @@ impl App {
                         let r = &file.run;
                         // 保有・積立の銘柄（どの銘柄を買う戦略か分かるように）
                         let st = &file.strategy;
-                        let mut strategy = st.name.clone();
+                        let mut strategy = strategy_name(&st.name);
                         let targets: Vec<&str> =
                             st.targets.iter().map(|t| t.asset.as_str()).collect();
                         if let Some(a) = &st.asset {
-                            strategy.push_str(&format!("（銘柄 {a}）"));
+                            strategy.push_str(&format!("（{a}）"));
                         } else if !targets.is_empty() {
-                            strategy.push_str(&format!("（銘柄 {}）", targets.join("・")));
+                            strategy.push_str(&format!("（{}）", targets.join("・")));
                         }
                         if !file.phases.is_empty() {
                             strategy.push_str("（段階の切替あり）");
                         }
                         let members = self
                             .watchlist_assets(&r.watchlist)
-                            .map(|m| format!("（{}）", m.join("・")))
-                            .unwrap_or_else(|| "（データベースにありません）".into());
+                            .map(|m| m.join("・"))
+                            .unwrap_or_else(|| "データベースにありません".into());
                         let mut benchmarks = vec!["hold:BTC".to_string()];
                         for b in &r.benchmarks {
                             if !benchmarks.contains(b) {
                                 benchmarks.push(b.clone());
                             }
                         }
-                        let deposits = if r.deposits.is_empty() {
-                            String::new()
-                        } else {
+                        let deposits = (!r.deposits.is_empty()).then(|| {
                             let total: rust_decimal::Decimal = r
                                 .deposits
                                 .iter()
                                 .filter_map(|d| crate::domain::parse_dec(&d.jpy).ok())
                                 .sum();
                             format!(
-                                " / 途中の入金 {} 回（合計 {} 円）",
+                                "途中の入金 {} 回（合計 {}）",
                                 r.deposits.len(),
-                                crate::domain::fmt_dec(total)
+                                super::theme::yen(total, false)
                             )
-                        };
-                        Ok(format!(
-                            "{strategy} / {} / {} / {}〜{} / 銘柄リスト {}{members} / 比較基準 {} / 元手 {} 円{deposits}",
-                            r.exchange,
-                            r.interval,
-                            r.from,
-                            r.to,
-                            r.watchlist,
-                            benchmarks.join("・"),
-                            r.initial_jpy
-                        ))
+                        });
+                        Ok(ConfigSummary {
+                            strategy,
+                            period: format!("{}〜{}", slash_date(&r.from), slash_date(&r.to)),
+                            market: format!("{}・{}", interval_name(&r.interval), r.exchange),
+                            watchlist: r.watchlist.clone(),
+                            members,
+                            benchmarks: benchmarks.iter().map(|b| benchmark_name(b)).collect(),
+                            initial: crate::domain::parse_dec(&r.initial_jpy)
+                                .map(|v| super::theme::yen(v, false))
+                                .unwrap_or_else(|_| format!("{} 円", r.initial_jpy)),
+                            deposits,
+                        })
                     })
                     .map_err(|e| e.to_string());
                 Some((n, summary))
@@ -2031,7 +2088,7 @@ mod tests {
         assert_eq!(cfg.deposits[0].at, Timestamp::parse(&d1).unwrap());
         assert_eq!(cfg.deposits[1].jpy, crate::domain::dec("1000"));
         let page = String::from_utf8(get(&mut e.app, "backtest").body).unwrap();
-        assert!(page.contains("途中の入金 2 回（合計 51000 円）"), "{page}");
+        assert!(page.contains("途中の入金 2 回（合計 51,000 円）"), "{page}");
 
         let mut f = momentum_fields("run.bad.toml", &from, &to);
         f.push(("deposits", "2025-06-01"));
@@ -2150,10 +2207,26 @@ name = \"x\"
         assert!(page.contains("使えない実行設定ファイル"), "{page}");
         assert!(page.contains("broken.toml"), "{page}");
         assert!(page.contains("value=\"run.hold.toml\""), "{page}");
-        // 内容の欄に、保有する銘柄・銘柄リストの銘柄・比較基準を出す
-        assert!(page.contains("hold（銘柄 ETH）"), "{page}");
-        assert!(page.contains("銘柄リスト main（BTC・ETH）"), "{page}");
-        assert!(page.contains("比較基準 hold:BTC・hold:ETH・cash"), "{page}");
+        // 保有する銘柄・銘柄リストの銘柄・比較基準・元手を、欄ごとに分けて出す（#152）
+        assert!(
+            page.contains(">バイ・アンド・ホールド（ETH）</label>"),
+            "{page}"
+        );
+        assert!(
+            page.contains("<td>main<br><span class=\"note\">BTC・ETH</span></td>"),
+            "{page}"
+        );
+        assert!(
+            page.contains("<span class=\"note\">日足・bitbank</span>"),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "<summary title=\"BTC をバイ・アンド・ホールド、ETH をバイ・アンド・ホールド、現金のまま\">3 件</summary>"
+            ),
+            "{page}"
+        );
+        assert!(page.contains("<td>30,000 円</td>"), "{page}");
         assert!(page.contains("value=\"run.mom.toml\""), "{page}");
 
         // 2 つ選ぶと、複数パターンの比較として動かす

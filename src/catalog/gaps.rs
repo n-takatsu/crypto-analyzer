@@ -2,15 +2,20 @@
 
 use rusqlite::Connection;
 
-use super::Catalog;
+use super::{Catalog, UnverifiedFeePeriod};
 use crate::domain::Timestamp;
 use crate::{Error, Result};
 
-/// ペアごとの見つかった期間（説明の文）。
+/// ペアごとの見つかった期間。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PairGaps {
     pub exchange: String,
     pub pair: String,
+    /// 手数料の行がない期間 `[from, to)`。
+    pub missing: Vec<(Timestamp, Timestamp)>,
+    /// 確かめられていない期間。
+    pub unverified: Vec<UnverifiedFeePeriod>,
+    /// 上の 2 つの説明の文。
     pub lines: Vec<String>,
 }
 
@@ -63,27 +68,29 @@ pub fn fee_gaps(
                 .map(Timestamp),
         };
         let mut lines = Vec::new();
-        if let Some(s) = start.filter(|s| *s < to) {
-            for (a, b) in catalog.missing_fee_periods(ex, p, s, to) {
-                lines.push(format!(
-                    "手数料の行がない期間 {}〜{}",
-                    a.to_jst_string(),
-                    b.to_jst_string()
-                ));
-            }
+        let missing = start
+            .filter(|s| *s < to)
+            .map(|s| catalog.missing_fee_periods(ex, p, s, to))
+            .unwrap_or_default();
+        for (a, b) in &missing {
+            lines.push(format!(
+                "手数料の行がない期間 {}〜{}",
+                a.to_jst_string(),
+                b.to_jst_string()
+            ));
         }
-        for u in catalog.unverified_fee_periods(
-            Some(ex),
-            Some(p),
-            start.unwrap_or(Timestamp(i64::MIN)),
-            to,
-        ) {
-            lines.push(u.describe());
-        }
+        let unverified: Vec<UnverifiedFeePeriod> = catalog
+            .unverified_fee_periods(Some(ex), Some(p), start.unwrap_or(Timestamp(i64::MIN)), to)
+            .into_iter()
+            .cloned()
+            .collect();
+        lines.extend(unverified.iter().map(|u| u.describe()));
         if !lines.is_empty() {
             found.push(PairGaps {
                 exchange: ex.clone(),
                 pair: p.clone(),
+                missing,
+                unverified,
                 lines,
             });
         }
