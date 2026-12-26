@@ -4,14 +4,16 @@
 //! `catalog::gaps`・`market_data::fetch_and_store`・`setup`）。画面のために処理を二重に持たない。
 
 use crate::files::ShowPath as _;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
 use rusqlite::OptionalExtension;
 
+use super::market::pair_label;
 use super::{App, Form, Response, esc, words};
 use crate::catalog::import::{self, CatalogFile, FeeEntry, WatchlistEntry, WatchlistMemberEntry};
-use crate::catalog::{Catalog, export, gaps, sync};
+use crate::catalog::{Catalog, UnverifiedFeePeriod, export, gaps, sync};
 use crate::domain::{Interval, TimeRange, Timestamp, fmt_dec, parse_dec};
 use crate::{Error, Result, files, market_data, setup};
 
@@ -221,6 +223,128 @@ fn assumed_fees_html(results: &[(&str, &str, sync::AssumedFee)]) -> String {
     b
 }
 
+/// 日付（日本時間）。正確な時刻は、マウスを重ねると出す。
+fn day_html(t: Timestamp) -> String {
+    format!(
+        "<span title=\"{}\">{}</span>",
+        esc(&t.to_jst_string()),
+        t.to_jst_date().replace('-', "/")
+    )
+}
+
+/// 率を % で示す（丸めない）。
+fn rate_pct(r: rust_decimal::Decimal) -> String {
+    format!(
+        "{}%",
+        fmt_dec((r * rust_decimal::Decimal::ONE_HUNDRED).normalize())
+    )
+}
+
+/// 見つけた改定の、前後の率（例: `（maker 0% → -0.02%、taker 0.1% → 0.12%）`）。記録がなければ空。
+fn rate_change(u: &UnverifiedFeePeriod) -> String {
+    match (u.old, u.new) {
+        (Some((om, ot)), Some((nm, nt))) => format!(
+            "（maker {} → {}、taker {} → {}）",
+            rate_pct(om),
+            rate_pct(nm),
+            rate_pct(ot),
+            rate_pct(nt)
+        ),
+        _ => String::new(),
+    }
+}
+
+/// まとめた行の「ペア」の欄。3 つまではそのまま並べ、多ければ数だけを出して開いて見る。
+fn pairs_cell(pairs: &[String]) -> String {
+    let names = esc(&pairs.join("・"));
+    if pairs.len() <= 3 {
+        names
+    } else {
+        format!(
+            "<details><summary>{} ペア</summary><span class=\"note\">{names}</span></details>",
+            pairs.len()
+        )
+    }
+}
+
+/// 今の手数料。率が同じペアを 1 行にまとめる。
+fn current_fees_html(
+    conn: &rusqlite::Connection,
+    catalog: &Catalog,
+    at: Timestamp,
+) -> Result<String> {
+    let pairs: Vec<(String, String)> = conn
+        .prepare("SELECT exchange, pair FROM instruments ORDER BY exchange, pair")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    // 率が決まらないペア（今の行がない）は None
+    let mut groups: BTreeMap<_, Vec<String>> = BTreeMap::new();
+    for (ex, p) in pairs {
+        let rate = catalog.fee_at(&ex, &p, at).ok().map(|f| (f.maker, f.taker));
+        groups.entry((ex, rate)).or_default().push(pair_label(&p));
+    }
+    let rows: Vec<Vec<String>> = groups
+        .iter()
+        .map(|((ex, rate), pairs)| {
+            let (maker, taker) = rate.map_or_else(
+                || ("登録なし".into(), "登録なし".into()),
+                |(m, t)| (rate_pct(m), rate_pct(t)),
+            );
+            vec![esc(ex), maker, taker, pairs_cell(pairs)]
+        })
+        .collect();
+    Ok(format!(
+        "<h2>今の手数料</h2><p class=\"note\">登録済みの行のうち、今の時点で有効な率です。同じ率のペアをまとめています。maker がマイナスのときは、受け取る側です。</p>{}",
+        table(&["取引所", "maker", "taker", "ペア"], &rows)
+    ))
+}
+
+/// 確かめていない期間（知らせるだけで、計算は止めないもの）。日付が同じ期間のペアを 1 行にまとめる。
+fn unchecked_fees_html(g: &gaps::GapsReport) -> String {
+    // (取引所, 開始日, 終了日, 補った改定の説明) → (最も早い開始, 最も遅い終わり, ペア)
+    let mut groups: BTreeMap<_, (Timestamp, Timestamp, Vec<String>)> = BTreeMap::new();
+    for p in &g.found {
+        for u in p.unverified.iter().filter(|u| !u.blocks()) {
+            let resolved = u
+                .changed
+                .then(|| format!("改定日を補った期間{}", rate_change(u)));
+            let e = groups
+                .entry((
+                    p.exchange.clone(),
+                    u.from.to_jst_date(),
+                    u.to.to_jst_date(),
+                    resolved,
+                ))
+                .or_insert_with(|| (u.from, u.to, Vec::new()));
+            e.0 = e.0.min(u.from);
+            e.1 = e.1.max(u.to);
+            e.2.push(pair_label(&p.pair));
+        }
+    }
+    let mut s = String::from("<h2>確かめていない期間</h2>");
+    if groups.is_empty() {
+        s.push_str("<p>ありません。</p>");
+        return s;
+    }
+    s.push_str("<p class=\"note\">手数料が変わっていないとみなして計算している期間です。計算は止まりませんが、結果に警告が出ます。この間に改定されていても（改定されて元に戻った場合も）検出できません。気になる期間は、取引所の公式のお知らせで確かめ、違っていれば「手数料の行を足す」で直します。</p>");
+    let rows: Vec<Vec<String>> = groups
+        .iter()
+        .map(|((ex, _, _, resolved), (from, to, pairs))| {
+            let note = resolved
+                .as_ref()
+                .map(|r| format!("<br><span class=\"note\">{}</span>", esc(r)))
+                .unwrap_or_default();
+            vec![
+                esc(ex),
+                format!("{}〜{}{note}", day_html(*from), day_html(*to)),
+                pairs_cell(pairs),
+            ]
+        })
+        .collect();
+    s.push_str(&table(&["取引所", "期間", "ペア"], &rows));
+    s
+}
+
 /// 手数料の行がない期間（取引所, ペア, 期間の一覧）。
 type FeeGaps = (String, String, Vec<(Timestamp, Timestamp)>);
 
@@ -370,53 +494,20 @@ impl App {
         Ok(b)
     }
 
-    /// 手数料の履歴と、足りない期間・確かめられていない期間。
+    /// 対応が必要な期間・今の手数料・確かめていない期間・行の追加・履歴（同じ内容のペアはまとめる。#154）。
     pub(super) fn fees_page(&self) -> Result<String> {
         let conn = self.db.conn();
         let mut b = String::new();
-        b.push_str("<h2>足りない期間・確かめられていない期間</h2><p class=\"note\"><code>catalog gaps</code> と同じです（ペアごとに、最も古いローソク足から今まで）。</p>");
         let catalog = Catalog::load(conn)?;
-        let g = gaps::fee_gaps(conn, &catalog, None, None, None, now())?;
+        let at = now();
+        let g = gaps::fee_gaps(conn, &catalog, None, None, None, at)?;
+        b.push_str("<h2>対応が必要な期間</h2>");
         if g.pairs == 0 {
             b.push_str("<p>登録済みの売買ペアがありません。</p>");
-        } else if g.found.is_empty() {
-            let _ = write!(b, "<p>見つかりませんでした（{} ペア）。</p>", g.pairs);
         } else {
-            let missing = self.missing_fee_gaps(&catalog, None, None)?;
-            if !missing.is_empty() {
-                let _ = write!(
-                    b,
-                    "<p class=\"note\">手数料の行がない期間があると、その期間を含むバックテスト・試算は止まります。取引所の公式のお知らせで確かめた率を「手数料の行を足す」で入れるのが確かです。確かめられないときは、下のボタンで、その期間の直後に有効な行の率を仮に当てられます（確かめていない期間として記録し、結果には警告が出続けます）。</p>{}",
-                    self.form(
-                        "fees/assume",
-                        "",
-                        "行がない期間すべてに、直後の行の率を仮に当てる"
-                    )
-                );
-            }
-            for p in &g.found {
-                let _ = write!(
-                    b,
-                    "<h3>{} {}</h3>{}",
-                    esc(&p.exchange),
-                    esc(&p.pair),
-                    ul(&p.lines)
-                );
-                if missing
-                    .iter()
-                    .any(|(ex, pair, _)| ex == &p.exchange && pair == &p.pair)
-                {
-                    b.push_str(&self.form(
-                        "fees/assume",
-                        &format!(
-                            "<input type=\"hidden\" name=\"exchange\" value=\"{}\"><input type=\"hidden\" name=\"pair\" value=\"{}\">",
-                            esc(&p.exchange),
-                            esc(&p.pair)
-                        ),
-                        "このペアの行がない期間に、直後の行の率を仮に当てる",
-                    ));
-                }
-            }
+            b.push_str(&self.fee_blocking_html(&g));
+            b.push_str(&current_fees_html(conn, &catalog, at)?);
+            b.push_str(&unchecked_fees_html(&g));
         }
 
         b.push_str("<h2>手数料の行を足す</h2><p class=\"note\">条件ファイルの <code>[[fee_schedules]]</code> を取り込むのと同じです。取引所・ペア・適用開始が同じ行があれば、その行を直します。値は取引所の公式のお知らせで確かめたものを入れてください。ペアを空にすると、取引所のすべてのペアに当てる行になります。</p>");
@@ -452,8 +543,9 @@ impl App {
                 Ok(vec![
                     esc(&r.get::<_, String>(0)?),
                     esc(&r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "（すべて）".into())),
-                    opt_ts(Some(r.get(2)?)),
-                    opt_ts(r.get(3)?),
+                    day_html(Timestamp(r.get(2)?)),
+                    r.get::<_, Option<i64>>(3)?
+                        .map_or(String::new(), |t| day_html(Timestamp(t))),
                     esc(&r.get::<_, String>(4)?),
                     esc(&r.get::<_, String>(5)?),
                     esc(&r.get::<_, Option<String>>(6)?.unwrap_or_default()),
@@ -464,21 +556,82 @@ impl App {
         if rows.is_empty() {
             b.push_str("<p>まだありません。</p>");
         } else {
-            b.push_str(&table(
-                &[
-                    "取引所",
-                    "ペア",
-                    "適用開始",
-                    "適用終了",
-                    "maker",
-                    "taker",
-                    "出典",
-                    "メモ",
-                ],
-                &rows,
-            ));
+            let _ = write!(
+                b,
+                "<details><summary>{} 行を表示する</summary>{}</details>",
+                rows.len(),
+                table(
+                    &[
+                        "取引所",
+                        "ペア",
+                        "適用開始",
+                        "適用終了",
+                        "maker",
+                        "taker",
+                        "出典",
+                        "メモ",
+                    ],
+                    &rows,
+                )
+            );
         }
         Ok(b)
+    }
+
+    /// バックテスト・試算が止まる期間（手数料の行がない・改定日が分からない）と、仮の率を当てるボタン。
+    fn fee_blocking_html(&self, g: &gaps::GapsReport) -> String {
+        let mut rows = Vec::new();
+        let mut any_missing = false;
+        for p in &g.found {
+            let (ex, pair) = (esc(&p.exchange), esc(&pair_label(&p.pair)));
+            if !p.missing.is_empty() {
+                any_missing = true;
+                let spans: Vec<String> = p
+                    .missing
+                    .iter()
+                    .map(|(a, b)| format!("{}〜{}", day_html(*a), day_html(*b)))
+                    .collect();
+                rows.push(vec![
+                    ex.clone(),
+                    pair.clone(),
+                    spans.join("<br>"),
+                    "手数料の行がない".into(),
+                    self.form(
+                        "fees/assume",
+                        &format!(
+                            "<input type=\"hidden\" name=\"exchange\" value=\"{ex}\"><input type=\"hidden\" name=\"pair\" value=\"{}\">",
+                            esc(&p.pair)
+                        ),
+                        "このペアに仮の率を当てる",
+                    ),
+                ]);
+            }
+            for u in p.unverified.iter().filter(|u| u.blocks()) {
+                rows.push(vec![
+                    ex.clone(),
+                    pair.clone(),
+                    format!("{}〜{}", day_html(u.from), day_html(u.to)),
+                    format!("改定日が分からない{}", rate_change(u)),
+                    "改定日を公式のお知らせで確かめ、その日からの行を下で足す".into(),
+                ]);
+            }
+        }
+        if rows.is_empty() {
+            return "<p>ありません（行がない期間は、ローソク足のあるペアについて、最も古い足から今までを調べます）。</p>".into();
+        }
+        let mut s = String::from(
+            "<p class=\"note\">この期間を含むバックテスト・試算は止まります。取引所の公式のお知らせで確かめた率を「手数料の行を足す」で入れるのが確かです。</p>",
+        );
+        if any_missing {
+            s.push_str("<p class=\"note\">行がない期間の率を確かめられないときは、下のボタンで、その期間の直後に有効な行の率を仮に当てられます（確かめていない期間として記録し、結果には警告が出続けます）。</p>");
+            s.push_str(&self.form(
+                "fees/assume",
+                "",
+                "行がない期間すべてに、直後の行の率を仮に当てる",
+            ));
+        }
+        s.push_str(&table(&["取引所", "ペア", "期間", "理由", "直し方"], &rows));
+        s
     }
 
     /// 保存済みのローソク足と、取得のフォーム。
@@ -1402,7 +1555,7 @@ source_url = "https://example.com/fee"
             ("conditions", "btc_jpy"),
             ("conditions", "試し"),
             ("fees", "https://example.com/fee"),
-            ("fees", "確かめていない期間"),
+            ("fees", "<h2>確かめていない期間</h2>"),
         ] {
             let r = get(app, page);
             assert_eq!(r.status, 200);

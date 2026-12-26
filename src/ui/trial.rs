@@ -860,7 +860,8 @@ mod fee_gap_tests {
             fees.contains("行がない期間すべてに、直後の行の率を仮に当てる"),
             "{fees}"
         );
-        assert!(fees.contains("このペアの行がない期間に"), "{fees}");
+        assert!(fees.contains("このペアに仮の率を当てる"), "{fees}");
+        assert!(fees.contains("<td>手数料の行がない</td>"), "{fees}");
         // 1 つのペアだけ当てる
         let (s, body) = post(
             &mut e.app,
@@ -875,6 +876,14 @@ mod fee_gap_tests {
         assert_eq!(s, 200, "{body}");
         assert!(body.contains("bitbank btc_jpy:"), "{body}");
         assert!(body.contains("確かめていない期間"), "{body}");
+        // 手数料の画面では、対応が必要な期間がなくなり、確かめていない期間に移る。同じ期間のペアは 1 行にまとまる（#154）
+        let fees = String::from_utf8(get(&mut e.app, "fees").body).unwrap();
+        assert!(
+            fees.contains("<h2>対応が必要な期間</h2><p>ありません"),
+            "{fees}"
+        );
+        assert!(fees.contains("<td>BTC/JPY・ETH/JPY</td>"), "{fees}");
+        assert!(!fees.contains("<h3>"), "{fees}");
         // 行がない期間はもうない
         let (s, body) = post(&mut e.app, "fees/assume", &[]);
         assert_eq!(s, 400, "{body}");
