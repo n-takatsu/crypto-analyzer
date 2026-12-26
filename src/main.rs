@@ -1989,7 +1989,7 @@ fn run_ui(db_path: &std::path::Path, port: u16, viewer_port: u16) -> Result<()> 
         "この URL は {} にも書きました（持ち主だけが読めるファイル。終了すると消します）。URL を人に渡さないでください。",
         url_file.path().shown()
     );
-    println!("Ctrl+C か、画面の上の帯の「終了」で止めます。");
+    println!("Ctrl+C か、画面の左の列の「終了」で止めます。");
     // 知らせを作れなくても、起動は続ける
     match app.interrupted_notice() {
         Ok(Some(n)) => println!("{n}"),

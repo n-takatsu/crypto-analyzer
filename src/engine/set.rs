@@ -35,6 +35,9 @@ use crate::storage::Db;
 use crate::strategy::Strategy;
 use crate::{Error, Result};
 
+/// 複数パターンの比較の親に残すメモ（画面の一覧には出さない）。
+pub const PARENT_NOTE: &str = "複数パターンの比較の親。各候補は parent_run_id で紐づく（比較は参考。設定は自動で切り替えない）";
+
 /// 比べる候補の 1 つ。
 pub struct Candidate {
     /// 候補の名前（設定ファイルの名前など）。各実行の `note` に記録する。
@@ -186,9 +189,7 @@ fn insert_parent(db: &Db, catalog: &Catalog, candidates: &[Candidate], mode: &st
             interval: first.interval.as_str(),
             split_role: None,
             parent_run_id: None,
-            note: Some(
-                "複数パターンの比較の親。各候補は parent_run_id で紐づく（比較は参考。設定は自動で切り替えない）",
-            ),
+            note: Some(PARENT_NOTE),
         },
     )
 }

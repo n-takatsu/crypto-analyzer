@@ -506,6 +506,16 @@ fn nice_step(raw: f64) -> f64 {
 }
 
 /// 円の表示（グラフの目盛り。3 桁ごとに区切る）。
+/// 親の実行に自動で入るメモか（一覧には出さない）。
+fn is_parent_note(note: &str) -> bool {
+    [
+        engine::set::PARENT_NOTE,
+        engine::grid::PARENT_NOTE,
+        engine::walk_forward::PARENT_NOTE,
+    ]
+    .contains(&note)
+}
+
 fn yen(v: f64) -> String {
     let n = v.round() as i64;
     let digits = n.unsigned_abs().to_string();
@@ -602,7 +612,7 @@ fn runs_count_html(conn: &Connection) -> Result<String> {
     } else {
         format!(
             "<p>バックテストの実行は全 {total} 件です（この一覧に {top} 件、複数パターンの比較などの中に {inner} 件）。\
-             比較などの中の実行（候補）は、親の実行のページか、「同じ条件の実行」の欄から開きます。</p>"
+             比較などの中の実行（候補）は、親の実行のページから開きます。</p>"
         )
     })
 }
@@ -1132,8 +1142,9 @@ impl App {
                 r.get::<_, Option<String>>(5)?,
             ))
         })?;
+        let now = now();
         let mut b = String::from(
-            "<div class=\"wide\"><table><tr><th>実行</th><th>戦略</th><th>状態</th><th>最終評価額</th><th>同じ条件の実行</th><th>始めた時刻</th><th>メモ</th></tr>",
+            "<div class=\"wide\"><table><tr><th>実行</th><th>戦略</th><th>状態</th><th>最終評価額</th><th>始めた時刻</th><th>メモ</th></tr>",
         );
         let mut count = 0;
         let mut more = false;
@@ -1144,21 +1155,35 @@ impl App {
                 break;
             }
             count += 1;
-            // 複数パターンの比較（親）は評価額を持たない（結果ページで候補ごとに見る）
-            let total = total
-                .and_then(|t| t.parse::<f64>().ok())
-                .map_or_else(|| "-".to_string(), yen);
-            let same = self.same_runs_cell(conn, id, &strategy)?;
+            // 親（複数パターンの比較・総当たり・評価分析）は評価額を持たない（結果ページで見る）
+            let total = match total.and_then(|t| t.parse::<f64>().ok()) {
+                Some(t) => yen(t),
+                None if strategy.starts_with("set:") => "候補ごと".into(),
+                None if strategy.starts_with("grid:") || strategy.starts_with("wf:") => {
+                    "結果ページで".into()
+                }
+                None => "-".into(),
+            };
+            let mut name = strategy_name(&strategy);
+            if strategy.starts_with("set:") {
+                let _ = write!(name, "（候補 {}）", report::children_of(conn, id)?.len());
+            }
+            let mut memo = self.same_runs_mark(conn, id, &strategy)?;
+            // 親に自動で入るメモは内部向けなので出さない
+            if let Some(n) = note.as_deref().filter(|n| !is_parent_note(n)) {
+                if !memo.is_empty() {
+                    memo.push(' ');
+                }
+                memo.push_str(&esc(n));
+            }
             let _ = write!(
                 b,
-                "<tr><td><a href=\"{}\">{id}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td><a href=\"{}\">{id}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"memo\">{memo}</td></tr>",
                 self.link(&format!("run?id={id}")),
-                esc(&strategy_name(&strategy)),
+                esc(&name),
                 esc(status_text(&status, interrupted.contains(&id))),
                 esc(&total),
-                same,
-                esc(&Timestamp(started).to_jst_string()),
-                esc(note.as_deref().unwrap_or(""))
+                esc(&Timestamp(started).to_jst_short(now)),
             );
         }
         b.push_str("</table></div>");
@@ -1170,7 +1195,7 @@ impl App {
             };
             return Ok((msg.into(), false));
         }
-        b.push_str("<p class=\"note\">最終評価額は最後に記録した評価額です（「-」は記録がないもの。複数パターンの比較は、結果ページで候補ごとに見ます）。同じ条件の実行は、取引所・戦略とパラメータ・手数料・期間・元手などが同じで、結果も同じになる実行です（複数パターンの比較は「候補 → 同じ条件の実行」の形で候補ごとに示します。要らないものは <code>runs delete</code> で消せます）。総当たり（grid:）の実行は、ここでは結果を見るだけです（実行は <code>grid</code> コマンドで行います）。評価分析（wf:）は「パラメータを探す」の画面からも動かせます。</p>");
+        b.push_str("<p class=\"note\">最終評価額は最後に記録した評価額です（「-」は記録がないもの。複数パターンの比較は、結果ページで候補ごとに見ます）。時刻は日本時間です。「同じ条件あり」の印は、取引所・戦略とパラメータ・手数料・期間・元手などが同じで、結果も同じになる実行がほかにあることを示します（押すと、結果ページでその実行の番号を見られます。要らないものは <code>runs delete</code> で消せます）。総当たり（grid:）の実行は、ここでは結果を見るだけです（実行は <code>grid</code> コマンドで行います）。評価分析（wf:）は「パラメータを探す」の画面からも動かせます。</p>");
         Ok((b, more))
     }
 
@@ -1233,22 +1258,22 @@ impl App {
         Ok(out)
     }
 
-    /// 一覧の「同じ条件の実行」の欄（複数パターンの比較は「候補 → 同じ条件の実行」を 1 行ずつ）。
-    fn same_runs_cell(&self, conn: &Connection, id: i64, strategy: &str) -> Result<String> {
-        let link = |o: i64| format!("<a href=\"{}\">{o}</a>", self.link(&format!("run?id={o}")));
-        let lines: Vec<String> = self
+    /// 一覧の「同じ条件あり ◯ 件」の印（同じ条件の実行がなければ空）。押すと結果ページの
+    /// 同じ条件の実行の欄に飛ぶ。件数は、ほかの実行の数（複数パターンの比較は候補をまとめて数える）。
+    fn same_runs_mark(&self, conn: &Connection, id: i64, strategy: &str) -> Result<String> {
+        let others: std::collections::BTreeSet<i64> = self
             .same_runs_of_row(conn, id, strategy)?
             .into_iter()
-            .map(|(own, others)| {
-                let list: Vec<String> = others.into_iter().map(link).collect();
-                if own == id {
-                    list.join("、")
-                } else {
-                    format!("{} → {}", link(own), list.join("、"))
-                }
-            })
+            .flat_map(|(_, o)| o)
             .collect();
-        Ok(lines.join("<br>"))
+        if others.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(format!(
+            "<a class=\"mark\" href=\"{}#same\" title=\"同じ条件で動かした実行がほかに {n} 件あります。結果も同じになります\">同じ条件あり {n} 件</a>",
+            self.link(&format!("run?id={id}")),
+            n = others.len()
+        ))
     }
 
     /// 中断した実行の知らせ（なければ空）。
@@ -2175,7 +2200,10 @@ name = \"x\"
         let home = String::from_utf8(get(&mut e.app, "").body).unwrap();
         assert!(home.contains("最近の実行結果"), "{home}");
         assert!(home.contains(&format!("run?id={parent}")), "{home}");
-        assert!(home.contains("/runs\">実行結果</a>"), "{home}");
+        assert!(
+            home.contains("/runs\" title=\"記録したバックテストの実行の一覧\">実行結果</a>"),
+            "{home}"
+        );
         assert!(home.contains("すべての実行結果"), "{home}");
         assert!(page.contains("vs_benchmark?run_id="), "{page}");
         assert!(
@@ -2287,26 +2315,28 @@ name = \"x\"
             expect
         );
         let runs = String::from_utf8(get(&mut e.app, "runs").body).unwrap();
-        let link = |o: i64| format!("<a href=\"{}\">{o}</a>", e.app.link(&format!("run?id={o}")));
-        assert!(runs.contains("<th>同じ条件の実行</th>"), "{runs}");
+        // 番号を並べる列はやめ、同じ条件の実行の数の印だけを出す（押すと結果ページの欄に飛ぶ）
+        let mark = |id: i64, n: usize| {
+            format!(
+                "href=\"{}#same\" title=\"同じ条件で動かした実行がほかに {n} 件あります。結果も同じになります\">同じ条件あり {n} 件</a>",
+                e.app.link(&format!("run?id={id}"))
+            )
+        };
+        assert!(!runs.contains("<th>同じ条件の実行</th>"), "{runs}");
+        // 複数パターンの比較の行は、候補ごとのほかの実行をまとめて数える（cmd の 2 候補と single）
+        assert!(runs.contains(&mark(parent, 3)), "{runs}");
+        // 単独の実行の行は、ほかの 2 つの実行
+        assert!(runs.contains(&mark(single, 2)), "{runs}");
+        // 結果ページには、飛び先の欄がある
+        let page = String::from_utf8(get(&mut e.app, &format!("run?id={parent}")).body).unwrap();
+        assert!(page.contains("<div id=\"same\""), "{page}");
+        // 候補の数を戦略名に付け、親に自動で入るメモは出さない
         assert!(
-            runs.contains(&format!(
-                "{} → {}、{}",
-                link(ui_mom),
-                link(cmd_mom),
-                link(single)
-            )),
+            runs.contains("<td>複数パターンの比較（候補 2）</td>"),
             "{runs}"
         );
-        assert!(
-            runs.contains(&format!("{} → {}", link(ui_hold), link(cmd_hold))),
-            "{runs}"
-        );
-        // 単独の実行の行は、番号だけを並べる
-        assert!(
-            runs.contains(&format!("<td>{}、{}</td>", link(ui_mom), link(cmd_mom))),
-            "{runs}"
-        );
+        assert!(runs.contains("<td>候補ごと</td>"), "{runs}");
+        assert!(!runs.contains(crate::engine::set::PARENT_NOTE), "{runs}");
         let page = String::from_utf8(get(&mut e.app, "backtest").body).unwrap();
         assert!(page.contains(&format!("run?id={single}")), "{page}");
         assert!(page.contains(&format!("run?id={parent}")), "{page}");

@@ -1,6 +1,6 @@
 //! 時刻（UTC の UNIX ミリ秒）とローソク足の間隔。
 
-use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Utc};
 
 use crate::{Error, Result};
 
@@ -49,6 +49,21 @@ impl Timestamp {
             Some(dt) => dt.with_timezone(&jst()).to_rfc3339(),
             None => format!("{}ms", self.0),
         }
+    }
+
+    /// 画面の一覧に出す短い JST の表記（`12/05 21:06`）。`now` と年が違うときは年も付ける
+    /// （`2025/12/05 21:06`）。
+    pub fn to_jst_short(self, now: Timestamp) -> String {
+        let (Some(t), Some(n)) = (self.to_utc(), now.to_utc()) else {
+            return self.to_jst_string();
+        };
+        let (t, n) = (t.with_timezone(&jst()), n.with_timezone(&jst()));
+        let fmt = if t.year() == n.year() {
+            "%m/%d %H:%M"
+        } else {
+            "%Y/%m/%d %H:%M"
+        };
+        t.format(fmt).to_string()
     }
 
     pub fn to_utc(self) -> Option<DateTime<Utc>> {
@@ -176,6 +191,17 @@ mod tests {
         // 2023-12-31T15:00:00Z
         assert_eq!(t.ms(), 1_704_034_800_000);
         assert_eq!(Timestamp::parse("2024-01-01T00:00:00+09:00").unwrap(), t);
+    }
+
+    #[test]
+    fn short_jst_label() {
+        let t = Timestamp::parse("2026-12-05T21:06:13.270+09:00").unwrap();
+        let now = Timestamp::parse("2026-12-26").unwrap();
+        assert_eq!(t.to_jst_short(now), "12/05 21:06");
+        // 年が変わったら年も付ける（JST で見る。UTC ではまだ 2026 年の時刻）
+        let next = Timestamp::parse("2027-01-01T00:30:00+09:00").unwrap();
+        assert_eq!(t.to_jst_short(next), "2026/12/05 21:06");
+        assert_eq!(next.to_jst_short(next), "01/01 00:30");
     }
 
     #[test]
