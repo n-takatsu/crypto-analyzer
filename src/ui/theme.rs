@@ -153,7 +153,7 @@ button { background: var(--nav-on); border: 1px solid var(--input-line); border-
 button:hover { border-color: var(--accent); }
 main p, main li, main dd { overflow-wrap: break-word; }
 .wide { overflow-x: auto; }
-form > .wide { margin-bottom: 0.6rem; }
+form > .wide, form > details { margin-bottom: 0.6rem; }
 .wide th, .wide td { white-space: nowrap; }
 .wide td.memo { white-space: normal; min-width: 10rem; max-width: 24rem; }
 a.mark { display: inline-block; font-size: 0.8rem; line-height: 1.4; padding: 0.05rem 0.55rem; border: 1px solid var(--accent); border-radius: 999px; text-decoration: none; white-space: nowrap; }
@@ -261,7 +261,7 @@ const NAV: &[NavGroup] = &[
             (
                 "conditions",
                 "取引所・銘柄",
-                "公開 API からの登録、銘柄リスト",
+                "銘柄リスト、登録済みの売買ペア、公開 API からの登録",
             ),
             (
                 "fees",
