@@ -113,6 +113,37 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-ChildItem dist\crypto-analyzer-setup-*.exe
 
+      - name: 動かしたままの更新とアンインストールを確かめる（Windows、#166）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $setup = (Get-ChildItem dist\crypto-analyzer-setup-*.exe).FullName
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\crypto-analyzer'
+          $exe = Join-Path $app 'crypto-analyzer-app.exe'
+          function Install-App {
+            $p = Start-Process $setup '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER' -PassThru -Wait
+            if ($p.ExitCode -ne 0) { throw "インストーラの終了コードが $($p.ExitCode)" }
+          }
+          function Start-App {
+            $p = Start-Process $exe -PassThru
+            for ($i = 0; $i -lt 100; $i++) {
+              if ($p.HasExited) { throw '操作画面が起動しない' }
+              if (Get-NetTCPConnection -State Listen -LocalPort 8765 -ErrorAction SilentlyContinue) { Start-Sleep 1; return $p }
+              Start-Sleep -Milliseconds 200
+            }
+            throw '操作画面が待ち受けを始めない'
+          }
+          Install-App
+          $p = Start-App
+          Install-App
+          if (-not $p.HasExited) { throw '更新で操作画面が終了していない' }
+          $p = Start-App
+          $u = Start-Process (Join-Path $app 'unins000.exe') '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+          if ($u.ExitCode -ne 0) { throw "アンインストールの終了コードが $($u.ExitCode)" }
+          if (-not $p.HasExited) { throw 'アンインストールで操作画面が終了していない' }
+          if (Test-Path $exe) { throw 'アンインストールで実行ファイルが残っている' }
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
