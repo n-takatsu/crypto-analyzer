@@ -5,6 +5,8 @@
 //!   データベース `crypto-analyzer.db` と、画面で作る実行設定ファイルを、ここに置く。
 //! - 同じデータベースの操作画面がもう動いていれば、新しく起動せず、その画面をブラウザで開く。
 //! - 止めるのは、画面の左の列の「終了」。起動できないときは、メッセージの窓で知らせる。
+//! - `--quit` を付けると、起動せずに、動いている操作画面を止める（インストーラが入れ替えの前に使う、#166）。
+//!   窓は出さず、終了コードで返す（0: 止めたか動いていない、2: バックテスト中で止めない、1: 止められない）。
 //! - 合言葉つきの URL は、ブラウザと、持ち主だけが読めるファイルにだけ渡す（ログに残さない）。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -14,6 +16,9 @@ use std::sync::atomic::AtomicBool;
 use crypto_analyzer::ui::{self, launch};
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--quit") {
+        std::process::exit(quit());
+    }
     if let Err(e) = run() {
         launch::show_error(&format!("crypto-analyzer を起動できません。\n\n{e}"));
         std::process::exit(1);
@@ -40,6 +45,20 @@ fn overrides(dir: launch::AppDir) -> (launch::AppDir, u16) {
 #[cfg(not(debug_assertions))]
 fn overrides(dir: launch::AppDir) -> (launch::AppDir, u16) {
     (dir, ui::DEFAULT_PORT)
+}
+
+/// 動いている操作画面を止める（`--quit`）。終了コードを返す。
+fn quit() -> i32 {
+    let r = launch::app_data_dir().and_then(|dir| {
+        let (dir, port) = overrides(dir);
+        let db = dir.path.join(launch::APP_DB_NAME);
+        launch::quit_running(&db, port, std::time::Duration::from_secs(20))
+    });
+    match r {
+        Ok(launch::Quit::NotRunning | launch::Quit::Stopped) => 0,
+        Ok(launch::Quit::Busy) => 2,
+        Err(_) => 1,
+    }
 }
 
 fn run() -> crypto_analyzer::Result<()> {
