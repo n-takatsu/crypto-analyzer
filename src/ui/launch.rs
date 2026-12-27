@@ -5,6 +5,7 @@
 //! - [`app_data_dir`] — アプリのデータの置き場所（ドキュメント\crypto-analyzer。ドキュメントが
 //!   OneDrive で同期されているときは、SQLite が壊れるおそれがあるので AppData\Local に置く）。
 //! - [`running_url`] — 同じデータベースの操作画面がもう動いていれば、その URL（2 つ目は起動しない）。
+//! - [`quit_running`] — 動いている操作画面を、画面の「終了」と同じ要求で止める（インストーラから使う、#166）。
 //! - [`open_browser`]・[`show_error`] — ブラウザで開く・コンソールのないアプリでエラーを知らせる。
 
 use crate::files::ShowPath as _;
@@ -73,6 +74,81 @@ pub fn running_url(db_path: &Path, port: u16) -> Option<String> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
     Some(url)
+}
+
+/// [`quit_running`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quit {
+    /// 動いていなかった
+    NotRunning,
+    /// 止めた（待ち受けが終わり、URL のファイルも消えた）
+    Stopped,
+    /// バックテストなどが動いているので、止めなかった
+    Busy,
+}
+
+/// 動いている操作画面を止め、止まるまで `wait` だけ待つ（#166）。
+///
+/// 画面の「終了」と同じ要求を送るので、断る条件（バックテストが動いている間など）も同じ。
+/// 前の版が動いていても使える（どのページにもある「終了」のフォームだけを使う）。
+/// エラーには、合言葉を含む URL を入れない。
+pub fn quit_running(db_path: &Path, port: u16, wait: Duration) -> Result<Quit> {
+    let Some(url) = running_url(db_path, port) else {
+        return Ok(Quit::NotRunning);
+    };
+    let failed = |e: reqwest::Error| {
+        Error::Invalid(format!("操作画面に終了を頼めません: {}", e.without_url()))
+    };
+    let client = reqwest::blocking::Client::builder()
+        // 合言葉をプロキシやほかの宛先に渡さない
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve("localhost", ([127, 0, 0, 1], port).into())
+        .timeout(wait)
+        .build()
+        .map_err(failed)?;
+    // ホームは日足を取得することがあるので、設定のページを読む
+    let page = client
+        .get(format!("{url}settings"))
+        .send()
+        .and_then(|r| r.text())
+        .map_err(failed)?;
+    let csrf =
+        csrf_of(&page).ok_or_else(|| Error::Invalid("操作画面の応答を読み取れません".into()))?;
+    let status = client
+        .post(format!("{url}quit"))
+        .header("Origin", format!("http://localhost:{port}"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(format!("csrf={csrf}"))
+        .send()
+        .map_err(failed)?
+        .status()
+        .as_u16();
+    match status {
+        200 => {}
+        400 => return Ok(Quit::Busy),
+        // `ui` コマンドで起動した操作画面には「終了」がない
+        s => {
+            return Err(Error::Invalid(format!(
+                "操作画面が終了を受け付けません（{s}）"
+            )));
+        }
+    }
+    let until = std::time::Instant::now() + wait;
+    while url_file_path(db_path, port).exists() {
+        if std::time::Instant::now() >= until {
+            return Err(Error::Invalid("操作画面が止まりません".into()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(Quit::Stopped)
+}
+
+/// ページのフォームから、書き込みに要る値（16 進）を取り出す。
+fn csrf_of(page: &str) -> Option<&str> {
+    let (_, rest) = page.split_once("name=\"csrf\" value=\"")?;
+    let (v, _) = rest.split_once('"')?;
+    (!v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit())).then_some(v)
 }
 
 /// アプリのデータの置き場所と、画面で知らせること（置き場所を変えたとき）。
@@ -319,6 +395,58 @@ mod tests {
         // 止めた後（ファイルが消える・待ち受けがない）は None
         drop(l);
         assert!(running_url(&db, port).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 動いている操作画面を止める。「終了」のない画面（`ui` コマンド）は止めない（#166）。
+    #[test]
+    fn quit_running_stops_the_app_like_the_button() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let wait = Duration::from_secs(10);
+        let dir = std::env::temp_dir().join(format!("ca-test-quit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("a.db");
+        for (with_quit, busy) in [(false, false), (true, true), (true, false)] {
+            let l = open(&db, 0, 8001).unwrap();
+            let port = bound_port(&l.server).unwrap();
+            let token = l.url.trim_end_matches('/').rsplit('/').next().unwrap();
+            let token = token.to_string();
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let t = std::thread::spawn(move || {
+                let Launched {
+                    mut app,
+                    server,
+                    url_file,
+                    ..
+                } = l;
+                if with_quit {
+                    app = app.with_quit(flag.clone());
+                }
+                if busy {
+                    *app.job.lock().unwrap() = Some(Default::default());
+                }
+                crate::ui::serve(&mut app, &server, &flag).unwrap();
+                drop(url_file);
+            });
+            let r = quit_running(&db, port, wait);
+            if busy {
+                // バックテストが動いている間は止めない
+                assert_eq!(r.unwrap(), Quit::Busy);
+                assert!(running_url(&db, port).is_some());
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else if with_quit {
+                assert_eq!(r.unwrap(), Quit::Stopped);
+            } else {
+                let e = r.unwrap_err().to_string();
+                assert!(!e.contains(&token));
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            t.join().unwrap();
+            assert_eq!(quit_running(&db, port, wait).unwrap(), Quit::NotRunning);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
