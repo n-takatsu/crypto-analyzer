@@ -716,11 +716,11 @@ impl App {
                 "<tr><td>{id}</td><td>{}</td><td>{}</td><td>{state}</td><td>{}</td><td>{}</td><td>{last}</td></tr>",
                 esc(&ex),
                 esc(&words::strategy_name(&strategy)),
-                Timestamp(started).to_jst_string(),
-                finished.map_or(String::new(), |t| Timestamp(t).to_jst_string()),
+                conditions::time_html(Timestamp(started)),
+                finished.map_or(String::new(), |t| conditions::time_html(Timestamp(t))),
             );
         }
-        b.push_str("</table><p class=\"note\">時刻は JST。デモの開始・停止はコマンドで行います（docs/operations.md）。</p>");
+        b.push_str("</table><p class=\"note\">時刻は日本時間です。デモの開始・停止はコマンドで行います（docs/operations.md）。</p>");
         Ok(b)
     }
 }
@@ -744,7 +744,7 @@ fn last_decision(conn: &Connection, run_id: i64) -> Result<Option<String>> {
         )
         .optional()?;
     Ok(row.map(|(ts, action, held, target, reason)| {
-        let mut s = format!("{} {}", Timestamp(ts).to_jst_string(), esc(&action));
+        let mut s = format!("{} {}", conditions::time_html(Timestamp(ts)), esc(&action));
         let held = held.as_deref().unwrap_or("JPY");
         match target {
             Some(t) => {
