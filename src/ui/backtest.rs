@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::conditions::{
-    EXCHANGES, checkboxes, config_file_name, known_assets, now, options, split_list,
+    EXCHANGES, checkboxes, config_file_name, known_assets, now, options, split_list, time_html,
 };
 use super::words::{benchmark_name, interval_name, param_label, strategy_name, strategy_options};
 use super::{App, Form, Response, esc};
@@ -1495,12 +1495,12 @@ impl App {
         let _ = write!(
             b,
             "<table><tr><th>実行</th><td>{}</td></tr><tr><th>モード</th><td>{}</td></tr><tr><th>戦略</th><td>{}</td></tr>\
-             <tr><th>状態</th><td>{}</td></tr><tr><th>始めた時刻</th><td>{}</td></tr><tr><th>メモ</th><td>{}</td></tr></table>",
+             <tr><th>状態</th><td>{}</td></tr><tr><th>始めた時刻（日本時間）</th><td>{}</td></tr><tr><th>メモ</th><td>{}</td></tr></table>",
             run.run_id,
             esc(&run.mode),
             esc(&strategy_name(&run.strategy)),
             esc(status_text(&run.status, is_interrupted)),
-            esc(&Timestamp(run.started_at).to_jst_string()),
+            time_html(Timestamp(run.started_at)),
             esc(run.note.as_deref().unwrap_or("")),
         );
         if let Some(p) = run.parent_run_id {
