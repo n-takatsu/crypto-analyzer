@@ -203,7 +203,7 @@ fn ul(lines: &[String]) -> String {
 }
 
 fn opt_ts(v: Option<i64>) -> String {
-    v.map_or(String::new(), |t| esc(&Timestamp(t).to_jst_string()))
+    v.map_or(String::new(), |t| time_html(Timestamp(t)))
 }
 
 /// 書き出す実行設定ファイルの名前（操作画面を起動したフォルダーに作る）。ほかの場所に書けないよう、
@@ -242,6 +242,15 @@ fn assumed_fees_html(results: &[(&str, &str, sync::AssumedFee)]) -> String {
         b.push_str(&ul(&lines(&skipped)));
     }
     b
+}
+
+/// 時刻（日本時間、分まで）。正確な時刻は、マウスを重ねると出す（#162）。
+pub(super) fn time_html(t: Timestamp) -> String {
+    format!(
+        "<span title=\"{}\">{}</span>",
+        esc(&t.to_jst_string()),
+        esc(&t.to_jst_minute())
+    )
 }
 
 /// 日付（日本時間）。正確な時刻は、マウスを重ねると出す。
@@ -479,6 +488,8 @@ impl App {
             .collect::<rusqlite::Result<_>>()?;
         if lists.is_empty() {
             b.push_str("<p>まだありません。</p>");
+        } else {
+            b.push_str("<p class=\"note\">時刻は日本時間です。</p>");
         }
         for (id, name) in &lists {
             let _ = write!(b, "<h3>{}</h3>", esc(name));
@@ -713,13 +724,20 @@ impl App {
                  GROUP BY exchange, pair, interval ORDER BY exchange, pair, interval",
             )?
             .query_map([], |r| {
+                let interval: String = r.get(2)?;
+                // 日足の始まりの時刻はいつも同じなので、日付だけにする
+                let open = if interval == Interval::Day1.as_str() {
+                    day_html
+                } else {
+                    time_html
+                };
                 Ok(vec![
                     esc(&r.get::<_, String>(0)?),
                     esc(&r.get::<_, String>(1)?),
-                    esc(&r.get::<_, String>(2)?),
+                    esc(&interval),
                     r.get::<_, i64>(3)?.to_string(),
-                    opt_ts(r.get(4)?),
-                    opt_ts(r.get(5)?),
+                    open(Timestamp(r.get(4)?)),
+                    open(Timestamp(r.get(5)?)),
                 ])
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -730,6 +748,7 @@ impl App {
                 &["取引所", "ペア", "間隔", "本数", "最初の足", "最後の足"],
                 &rows,
             ));
+            b.push_str("<p class=\"note\">時刻は日本時間で、足の始まりです。日足は、bitbank は 9 時、GMOコインは 6 時に始まるので、日付だけを出しています（マウスを重ねると正確な時刻が出ます）。</p>");
         }
         Ok(b)
     }
@@ -932,7 +951,7 @@ impl App {
         )?;
         Ok(ul(&[format!(
             "銘柄リスト {name} から {asset} を {} に除外しました（これより前の期間には入っています）",
-            t.to_jst_string()
+            t.to_jst_minute()
         )]))
     }
 
@@ -1029,7 +1048,7 @@ impl App {
             pair.as_deref().unwrap_or("（すべてのペア）"),
             fmt_dec(maker),
             fmt_dec(taker),
-            from.to_jst_string()
+            from.to_jst_minute()
         )]))
     }
 
@@ -1658,6 +1677,22 @@ source_url = "https://example.com/fee"
         assert!(!body.contains("仮に当て"), "{body}");
         let page = String::from_utf8(get(app, "candles").body).unwrap();
         assert!(page.contains("<td>10</td>"), "{page}");
+        // 日足は日付だけ、短い足は時刻も出す（日本時間。正確な時刻はマウスを重ねると出る。#162）
+        assert!(page.contains(">2024/01/01</span></td>"), "{page}");
+        app.db
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TABLE c AS SELECT * FROM candles ORDER BY open_time LIMIT 1;
+                 UPDATE c SET interval = '1hour', open_time = 1704067200000;
+                 INSERT INTO candles SELECT * FROM c;",
+            )
+            .unwrap();
+        let page = String::from_utf8(get(app, "candles").body).unwrap();
+        assert!(
+            page.contains("<span title=\"2024-01-01T09:00:00+09:00\">2024/01/01 09:00</span></td>"),
+            "{page}"
+        );
+        assert!(page.contains("時刻は日本時間で"), "{page}");
         // 登録していないペアの手数料・対応していない取引所・入れ忘れ
         let (s, body) = post(
             app,

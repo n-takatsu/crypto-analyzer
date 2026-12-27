@@ -66,6 +66,14 @@ impl Timestamp {
         t.format(fmt).to_string()
     }
 
+    /// 画面に出す分までの JST の表記（`2026/12/05 21:06`）。
+    pub fn to_jst_minute(self) -> String {
+        match self.to_utc() {
+            Some(t) => t.with_timezone(&jst()).format("%Y/%m/%d %H:%M").to_string(),
+            None => self.to_jst_string(),
+        }
+    }
+
     pub fn to_utc(self) -> Option<DateTime<Utc>> {
         Utc.timestamp_millis_opt(self.0).single()
     }
@@ -198,6 +206,7 @@ mod tests {
         let t = Timestamp::parse("2026-12-05T21:06:13.270+09:00").unwrap();
         let now = Timestamp::parse("2026-12-26").unwrap();
         assert_eq!(t.to_jst_short(now), "12/05 21:06");
+        assert_eq!(t.to_jst_minute(), "2026/12/05 21:06");
         // 年が変わったら年も付ける（JST で見る。UTC ではまだ 2026 年の時刻）
         let next = Timestamp::parse("2027-01-01T00:30:00+09:00").unwrap();
         assert_eq!(t.to_jst_short(next), "2026/12/05 21:06");
